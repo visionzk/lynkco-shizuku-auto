@@ -386,7 +386,11 @@ private fun LocalRunHistoryCard(
     } else {
         "Shizuku 控屏"
     }
-    val statusColor = resolveStatusTone(record.status)
+    val statusColor = resolveStatusTone(when {
+        record.signStatus == "not_signed" -> "failed"
+        record.signNeedsCheck || record.partialDaily || record.pointsPending -> "partial"
+        else -> record.status
+    })
 
     Column(
         modifier = Modifier
@@ -429,28 +433,33 @@ private fun LocalRunHistoryCard(
                     fontWeight = FontWeight.SemiBold
                 )
             }
-            StatusBadgePill(label = record.status.uppercase(), tone = statusColor)
+            StatusBadgePill(label = record.displayStatus, tone = statusColor)
         }
 
         Text(
-            text = "签到：${record.signStatus.ifBlank { "-" }}  ·  分享：${record.shareStatus.ifBlank { "-" }}  ·  清障：${record.popupsDismissed}",
+                text = if (record.engineMode == ExecutionMode.PROTOCOL_API.name) record.stepSummary
+                    else "${record.stepSummary}  ·  清障：${record.popupsDismissed}",
             color = colors.text,
             fontSize = 12.sp
         )
 
-        if (record.coPoints.isNotBlank() || record.energy.isNotBlank()) {
-            Text(
-                text = "Co 积分：${record.coPoints.ifBlank { "-" }}  ·  能量体：${record.energy.ifBlank { "-" }}",
-                color = colors.muted,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
+            if (record.pointReview.isNotBlank() || record.coPoints.isNotBlank() || record.energy.isNotBlank()) {
+                val points = record.pointReview.ifBlank { "Co 积分 ${record.coPoints.ifBlank { "-" }}" }
+                Text(
+                    text = "$points  ·  能量体 ${record.energy.ifBlank { "-" }}",
+                    color = colors.muted,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (record.rewardSummary.isNotBlank()) {
+                Text(record.rewardSummary, color = colors.text, fontSize = 12.sp)
+            }
 
-        if (record.error.isNotBlank()) {
-            Text(
-                text = "异常：${record.error}",
-                color = colors.tail,
+            if (record.displayReason.isNotBlank()) {
+                Text(
+                    text = record.displayReason,
+                    color = if (record.partialDaily || record.signNeedsCheck) colors.amber else colors.tail,
                 fontSize = 12.sp,
                 lineHeight = 17.sp
             )

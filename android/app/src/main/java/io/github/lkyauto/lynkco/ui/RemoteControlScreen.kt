@@ -64,6 +64,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -179,10 +181,14 @@ fun RemoteControlScreen(
 
     // Passenger levels are independent: generic seat telemetry describes the driver's seat only.
     val seatKey = carNameKey(vehicleState.snapshot?.gricVehicleDetail?.vin)
-    val pendingHealthTarget = rcState.lastResult?.takeIf {
-        rcState.pendingSessionId.isNotBlank() && it.sessionId == rcState.pendingSessionId &&
-            (it.vin.isBlank() || carNameKey(it.vin) == seatKey)
-    }?.let { healthChargeTarget(it.action) }
+    val healthResult = (rcState.lastResult?.takeIf { healthChargeTarget(it.action) != null }
+        ?: rcState.lastHealthResult.takeUnless { isCloudLinked })?.takeIf {
+        it.vin.isBlank() || carNameKey(it.vin) == seatKey
+    }
+    val hasHealthReceipt = rcState.pendingSessionId.isNotBlank() &&
+        healthResult?.sessionId == rcState.pendingSessionId && rcState.lastResult == healthResult
+    val pendingHealthTarget = if (hasHealthReceipt && healthResult?.commandStatus == "processing")
+        healthChargeTarget(healthResult.action) else null
     var driverHeatLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
     var driverVentLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
     var passHeatLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
@@ -468,7 +474,7 @@ fun RemoteControlScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
-                        .padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = 112.dp),
+                        .padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = if (page == 1) 152.dp else 112.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     // Subtle last-receipt strip when active or processing
@@ -486,6 +492,7 @@ fun RemoteControlScreen(
                                         text = "${res.actionLabel.ifBlank { res.action }} · " + when (res.commandStatus) {
                                                 "processing" -> "处理中"
                                                 "submitted" -> "已下发"
+                                                "unconfirmed" -> "回执待确认"
                                                 "success" -> "已完成"
                                                 "failed" -> "失败"
                                                 "timeout" -> "超时"
@@ -936,10 +943,15 @@ fun RemoteControlScreen(
                                 charging = vs?.charging,
                         vehicleKey = seatKey,
                         healthPending = pendingHealthTarget != null && vs?.charging?.healthChargingActive != pendingHealthTarget,
+                                healthCommand = healthCommandLabel(healthResult, hasHealthReceipt),
+                                onCheckHealth = if (hasHealthReceipt) {
+                                    { viewModel.pollRemoteControlStatus(rcState.pendingSessionId) }
+                                } else null,
                                 socPct = vs?.energy?.socPct,
                                 busy = rcState.isExecuting || rcState.isSavingPlan || rcState.isRunningPlan ||
                                     uiState.bookingChargeSaving || uiState.healthChargeBusy || rcState.isPolling,
                                 bookingMessage = uiState.bookingChargeMessage,
+                                bookingNeedsReview = uiState.bookingNeedsReview,
                                 healthMessage = uiState.healthChargeMessage,
                                 valleyResult = uiState.valleyChargeResult,
                                 valleyLoading = uiState.valleyChargeLoading,
@@ -1260,12 +1272,15 @@ private fun MistChargeManagementSection(
     charging: VehicleChargingStatus?,
     vehicleKey: String,
     healthPending: Boolean,
+    healthCommand: String,
+    onCheckHealth: (() -> Unit)?,
     socPct: Double?,
     busy: Boolean,
     valleyResult: ValleyChargeResult?,
     valleyLoading: Boolean,
     bookingSaving: Boolean,
     bookingMessage: String,
+    bookingNeedsReview: Boolean,
     healthMessage: String,
     onDispatchAction: (String, Map<String, Any?>) -> Unit,
     onQueryValley: () -> Unit,
@@ -1282,21 +1297,40 @@ private fun MistChargeManagementSection(
     val groupId = charging?.bookingGroupId ?: 1
     val savedRepeat = charging?.bookingRepeat != false
     val savedPriority = charging?.bookingPriorityToSoc == true
-    val key = "$vehicleKey/${charging?.bookingSource}/$groupId"
-    var bookingEnabled by rememberSaveable(key, savedEnabled) { mutableStateOf(savedEnabled) }
-    var bookingStart by rememberSaveable(key, savedStart, savedEnd) { mutableStateOf(savedStart) }
-    var bookingEnd by rememberSaveable(key, savedStart, savedEnd) { mutableStateOf(savedEnd) }
-    var bookingRepeat by rememberSaveable(key, savedRepeat) { mutableStateOf(savedRepeat) }
-    var bookingPrioritySoc by rememberSaveable(key, savedPriority) { mutableStateOf(savedPriority) }
+    val key = "$vehicleKey/${charging?.bookingSource}/$groupId/${charging?.bookingTimerId}"
+    // An older or partial refresh must never replace a time the user is editing.
+    var editedEnabled by rememberSaveable(key) { mutableStateOf<Boolean?>(null) }
+    var editedStart by rememberSaveable(key) { mutableStateOf<String?>(null) }
+    var editedEnd by rememberSaveable(key) { mutableStateOf<String?>(null) }
+    var editedRepeat by rememberSaveable(key) { mutableStateOf<Boolean?>(null) }
+    var editedPriority by rememberSaveable(key) { mutableStateOf<Boolean?>(null) }
+    val bookingEnabled = editedEnabled ?: savedEnabled
+    val bookingStart = editedStart ?: savedStart
+    val bookingEnd = editedEnd ?: savedEnd
+    val bookingRepeat = editedRepeat ?: savedRepeat
+    val bookingPrioritySoc = editedPriority ?: savedPriority
+    fun resetDraft() {
+        editedEnabled = null
+        editedStart = null
+        editedEnd = null
+        editedRepeat = null
+        editedPriority = null
+    }
     var showChargeDetails by rememberSaveable(vehicleKey) { mutableStateOf(false) }
+    LaunchedEffect(bookingNeedsReview, vehicleKey) {
+        if (bookingNeedsReview) showChargeDetails = true
+    }
     val start = normalizeClockTime(bookingStart)
     val end = normalizeClockTime(bookingEnd)
     val startValid = start != null
     val endValid = end != null && end != start
     val canSave = !busy && if (bookingEnabled) startValid && endValid else
-        savedEnabled && savedStart.isNotBlank() && savedEnd.isNotBlank()
+        savedEnabled && (savedStart.isNotBlank() || charging?.bookingStartOnPlug == true) && savedEnd.isNotBlank()
     val draftChanged = bookingEnabled != savedEnabled || bookingStart != savedStart || bookingEnd != savedEnd ||
         bookingRepeat != savedRepeat || bookingPrioritySoc != savedPriority
+    LaunchedEffect(draftChanged, bookingSaving) {
+        if (!bookingSaving && !draftChanged) resetDraft()
+    }
     val readback = chargeReservationLabel(charging)
     val socDirty = targetSoc != appliedSoc
     val isCharging = charging?.isCharging == true
@@ -1371,13 +1405,13 @@ private fun MistChargeManagementSection(
             Column(modifier = Modifier.weight(1f)) {
                 Text("健康充电", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 val healthStatus = when {
-                    healthPending -> "等待车辆回执"
                     health == true -> "原车已开启"
                     unsupported -> "车辆反馈暂不支持"
                     health == false -> "原车已关闭"
-                    else -> "车辆暂未上报开关状态"
+                    else -> charging?.healthChargingSignal.orEmpty().ifBlank { "车辆暂未上报开关状态" }
                 }
-                Text(healthStatus, color = colors.muted, fontSize = 11.sp)
+                Text(healthStatus, color = if (health == true) colors.charge else colors.muted, fontSize = 11.sp)
+                if (healthPending) Text("等待车辆回执", color = colors.muted, fontSize = 11.sp)
             }
             if (health != null) {
                 MistHairlineSwitch(
@@ -1398,6 +1432,17 @@ private fun MistChargeManagementSection(
             }
         }
 
+        if (healthCommand.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(healthCommand, color = colors.ink, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                if (onCheckHealth != null) {
+                    WhisperPillButton(text = "查询回执", enabled = !busy, onClick = onCheckHealth)
+                }
+            }
+        }
         if (healthMessage.isNotBlank()) {
             Text(
                 healthMessage, color = colors.muted, fontSize = 12.sp, lineHeight = 17.sp,
@@ -1475,7 +1520,7 @@ private fun MistChargeManagementSection(
                     val sub = valleyResult?.takeIf { it.ok }?.let { vr ->
                         val loc = listOf(vr.province, vr.city).filter { it.isNotBlank() }.joinToString(" ")
                         val win = vr.optimalTime.ifBlank { "${vr.startTime}–${vr.endTime}" }
-                        "$loc · $win"
+                        "推荐波谷 · $loc $win"
                     } ?: "基于车辆定位自动匹配波谷"
                     Text(sub, color = colors.muted, fontSize = 11.sp)
                 }
@@ -1496,9 +1541,9 @@ private fun MistChargeManagementSection(
                         activeColor = colors.accent,
                         enabled = !busy,
                         onClick = {
-                            bookingStart = vr.startTime
-                            bookingEnd = vr.endTime
-                            bookingEnabled = true
+                            editedStart = vr.startTime
+                            editedEnd = vr.endTime
+                            editedEnabled = true
                             onSaveBooking(
                                 BookingChargeConfig(
                                     enabled = true,
@@ -1506,7 +1551,9 @@ private fun MistChargeManagementSection(
                                     endTime = vr.endTime,
                                     priorityToSoc = bookingPrioritySoc,
                                     repeat = bookingRepeat,
-                                    groupId = groupId
+                                    groupId = groupId,
+                                    observedTimerId = charging?.bookingTimerId,
+                                    observedGroup = charging?.bookingGroupId != null
                                 )
                             )
                         }
@@ -1525,7 +1572,18 @@ private fun MistChargeManagementSection(
                         .padding(vertical = 5.dp)
                 )
                 if (showChargeDetails) {
-                    Text(charging?.chargeReadbackSummary.orEmpty(), fontSize = 12.sp, lineHeight = 18.sp, color = colors.muted)
+                    val details = charging?.chargeReadbackSummary.orEmpty()
+                    val clipboard = LocalClipboardManager.current
+                    var copied by remember(details) { mutableStateOf(false) }
+                    Text(details, fontSize = 12.sp, lineHeight = 18.sp, color = colors.muted)
+                    Text(
+                        if (copied) "已复制回读" else "复制充电回读",
+                        color = colors.accent, fontSize = 12.sp,
+                        modifier = Modifier.clickable(role = Role.Button) {
+                            clipboard.setText(AnnotatedString(details))
+                            copied = true
+                        }.padding(vertical = 6.dp)
+                    )
                 }
             }
             if (draftChanged) {
@@ -1533,11 +1591,7 @@ private fun MistChargeManagementSection(
                     Text("下方是编辑中的设置，以原车回读为准", fontSize = 11.sp, color = colors.muted,
                         modifier = Modifier.weight(1f))
                     TextButton(enabled = !busy, onClick = {
-                        bookingEnabled = savedEnabled
-                        bookingStart = savedStart
-                        bookingEnd = savedEnd
-                        bookingRepeat = savedRepeat
-                        bookingPrioritySoc = savedPriority
+                        resetDraft()
                     }) { Text("还原", color = colors.accent, fontSize = 12.sp) }
                 }
             }
@@ -1557,7 +1611,7 @@ private fun MistChargeManagementSection(
                     checked = bookingEnabled,
                     activeColor = colors.accent,
                     enabled = !busy,
-                    onCheckedChange = { bookingEnabled = it }
+                    onCheckedChange = { editedEnabled = it }
                 )
             }
 
@@ -1569,7 +1623,7 @@ private fun MistChargeManagementSection(
                 OutlinedTextField(
                     value = bookingStart,
                     enabled = bookingEnabled && !busy,
-                    onValueChange = { bookingStart = it.replace('：', ':').take(5) },
+                    onValueChange = { editedStart = it.replace('：', ':').take(5) },
                     label = { Text("开始", fontSize = 11.sp) },
                     isError = bookingEnabled && !startValid && bookingStart.isNotBlank(),
                     singleLine = true,
@@ -1579,7 +1633,7 @@ private fun MistChargeManagementSection(
                 OutlinedTextField(
                     value = bookingEnd,
                     enabled = bookingEnabled && !busy,
-                    onValueChange = { bookingEnd = it.replace('：', ':').take(5) },
+                    onValueChange = { editedEnd = it.replace('：', ':').take(5) },
                     label = { Text("结束", fontSize = 11.sp) },
                     isError = bookingEnabled && !endValid && bookingEnd.isNotBlank(),
                     singleLine = true,
@@ -1590,6 +1644,8 @@ private fun MistChargeManagementSection(
 
             if (!bookingEnabled && !savedEnabled) {
                 Text("请先开启预约窗口，再设定时段并保存。", fontSize = 11.sp, color = colors.muted)
+            } else if (bookingEnabled && charging?.bookingStartOnPlug == true && bookingStart.isBlank()) {
+                Text("当前为插枪后开始。填写开始时间并保存，可改为定时开始。", fontSize = 11.sp, color = colors.muted)
             } else if (bookingEnabled && (!startValid || !endValid)) {
                 Text("请输入不同的起止时间，例如 22:00 到 08:00。", fontSize = 11.sp, color = colors.alertText)
             }
@@ -1602,17 +1658,22 @@ private fun MistChargeManagementSection(
                     active = bookingRepeat,
                     activeColor = colors.accent,
                     enabled = bookingEnabled && !busy,
-                    onClick = { bookingRepeat = !bookingRepeat }
+                    onClick = { editedRepeat = !bookingRepeat }
                 )
-                HairlineTogglePill(
-                    text = if (bookingPrioritySoc) "优先目标电量: 开" else "优先目标电量: 关",
-                    active = bookingPrioritySoc,
-                    activeColor = colors.accent,
-                    enabled = bookingEnabled && bookingRepeat && !busy,
-                    onClick = { bookingPrioritySoc = !bookingPrioritySoc }
-                )
+                if (charging?.bookingSource != "每日" && bookingRepeat) {
+                    HairlineTogglePill(
+                        text = if (bookingPrioritySoc) "优先目标电量: 开" else "优先目标电量: 关",
+                        active = bookingPrioritySoc,
+                        activeColor = colors.accent,
+                        enabled = bookingEnabled && !busy,
+                        onClick = { editedPriority = !bookingPrioritySoc }
+                    )
+                }
             }
 
+            if (bookingMessage.isNotBlank()) {
+                Text(bookingMessage, color = colors.ink, fontSize = 12.sp, lineHeight = 18.sp)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1630,7 +1691,9 @@ private fun MistChargeManagementSection(
                                 endTime = if (bookingEnabled) end ?: savedEnd else savedEnd,
                                 priorityToSoc = bookingPrioritySoc,
                                 repeat = if (bookingEnabled) bookingRepeat else charging?.bookingRepeat != false,
-                                groupId = groupId
+                                groupId = groupId,
+                                observedTimerId = charging?.bookingTimerId,
+                                observedGroup = charging?.bookingGroupId != null
                             )
                         )
                     },
@@ -1647,9 +1710,6 @@ private fun MistChargeManagementSection(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
-            }
-            if (bookingMessage.isNotBlank()) {
-                Text(bookingMessage, color = colors.muted, fontSize = 12.sp, lineHeight = 18.sp)
             }
         }
     }

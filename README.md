@@ -6,7 +6,7 @@
 > 2. **远程控车与预约出行高危物理安全警告**：轻云签 CloudCheck 的远程车控与「预约出行 / 云端定时冗余」功能**默认关闭**，需管理员在 `/admin` 开启全站总开关且用户本人完成 **50 秒强制风险免责阅读倒计时与二次确认** 后方可启用。该类指令直接作用于实体车辆的车门锁、车窗、后备箱、空调、加热/通风/除霜、寻车及充放电，存在**物理伤害、财物失窃、12V/动力电池亏电、弱网延迟/状态不同步、非官方协议失效、账号风控以及潜在质保/保险争议**等风险。**严禁**在车辆行驶中、密闭/不安全环境或未经车主明确合法授权的车辆上触发任何控车指令。
 > 3. **合规、个人自用与法律责任边界**：本项目仅用于个人学习、自动化技术研究与车主本人对自有合法车辆的自用效率体验，与领克（Lynk & Co）及吉利汽车等官方均无任何关联，严禁商用、付费代管、非法控车或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)及[远程车控与车联网专项安全警告、免责条款与法律合规边界](#远程车控与车联网专项安全警告免责条款与法律合规边界)**。
 
-领克 App 每日签到、帖子分享与车联管理自动化开源工具集（**CloudCheck 2.0 端云一体架构**），全面覆盖 **Android 独立多模式正式签名 APK（`v2.0.0` · Shizuku 控屏 + 直连协议 + 扫码零顶号云端联动 + 领克全系黑线矢量车模 + 120fps 极简控车 UI）**、**轻云签 · CloudCheck Windows 独立窗口版（`win-v2.0.0`）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（`server-v2.0.0` · 扫码联动 + Passkey/Windows Hello + SMTP 邮箱推送 + 30 天管理员免重登 + 可选邀请码 + 全量 GRIC 车联/远控/预约出行 + GHCR 多架构镜像）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版）** 以及 **Python 与 Termux 自动化脚本链路**。
+轻云签支持领克 App 每日签到、文章分享与车联管理。Android 支持单机直连、Shizuku 控屏和扫码联动。Windows 桌面端及自部署 Web 服务器可统一执行定时任务。仓库还提供 iOS、Python 和 Termux 方案。各平台的正式版本和下载入口见下方清单。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [车联功能全指南（GRIC / 远控 / 零顶号联动）](#车联功能全指南gric-实时车况行程图表远程车控预约出行与端云零顶号联动) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端与 Win 部署](#轻云签-cloudcheck--开源自部署-web-服务端docker--linux-虚拟机--wsl2) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明) · [远程车控安全与法律免责](#远程车控与车联网专项安全警告免责条款与法律合规边界)
 
@@ -18,13 +18,13 @@
 
 | 运行平台与方案 | 适用人群 | 是否踢官方 App | 前置依赖 | 定时与后台方式 | 核心亮点 |
 | --- | --- | --- | --- | --- | --- |
-| **Android · 端云扫码联动**（`v2.0.0` 二合一推荐） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.0` / `win-v2.0.0` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
+| **Android · 端云扫码联动**（`v2.0.4`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.2` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
 | **Android · Shizuku 控屏**（单机主力控车机推荐） | 日常用安卓主力机控车 / 蓝牙钥匙，不想自建服务器 | **绝不互踢** | [Shizuku](https://shizuku.rikka.app/)（免 Root）+ 微信（或仅签到） | 精确闹钟 + 常驻通知栏保活 + 安全解锁 | 5 步实时探测向导、复用本机官方 App、离线 OCR / 4 点标定、纯服务单页动态隐藏、应用内在线 OTA |
-| **Android · 直连协议**（单机备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、独立 GRIC 车联/远控、SMTP 邮箱推送 |
+| **Android · 直连协议**（单机备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 签到与分享进度分别核对、一键提密钥 + 内置滑块登录、独立 GRIC 车联/远控、SMTP 邮箱推送 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
-| **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（`win-v2.0.0`） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 扫码零顶号联动、Passkey/Windows Hello、SMTP 邮箱推送、X25519 零知识车联保险库、远程车控/预约出行、7 路 OTA |
-| **轻云签 CloudCheck · Web 服务端**（`server-v2.0.0`） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 扫码零顶号联动、Passkey 登录、30 天管理员免重登、可选邀请码开关、SMTP 邮箱推送、只读 Docker 热更、GHCR 多架构镜像 |
+| **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（`win-v2.0.1`） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 扫码零顶号联动、Passkey/Windows Hello、SMTP 邮箱推送、X25519 零知识车联保险库、远程车控/预约出行、7 路 OTA |
+| **轻云签 CloudCheck · Web 服务端**（`server-v2.0.2`） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 扫码零顶号联动、Passkey 登录、30 天管理员免重登、可选邀请码开关、SMTP 邮箱推送、只读 Docker 热更、GHCR 多架构镜像 |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
 
@@ -37,24 +37,19 @@
 
 ## 立即下载与校验清单
 
-### Android 正式版（`v2.0.0` · Latest）
+### Android 正式版（`v2.0.4`）
 
-- **国内免代理直连（腾讯 CNB Release，推荐）**：[`lynkco-shizuku-auto-v2.0.0-arm64.apk`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.0/lynkco-shizuku-auto-v2.0.0-arm64.apk)
-- **全球官方源（GitHub Releases）**：[`lynkco-shizuku-auto-v2.0.0-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.0/lynkco-shizuku-auto-v2.0.0-arm64.apk)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.0)）
-- **在线 OTA 更新清单**：[`android/update-manifest.json`](android/update-manifest.json)
+[腾讯 CNB 下载 APK](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.4/lynkco-shizuku-auto-v2.0.4-arm64.apk) · [GitHub 下载 APK](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.4/lynkco-shizuku-auto-v2.0.4-arm64.apk) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.4)
 
-| 校验项 | 当前正式版数值 |
+| 校验项 | 正式版 |
 | --- | --- |
-| 应用名称与包名 | 桌面显示：`轻云签` / `领克自动签到`（黑线白底云朵图标）｜ 包名：`io.github.lkyauto.lynkco` |
-| 版本与系统要求 | `v2.0.0`（`versionCode = 10`，CloudCheck 2.0 端云一体 + 领克全系矢量车模 + 动态裁剪 + 120fps 优化 + 相册优先选图）｜ Android 10（API 29）+ / `arm64-v8a` |
-| 文件体积 | `19,854,762` 字节（`18.93 MB`，R8 精简压缩） |
-| 永久签名证书主体 | `CN=LynkCo Auto, OU=Android, O=lkyauto, L=Hangzhou, ST=Zhejiang, C=CN` |
-| APK 文件 SHA-256 | `7503596a495fc00bf7f102173543f67b6e846aaaf7409b85d1e2ec86c64852d7` |
+| 应用与包名 | 轻云签 · `io.github.lkyauto.lynkco` |
+| 版本与系统要求 | `2.0.4`（`versionCode = 14`）· Android 10（API 29）及以上 · `arm64-v8a` |
+| APK 文件校验 | [在线更新清单](android/update-manifest.json) 中的 `apkFile`、`bytes` 和 `sha256` 对应同一份正式签名包。请先核对版本和文件名。 |
 | 签名证书 SHA-256 | `9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1` |
 
 > [!IMPORTANT]
-> **零重配无损升级提示**
-> 已安装正式签名版 **`v1.1.0–v1.1.15`** 的老用户可直接通过应用内「检查在线更新」或下载覆盖安装升级至 **`v2.0.0`**（包名、永久签名证书、Keystore 别名与合规版本号均不变，全部配置与凭据零重配保留）。
+> 已安装 2.0.3 或更早正式签名版的用户，可通过应用内「检查在线更新」升级，也可以下载同签名 APK 覆盖安装。
 >
 > 若仍在使用早期 **`v1.0.0–v1.0.4`（Debug 签名，约 `77 MB`）**，首次切换至正式签名版请先卸载旧版（启用**隐私空间 / 工作资料 / 应用双开**的机型请「为所有用户卸载」或执行 `adb uninstall io.github.lkyauto.lynkco`，ADB 安装建议加 `--user 0`）。
 
@@ -77,20 +72,18 @@
   - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
   - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
 
-### 轻云签 CloudCheck · Windows 独立窗口版（`win-v2.0.0`）
+### 轻云签 Windows 桌面版（`win-v2.0.1`）
 
-- **国内免代理直连（腾讯 CNB Release，推荐）**：[`CloudCheck-win-v2.0.0-win64.exe`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v2.0.0/CloudCheck-win-v2.0.0-win64.exe)
-- **全球官方源（GitHub Releases）**：[`CloudCheck-win-v2.0.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.0/CloudCheck-win-v2.0.0-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v2.0.0) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.0/SHA256SUMS.txt)）
-- **在线 OTA 更新清单**：[`deploy/windows/update-manifest.json`](deploy/windows/update-manifest.json)
-- **文件校验**：`33,442,484` 字节（`31.89 MB`，Windows 10/11 64 位原生 Edge WebView2 独立窗口 + 托盘常驻 + 扫码零顶号联动 + Passkey/Windows Hello + SMTP 邮箱推送 + 7 路多镜像 OTA + 全量 GRIC 车联/远控/预约出行）｜ SHA-256：`3955a38f627cff762aee2e2c21cf690b1e4dcf94f4029e6164cf284f1fc79e4e`
+[腾讯 CNB 下载 EXE](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v2.0.1/CloudCheck-win-v2.0.1-win64.exe) · [GitHub 下载 EXE](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.1/CloudCheck-win-v2.0.1-win64.exe) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v2.0.1) · [文件大小及 SHA-256](deploy/windows/update-manifest.json)
 
-### 轻云签 CloudCheck · Web 服务端 OTA 归档包（`server-v2.0.0`）
+Windows 10 / 11 64 位系统需安装 Edge WebView2。此版本早于下方服务器的分享修复。
 
-- **国内免代理直连（腾讯 CNB Release，推荐）**：[`cloudcheck-server-server-v2.0.0.tar.gz`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.0/cloudcheck-server-server-v2.0.0.tar.gz)
-- **全球官方源（GitHub Releases）**：[`cloudcheck-server-server-v2.0.0.tar.gz`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.0/cloudcheck-server-server-v2.0.0.tar.gz)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.0) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.0/SHA256SUMS.txt)）
-- **Docker 多架构镜像（GHCR）**：`ghcr.io/zimiaonei/cloudcheck:2.0.0`（同时提供 `latest`、`server-v2.0.0`，支持 `linux/amd64,linux/arm64`）
-- **在线 OTA 更新清单**：[`server/update-manifest.json`](server/update-manifest.json)
-- **文件校验**：`466,617` 字节（`0.45 MB`，Python 3.12+ 确定性服务端更新包）｜ SHA-256：`fba4bea5aeac11bc436771c399c05001f8b1cae194519d0efecfa16dc8ec8175`
+### 轻云签 Web 服务器（`server-v2.0.2`）
+
+[腾讯 CNB 下载更新包](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.2/cloudcheck-server-server-v2.0.2.tar.gz) · [GitHub 下载更新包](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.2/cloudcheck-server-server-v2.0.2.tar.gz) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.2) · [文件大小及 SHA-256](server/update-manifest.json)
+
+- 源码环境使用 Python 3.12 及以上版本，下载后可对照 [SHA256SUMS.txt](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.2/SHA256SUMS.txt) 校验。
+- Docker 镜像为 `ghcr.io/zimiaonei/cloudcheck:2.0.2`，支持 `linux/amd64` 和 `linux/arm64`。
 
 ---
 
@@ -208,14 +201,14 @@
 
 ### 3. 方案 B：Android 直连协议模式（备用机推荐 · 免 Shizuku / 免微信 / 免亮屏）
 
-全程在后台直连领克阿里云 API 网关完成「自动续期 → 签到 → 拉取最新广场文章上报分享 → 延迟复查真实 Co 积分与能量体」，通常仅需 **3~8 秒**，无需 Shizuku、无需无障碍、无需微信转发、无需锁屏密码：
+直连模式可以在后台续期、查询当天签到状态、按设置提交签到与分享请求，并复查 Co 积分和能量体。开启每日分享后，若领克要求验证，请在领克 App 按提示操作。
 
 1. **切换模式**：在主页顶部卡片或「设置 → 运行方案切换」切换至 **直连协议模式**（确认单设备互踢提示）。
 2. **一键提取应用签名密钥（免抓包）**：在「设置 → 协议签名密钥与账号凭据」点击 **「一键提密钥」**——优先零流量读取本机领克官方 App 中的 `libkeyvault.so`；若未安装或受系统限制，自动回退仅从官方 CDN 拉取约 `130 KB` HTTP Range 切片在本地离线解析并加密写入 Keystore。
 3. **完成账号登录（二选一）**：
    - **应用内滑块 + 短信登录（免抓包推荐）**：点「滑块短信登录」→ 输入手机号 → 在内置 WebView 完成极验 v4 滑块 → 输入 6 位短信验证码自动获取 30 天 `RefreshToken`。
    - **从剪贴板一键导入**：若已在 iOS（Scriptable / 小火箭）或 PC 端配好凭据，复制迁移 JSON 后点「剪贴板导入」（或粘贴至输入框解析加密保存），复用原设备标识与 Token。
-4. **验收与防惊扰保护**：返回主页先点 **「只读查状态」**（不签到、不写防重锁）确认积分显示正常，再点 **「立即执行」** 完成闭环；可在「设置 → 协议任务参数」开关每日文章分享与调整积分复查延迟秒数（默认 `5` 秒）。
+4. **核对当天任务**。在「服务」点「查验」或「核对今日任务」，分别查看签到、分享和账户余额。查验不会提交签到或分享。直连模式明确读到今日未签到时，可选择「仅补签到」。同一账号建议只在手机或服务器其中一处开定时任务。
    - **被顶下线防惊扰保护**：若他机或本机重新登录领克官方 App 导致 `RefreshToken` 失效，后台任务会立即安全中止并推送高优先级告警（主页展示「重新登录 / 切回 Shizuku」快捷按钮），**绝不会擅自亮屏切回 Shizuku 惊扰用户**。
    - **一键清空**：可在设置页点击「清除全部协议密钥与凭据」彻底擦除协议数据（不影响 Shizuku、PIN 与标定数据）。
 
@@ -300,8 +293,13 @@
   最新版已升级为 8 路跨 6 云镜像（优先走腾讯 CNB 与 GitCode 国内直连）。如仍用早期旧版脚本导致直连 GitHub 超时，从上方 CNB 或 GitCode 直链全量覆盖更新一次脚本即可恢复国内免代理秒更。
 - **Q7（iOS 代理方案打不开 `http://lynkco.auto/` 或 MITM 抓不到 Token）**
   ① 确认代理开关已开且模块已启用，Safari 地址栏必须是纯 `http://lynkco.auto/`（不能写 `https://`）；② 若领克 App 证书绑定导致无法 MITM，无需抓包，直接改用免费 Scriptable 内置「一键获取签名密钥 + 短信滑块登录」全闭环跑通。
-- **Q8（签到后提示的 Co 积分和领克 App 差一点，或收不到 Bark 推送）**
-  ① 领克服务端分享积分存在数秒入账延迟，双端均已内置延迟复查（默认 `5` 秒，可在设置调大至 `8~10` 秒）；② 使用 Bark 推送时优先保持默认 `GET` 方式，核对 Bark Key 无多余斜杠或空格并在设置页点「测试」验证连通。
+- **Q8（签到成功，为什么 Co 积分没变？）**
+
+  在领克 App 的「我的 → 能量体 → 日常任务」查看签到。「分享热爱」是单独的任务，要求车主当日首次分享内容且当日被浏览。可在「我的 → Co 积分 → 日常任务」核对分享进度和实际奖励。
+
+  轻云签显示「已上报」时，接口已收到请求，浏览与奖励仍需核对。如果只返回连续签到任务，轻云签会保留待核对状态。遇到「分享待验证」时，请在领克 App 按提示验证和分享，无需为此补签。服务器用户可在执行日志的「查看步骤」中查看失败接口、HTTP 状态和响应类型。
+
+  如果收不到 Bark 推送，可在设置页测试通知渠道，并核对 Bark Key 是否带有多余的斜杠或空格。
 - **Q9（轻云签如何解锁 GRIC 实时车况与远程车控？）**
   ① 实时车况与行程轨迹需在 `/admin#gric` 通过 L2 一键自动回收或 L1 免 PAT 密文粘贴安全提取 `gricSecret`（全程 X25519 加密信封零明文）；② 远程车控与预约出行**默认关闭**，需管理员在 `/admin` 开启全站总开关，且用户本人在前台完成 50 秒强制风险免责阅读倒计时与二次确认后方可启用。
 - **Q10（为何管理员在后台看不到用户车况/轨迹/控车记录，或短信找回密码后历史车况需重拉？）**
@@ -440,6 +438,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 ---
 
 ## 版本更新日志
+
+- [Android 2.0.4](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.4) 区分插枪充电和固定预约，改进健康充电回执查询，增加每日签到与分享进度核对。
+- [服务器 2.0.2](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.2) 分开展示签到与分享、Co 积分和能量体变化。分享需要验证或上报结果不明时停止自动重试。
 
 - **[`v2.0.0`（Android）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.0) / [`win-v2.0.0`（Windows）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v2.0.0) / [`server-v2.0.0`（Web 服务端）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.0)（CloudCheck 2.0 端云一体里程碑正式版）**：
   - **端云扫码零顶号联动（`cclink://v1`）**：服务端 / Windows 桌面端登录托管唯一领克会话，生成 300 秒一次性 X25519 SVG 二维码（设备令牌 `ccm_*` 哈希落盘、最多 3 次错误自动销毁、支持设备列表查看与一键吊销）；Android 端扫码或粘贴链接即可加密同步账号状态、实时车况、行程与远控，切入云端模式自动停用本机闹钟与前台服务，杜绝多端互踢。

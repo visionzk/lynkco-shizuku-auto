@@ -127,7 +127,8 @@ object GricStatusParser {
         val bookChargeSts = firstStr(ev, "bookChargeSts")
         val rawIsPlugged = firstBool(ev, "isPluggedIn")
         val chargeSources = chargingObjects(data)
-        val healthChargingActive = chargeSources.firstNotNullOfOrNull { healthActive(it) }
+        val healthReadings = chargeSources.flatMap { readHealthFlags(it) }.distinct()
+        val healthChargingActive = healthReadings.singleOrNull()
         val healthChargingSupported = chargeSources.firstNotNullOfOrNull { healthSupported(it) }
 
         var isPluggedIn: Boolean? = when {
@@ -327,6 +328,7 @@ object GricStatusParser {
                 chargeSts = chargeSts,
                 healthChargingActive = healthChargingActive,
                 healthChargingSupported = healthChargingSupported,
+                healthChargingSignal = if (healthReadings.size > 1) HEALTH_CONFLICT else unknownHealthSignal(chargeSources),
                 bookingEnabled = bookChargeSts.chargeSwitch()?.takeIf { it },
                 powerKw = powerKw,
                 timeToFullMin = timeToFullMin
@@ -901,11 +903,18 @@ object GricStatusParser {
 
     private fun chargingObjects(vararg inputs: JsonElement?): List<JsonObject> = buildList {
         fun visit(value: JsonElement?, depth: Int) {
-            if (depth > 6 || size >= 80) return
+            if (depth > 8 || size >= 320) return
             when (value) {
                 is JsonObject -> {
                     add(value)
                     for (key in CHARGE_CONTAINERS) visit(value[key], depth + 1)
+                    // Firmware may move the same switch to another status block. Only
+                    // accept exact signal names, never echoed commands or history.
+                    for ((key, child) in value) {
+                        if (child !is JsonObject && child !is JsonArray) continue
+                        if (key in CHARGE_CONTAINERS || key.lowercase() in NON_TELEMETRY) continue
+                        visit(child, depth + 1)
+                    }
                 }
                 is JsonArray -> value.take(12).forEach { visit(it, depth + 1) }
                 else -> Unit
@@ -921,17 +930,40 @@ object GricStatusParser {
         "cycleChargingPlan", "timerDataList", "once", "singleChargingPlan", "healthCharging"
     )
 
-    private fun healthFlag(source: JsonObject, vararg keys: String): Boolean? =
-        keys.firstNotNullOfOrNull { key ->
-            val raw = source[key]
-            val value = (if (raw is JsonObject) raw["value"] else raw) as? JsonPrimitive
-            value?.contentOrNull?.trim()?.lowercase()?.removePrefix("health_charging_").chargeSwitch()
-        }
+    private val NON_TELEMETRY = setOf(
+        "command", "commands", "commandarguments", "request", "requestbody", "params",
+        "history", "records", "previous", "old", "example", "capabilities", "supportedfeatures"
+    )
+    private val HEALTH_KEYS = arrayOf(
+        "healthChargingActive", "isHealthChargeOpen", "healthChargeActive",
+        "isHealthChargingOpen", "health_charging_active", "healthChargeOpen"
+    )
+    private const val HEALTH_CONFLICT = "不同接口回读不一致"
+    private val SMALL_SIGNAL = Regex("""[0-9]{1,3}""")
 
-    private fun healthActive(source: JsonObject) =
-        healthFlag(source, "healthChargingActive", "isHealthChargeOpen", "healthChargeActive",
-            "isHealthChargingOpen", "health_charging_active", "healthChargeOpen")
-            ?: (source["healthCharging"] as? JsonObject)?.let { healthFlag(it, "active", "open") }
+    private fun healthValue(source: JsonObject, key: String): String? {
+        val raw = source[key]
+        val value = (if (raw is JsonObject) raw["value"] else raw) as? JsonPrimitive
+        return value?.contentOrNull?.trim()?.lowercase()?.removePrefix("health_charging_")?.removeSuffix(".0")
+    }
+
+    private fun healthFlag(source: JsonObject, vararg keys: String): Boolean? =
+        keys.firstNotNullOfOrNull { healthValue(source, it).chargeSwitch() }
+
+    // Keep only small enumerated codes for diagnosis. Never include untrusted text or identifiers.
+    private fun unknownHealthSignal(sources: List<JsonObject>): String =
+        sources.firstNotNullOfOrNull { source ->
+            HEALTH_KEYS.firstNotNullOfOrNull { key ->
+                healthValue(source, key)?.takeIf { it.matches(SMALL_SIGNAL) && it.chargeSwitch() == null }
+            }
+        }?.let { "未识别开关值 $it" }.orEmpty()
+
+    private fun readHealthFlags(source: JsonObject): List<Boolean> = buildList {
+        for (key in HEALTH_KEYS) healthValue(source, key).chargeSwitch()?.let(::add)
+        (source["healthCharging"] as? JsonObject)?.let { obj ->
+            for (key in listOf("active", "open")) healthValue(obj, key).chargeSwitch()?.let(::add)
+        }
+    }
 
     private fun healthSupported(source: JsonObject) =
         healthFlag(source, "healthChargingSupported", "healthChargeSupported",
@@ -951,7 +983,8 @@ object GricStatusParser {
         chargingPlanData: JsonElement? = null,
         oncePlanData: JsonElement? = null,
         preferOnce: Boolean = false,
-        timerPlanData: JsonElement? = null
+        timerPlanData: JsonElement? = null,
+        widgetStatusData: JsonElement? = null
     ): VehicleGricStatus {
         var chg = status.charging
         val qrObj = (qrvsData as? JsonObject)?.let { (it["data"] as? JsonObject) ?: it }
@@ -1000,16 +1033,22 @@ object GricStatusParser {
                 chg = chg.copy(targetSoc = target)
             }
         }
-        val sources = chargingObjects(qrObj, timerPlanData, chargingPlanData, bookingChargeData, oncePlanData, latestSocData)
-        val reportedHealth = (listOfNotNull(chg.healthChargingActive) + sources.mapNotNull { healthActive(it) }).distinct()
-        val health = reportedHealth.singleOrNull()
+        val sources = chargingObjects(qrObj, timerPlanData, chargingPlanData, bookingChargeData, oncePlanData, latestSocData, widgetStatusData)
+        val reportedHealth = (listOfNotNull(chg.healthChargingActive) + sources.flatMap { readHealthFlags(it) }).distinct()
+        val signal = if (reportedHealth.size > 1 || chg.healthChargingSignal == HEALTH_CONFLICT) HEALTH_CONFLICT
+            else chg.healthChargingSignal.ifBlank { unknownHealthSignal(sources) }
+        val health = reportedHealth.singleOrNull()?.takeUnless { signal == HEALTH_CONFLICT }
         val v2 = ChargeBookings.parse(bookingChargeData)
-        val daily = ChargeBookings.dailyPlan(ChargeBookings.parsePlan(chargingPlanData), ChargeBookings.parsePlan(timerPlanData))
+        val standard = ChargeBookings.parsePlan(chargingPlanData)
+        val timer = ChargeBookings.parsePlan(timerPlanData)
+        val daily = ChargeBookings.dailyPlan(standard, timer)
         val once = ChargeBookings.parsePlan(oncePlanData, repeat = false)
         val choices = if (preferOnce) listOf("单次" to once, "多时段" to v2, "每日" to daily)
             else listOf("多时段" to v2, "每日" to daily, "单次" to once)
         // A disabled placeholder in getBookingCharge must not mask an enabled daily timer.
-        val selected = choices.firstOrNull { it.second?.activeWindow == true }
+        val selected = choices.firstOrNull {
+            it.second?.activeWindow == true || it.second?.primary?.partialTimer == true
+        }
             ?: choices.firstOrNull { it.second?.active == true }
             ?: choices.firstOrNull { it.second?.primary != null }
         val booking = selected?.second
@@ -1021,17 +1060,31 @@ object GricStatusParser {
         val summary = buildList {
             if (scheduled) add("车况显示预约中")
             add("多时段 · " + (v2?.summary() ?: "未读到时段"))
+            v2?.primary?.id?.takeIf { it in 0..999 }?.let { add("分组 $it") }
             add("每日 · " + (daily?.summary() ?: "未读到时段"))
+            if (standard != null && timer != null && standard.summary() != timer.summary()) {
+                add("普通计划 · " + standard.summary())
+                add("定时计划 · " + timer.summary())
+            }
+            daily?.primary?.let { entry ->
+                val fields = listOfNotNull(
+                    if (daily === timer) "类型 6" else "类型 1",
+                    entry.timerId?.let { "定时器 $it" },
+                    entry.model?.let { "模式 $it" }
+                )
+                add(fields.joinToString(" · "))
+            }
             if (once != null) add("单次 · " + once.summary())
             add("健康充电 · " + when {
-                reportedHealth.size > 1 -> "不同接口回读不一致"
+                signal == HEALTH_CONFLICT -> HEALTH_CONFLICT
                 health == true -> "开启"
                 health == false -> "关闭"
-                else -> "未上报"
+                else -> signal.ifBlank { "未上报" }
             })
         }.joinToString("\n")
         chg = chg.copy(
             healthChargingActive = health,
+            healthChargingSignal = signal.takeIf { health == null }.orEmpty(),
             healthChargingSupported = chg.healthChargingSupported ?: sources.firstNotNullOfOrNull { healthSupported(it) },
             bookingEnabled = when {
                 slot?.enabled == true -> true
@@ -1039,9 +1092,11 @@ object GricStatusParser {
                 else -> slot?.enabled ?: chg.bookingEnabled
             },
             bookingGroupId = slot?.id.takeIf { booking === v2 },
+            bookingTimerId = slot?.timerId.takeIf { booking === daily && showWindow },
             bookingPriorityToSoc = booking?.priority,
             bookingRepeat = booking?.repeat,
             bookingSource = selected?.first.orEmpty().takeIf { showWindow }.orEmpty(),
+            bookingStartOnPlug = showWindow && slot?.onPlug == true,
             scheduledStart = if (showWindow) slot?.start.orEmpty() else chg.scheduledStart,
             scheduledEnd = if (showWindow) slot?.end.orEmpty() else chg.scheduledEnd,
             chargeReadbackSummary = summary

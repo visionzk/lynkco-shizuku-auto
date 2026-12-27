@@ -199,9 +199,79 @@ data class UiState(
     val controlInfoRefreshing: Boolean = false,
     val bookingChargeSaving: Boolean = false,
     val bookingChargeMessage: String = "",
+    val bookingNeedsReview: Boolean = false,
     val healthChargeBusy: Boolean = false,
     val healthChargeMessage: String = ""
 )
+
+private fun AppConfig.matchesCloud(source: AppConfig) =
+    connectionMode == ConnectionMode.CLOUD_LINKED && source.connectionMode == ConnectionMode.CLOUD_LINKED &&
+        cloudServerBaseUrl == source.cloudServerBaseUrl && cloudDeviceToken == source.cloudDeviceToken
+
+/** Only a task-centre result confirms a viewed share. Legacy share_ok is an acknowledgement. */
+internal fun UiState.withCloudDailyResult(
+    data: JsonObject, source: AppConfig, today: String, statusOnly: Boolean
+): UiState {
+    if (!config.matchesCloud(source)) return this
+    fun text(key: String) = (data[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    fun flag(key: String) = (data[key] as? JsonPrimitive)?.booleanOrNull
+    if (text("biz_date").ifBlank { today } != today) return this
+    val dayInfo = data["day_info"] as? JsonObject
+    val rawStatus = (dayInfo?.get("sign_status") as? JsonPrimitive)?.intOrNull
+    val sign = when {
+        rawStatus == 0 || rawStatus == 1 -> rawStatus
+        flag("already_signed") == true || flag("sign_ok") == true -> 1
+        else -> null
+    }
+    val share = data["share_detail"] as? JsonObject
+    val state = (share?.get("state") as? JsonPrimitive)?.contentOrNull
+    val task = flag("share_task_completed")
+    val previous = todayDone.takeIf {
+        it.date == today && protocolStatusSnapshot?.tokenSource == "cloud_linked"
+    }
+    val shareStatus = when {
+        task == true -> "shared"
+        state == "verification_required" -> "verification_required"
+        task == false || state == "incomplete" -> "not_shared"
+        state == "completed" -> "shared"
+        state == "disabled" || (share?.get("enabled") as? JsonPrimitive)?.booleanOrNull == false -> "disabled"
+        state == "reported" || (state == null && flag("share_ok") == true) -> "reported"
+        state == "failed" -> "failed"
+        statusOnly -> previous?.shareStatus?.ifBlank { null } ?: "unconfirmed"
+        else -> "unconfirmed"
+    }
+    val check = DailyDoneCheck(
+        done = sign == 1 && shareStatus in setOf("shared", "disabled"), date = today,
+        signStatus = when (sign) { 1 -> "already_signed"; 0 -> "not_signed"; else -> "unconfirmed" },
+        shareStatus = shareStatus
+    )
+    val points = text("point_after").ifBlank { text("co_points") }.ifBlank { text("point") }
+    val streak = text("continue_days")
+    val growth = text("growth_value")
+    val level = text("growth_level")
+    val snap = ProtocolStatusSnapshot(
+        tokenSource = "cloud_linked", alreadySigned = sign == 1, daySignStatus = sign, checkedDate = today,
+        dailyShareCompleted = when (shareStatus) { "shared" -> true; "not_shared" -> false; else -> null },
+        coPoints = points, growthLevel = level, growthValue = growth,
+        continueDays = streak.toIntOrNull(), tasksSummary = emptyList()
+    )
+    return copy(
+        todayDone = check, protocolStatusSnapshot = snap,
+        cloudCoPoints = points.ifBlank { cloudCoPoints }, cloudContinueDays = streak.ifBlank { cloudContinueDays },
+        cloudGrowthValue = growth.ifBlank { cloudGrowthValue }, cloudMemberLevel = level.ifBlank { cloudMemberLevel },
+        statusBanner = text("summary").ifBlank { "${snap.signText} · ${check.cloudShareText()}" }
+    )
+}
+
+internal fun DailyDoneCheck.cloudShareText(): String = when (shareStatus) {
+    "shared" -> "今日分享已完成"
+    "not_shared" -> "今日分享未完成"
+    "reported" -> "分享已上报，进度待核对"
+    "verification_required" -> "分享待验证"
+    "disabled" -> "已关闭分享"
+    "failed" -> "分享失败"
+    else -> "分享待核对"
+}
 
 class MainViewModel(
     private val container: AppContainer
@@ -270,8 +340,11 @@ class MainViewModel(
             } else {
                 cfg.shareMode != ShareMode.SIGN_ONLY
             }
-            val todayCheck = container.dailyDoneStore.isDoneToday(LynkCoClock.today(), requireShare)
             val recent = container.runArchiveStore.listRecent()
+            val todayCheck = container.dailyDoneStore.isDoneToday(LynkCoClock.today(), requireShare).let {
+                if (cfg.connectionMode == ConnectionMode.STANDALONE_LOCAL && cfg.executionMode == ExecutionMode.PROTOCOL_API)
+                    it.withLegacyShareHint(recent) else it
+            }
             val cal = container.calibrationStore.load()
             val rulesRaw = container.rulesRepository.readActiveRawJson()
             val rulesParsed = runCatching { container.rulesRepository.load() }.getOrNull()
@@ -337,7 +410,17 @@ class MainViewModel(
                 it.copy(
                     config = latestCfg,
                     configLoaded = true,
-                    todayDone = todayCheck,
+                    todayDone = if (latestCfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                        it.todayDone.takeIf { day ->
+                            latestCfg.matchesCloud(it.config) && day.date == todayCheck.date &&
+                                it.protocolStatusSnapshot?.tokenSource == "cloud_linked"
+                        } ?: DailyDoneCheck(false, todayCheck.date)
+                    } else todayCheck,
+                    protocolStatusSnapshot = it.protocolStatusSnapshot?.takeUnless { snap ->
+                        it.config.connectionMode != latestCfg.connectionMode || snap.checkedDate != todayCheck.date ||
+                            if (snap.tokenSource == "cloud_linked") !latestCfg.matchesCloud(it.config)
+                            else it.todayDone.runId != todayCheck.runId || it.config.executionMode != latestCfg.executionMode
+                    },
                     protocolState = protoState,
                     protocolHasSignSecrets = protoSecrets.hasRequiredSignSecrets(),
                     protocolHasCredentials = hasProtoCreds,
@@ -794,6 +877,7 @@ class MainViewModel(
                 nowIso = OffsetDateTime.now().toString()
             )
             container.protocolStateStore.save(nextState)
+            _state.update { it.copy(protocolStatusSnapshot = null, sessionProbe = null) }
             configMutex.withLock {
                 container.configStore.update {
                     it.copy(
@@ -983,7 +1067,7 @@ class MainViewModel(
         if (_state.value.controlInfoRefreshing) return
         if (page <= 1) {
             if (page == 1 && !_state.value.bookingChargeSaving && !_state.value.healthChargeBusy) {
-                _state.update { it.copy(bookingChargeMessage = "", healthChargeMessage = "") }
+                _state.update { it.copy(bookingChargeMessage = "", bookingNeedsReview = false, healthChargeMessage = "") }
             }
             refreshVehicleSnapshot(forceRefresh = true, fastOnly = page == 0)
             return
@@ -1514,6 +1598,30 @@ class MainViewModel(
                 if (latest?.healthChargingActive == target && result.commandStatus != "processing") break
             }
             receipt(healthChargeReceipt(target, latest, result.commandStatus))
+            if (result.commandStatus == "processing" && result.sessionId.isNotBlank()) {
+                val accepted = result
+                viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        val final = control.followHealthReceipt(accepted) ?: return@launch
+                        val snap = if (final.ok) container.vehicleController.refreshFastStatus(ChargeReadMode.HEALTH) else null
+                        if (control.uiState.value.lastResult != final) return@launch
+                        val car = container.vehicleController.uiState.value.snapshot?.gricVehicleDetail
+                        if (!final.vin.equals(car?.vin, true)) return@launch
+                        val charging = snap?.takeIf { it.ok && final.vin.equals(it.gricVehicleDetail?.vin, true) }
+                            ?.gricVehicleStatus?.charging
+                        val text = if (final.ok) healthChargeReceipt(target, charging, final.commandStatus)
+                            else final.message.ifBlank { "健康充电指令未确认" }
+                        _state.update { it.copy(healthChargeMessage = text) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        control.finishHealthWait(accepted.sessionId)
+                        if (control.uiState.value.lastResult?.sessionId == accepted.sessionId) {
+                            _state.update { it.copy(healthChargeMessage = "未读到最新车况，请稍后刷新核对") }
+                        }
+                    }
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -1589,9 +1697,9 @@ class MainViewModel(
 
     fun saveBookingCharge(bookingConfig: BookingChargeConfig) {
         if (_state.value.bookingChargeSaving) return
-        _state.update { it.copy(bookingChargeSaving = true, bookingChargeMessage = "正在核对原车预约…") }
-        fun receipt(message: String) {
-            _state.update { it.copy(bookingChargeMessage = message) }
+        _state.update { it.copy(bookingChargeSaving = true, bookingNeedsReview = false, bookingChargeMessage = "正在核对原车预约…") }
+        fun receipt(message: String, needsReview: Boolean = false) {
+            _state.update { it.copy(bookingChargeMessage = message, bookingNeedsReview = needsReview) }
             setBanner(message)
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1628,7 +1736,8 @@ class MainViewModel(
                     }
                 } else {
                     val result = container.remoteControlController.setBookingCharge(bookingConfig)
-                    receipt(result.message.ifBlank { "预约充电未确认，请刷新核对" })
+                    receipt(result.message.ifBlank { "预约充电未确认，请刷新核对" },
+                        needsReview = result.commandStatus in setOf("submitted", "processing", "unconfirmed"))
                     if (result.ok || result.commandStatus == "unconfirmed") {
                         val mode = when {
                             result.protocolVersion != "v1" -> ChargeReadMode.DEFAULT
@@ -1796,7 +1905,11 @@ class MainViewModel(
         }
     }
 
-    fun queryProtocolStatusOnly() {
+    fun queryProtocolStatusOnly() = readProtocolStatus(reconcile = false)
+
+    fun verifyTodayTasks() = readProtocolStatus(reconcile = true)
+
+    private fun readProtocolStatus(reconcile: Boolean) {
         if (_state.value.protocolBusy || _state.value.isRunning || _state.value.cloudBusy) return
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = container.configStore.load()
@@ -1809,7 +1922,7 @@ class MainViewModel(
                 try {
                     when (val res = repo.statusCheck()) {
                         is BackendResult.Fresh -> {
-                            applyCloudCheckinPayload(res.data, isStatusOnly = true)
+                            applyCloudCheckinPayload(res.data, cfg, isStatusOnly = true)
                         }
                         is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
                         is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
@@ -1821,13 +1934,15 @@ class MainViewModel(
                 }
                 return@launch
             }
-            _state.update { it.copy(protocolBusy = true, statusBanner = "正在只读查验领克线上状态...") }
+            _state.update { it.copy(protocolBusy = true, protocolStatusSnapshot = null, statusBanner = "正在核对签到和积分…") }
             try {
-                val snap = container.createProtocolEngine().queryStatusOnly()
+                val engine = container.createProtocolEngine()
+                val snap = if (reconcile && cfg.executionMode == ExecutionMode.PROTOCOL_API) engine.verifyTodayTasks()
+                    else engine.queryStatusOnly()
                 _state.update {
                     it.copy(
                         protocolStatusSnapshot = snap,
-                        statusBanner = "查验成功：${if (snap.alreadySigned) "今日已签到" else "今日待签到"} · Co积分 ${snap.coPoints} · 能量体 ${snap.growthValue}"
+                        statusBanner = "${snap.signText} · Co 积分 ${snap.coPoints} · 能量体 ${snap.growthValue}"
                     )
                 }
             } catch (e: Throwable) {
@@ -1972,13 +2087,33 @@ class MainViewModel(
         }
     }
 
-    fun runWorkflowNow(forceRun: Boolean = false, signOnlyOverride: Boolean = false) {
+    fun runWorkflowNow(forceRun: Boolean = false, signOnlyOverride: Boolean = false) =
+        launchDailyTask(forceRun, signOnlyOverride, checkedDay = null)
+
+    fun signOnlyAfterCheck() {
+        val snap = _state.value.protocolStatusSnapshot
+        if (snap?.daySignStatus != 0 || snap.checkedDate != LynkCoClock.today().toString()) {
+            setBanner("请先核对今天的签到状态")
+            return
+        }
+        launchDailyTask(forceRun = true, signOnlyOverride = true, checkedDay = snap.checkedDate)
+    }
+
+    private fun launchDailyTask(forceRun: Boolean, signOnlyOverride: Boolean, checkedDay: String?) {
         if (_state.value.isRunning || _state.value.protocolBusy || _state.value.cloudBusy) {
             setBanner("已有任务或协议操作正在运行，请等待完成")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = container.configStore.load()
+            if (checkedDay != null && (checkedDay != LynkCoClock.today().toString() ||
+                    cfg.connectionMode != ConnectionMode.STANDALONE_LOCAL ||
+                    cfg.executionMode != ExecutionMode.PROTOCOL_API ||
+                    _state.value.protocolStatusSnapshot?.daySignStatus != 0)
+            ) {
+                setBanner("日期或执行模式已变更，请重新核对签到状态")
+                return@launch
+            }
             if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
                 val repo = container.getCloudBackendRepository(cfg) ?: run {
                     setBanner("未配置云端联动地址，请先扫码绑定")
@@ -1988,7 +2123,7 @@ class MainViewModel(
                 try {
                     when (val res = repo.runDailyNow()) {
                         is BackendResult.Fresh -> {
-                            applyCloudCheckinPayload(res.data, isStatusOnly = false)
+                            applyCloudCheckinPayload(res.data, cfg, isStatusOnly = false)
                         }
                         is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
                         is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
@@ -2000,7 +2135,7 @@ class MainViewModel(
                 }
                 return@launch
             }
-            _state.update { it.copy(isRunning = true, liveStage = "INIT", statusBanner = "任务已启动...") }
+            _state.update { it.copy(isRunning = true, liveStage = "INIT", protocolStatusSnapshot = null, statusBanner = "任务已启动…") }
             try {
                 val record = container.executionDispatcher.run(
                     options = WorkflowRunOptions(
@@ -2013,10 +2148,12 @@ class MainViewModel(
                         _state.update { it.copy(liveStage = stage) }
                     }
                 )
-                val summary = when (record.status) {
-                    "success" -> "执行成功：签到(${record.signStatus}) / 分享(${record.shareStatus})"
-                    "skipped" -> "今日已完成，已按当日锁跳过"
-                    else -> "执行失败：${record.error}"
+                val summary = when {
+                    record.signNeedsCheck || record.shareVerificationRequired || record.partialDaily -> record.stepSummary
+                    record.pointsPending -> "${record.signLabel} · 积分待核对"
+                    record.status == "success" -> record.stepSummary
+                    record.status == "skipped" -> "今日任务已完成，已跳过"
+                    else -> record.error.ifBlank { record.stepSummary }
                 }
                 _state.update { it.copy(lastRunResult = record, statusBanner = SecretMasker.redact(summary)) }
             } catch (e: Throwable) {
@@ -2334,7 +2471,7 @@ class MainViewModel(
 
     fun selectBoundVehicle(vin: String) {
         val cleaned = vin.trim()
-        _state.update { it.copy(selectedVehicleVin = cleaned, healthChargeMessage = "", bookingChargeMessage = "") }
+        _state.update { it.copy(selectedVehicleVin = cleaned, healthChargeMessage = "", bookingChargeMessage = "", bookingNeedsReview = false) }
         if (_state.value.config.selectedCarModelOverride.isNotBlank()) {
             updateLocalPrefFast { it.copy(selectedCarModelOverride = "") }
         }
@@ -2985,42 +3122,8 @@ class MainViewModel(
         }
     }
 
-    private fun applyCloudCheckinPayload(data: JsonObject, isStatusOnly: Boolean) {
-        val pts = (data["point_after"] ?: data["co_points"] ?: data["point"])
-            ?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
-        val streak = (data["continue_days"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val growth = (data["growth_value"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val level = (data["growth_level"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val alreadySigned = (data["already_signed"] as? JsonPrimitive)?.booleanOrNull == true ||
-            (data["sign_ok"] as? JsonPrimitive)?.booleanOrNull == true
-        val summary = (data["summary"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-
-        _state.update { cur ->
-            cur.copy(
-                todayDone = if (alreadySigned) cur.todayDone.copy(done = true) else cur.todayDone,
-                cloudCoPoints = pts.ifBlank { cur.cloudCoPoints },
-                cloudContinueDays = streak.ifBlank { cur.cloudContinueDays },
-                cloudGrowthValue = growth.ifBlank { cur.cloudGrowthValue },
-                cloudMemberLevel = level.ifBlank { cur.cloudMemberLevel },
-                protocolStatusSnapshot = ProtocolStatusSnapshot(
-                    tokenSource = "cloud_linked",
-                    alreadySigned = alreadySigned,
-                    coPoints = pts.ifBlank { cur.cloudCoPoints },
-                    growthLevel = level.ifBlank { cur.cloudMemberLevel },
-                    growthValue = growth.ifBlank { cur.cloudGrowthValue },
-                    continueDays = streak.ifBlank { cur.cloudContinueDays }.toIntOrNull(),
-                    tasksSummary = emptyList()
-                )
-            )
-        }
-        val msg = summary.ifBlank {
-            if (isStatusOnly) {
-                "云端查验完成：${if (alreadySigned) "今日已签到" else "今日待签到"}${if (pts.isNotBlank()) " · Co积分 $pts" else ""}"
-            } else {
-                "云端执行完成${if (pts.isNotBlank()) " · Co积分 $pts" else ""}"
-            }
-        }
-        setBanner(msg)
+    private fun applyCloudCheckinPayload(data: JsonObject, source: AppConfig, isStatusOnly: Boolean) {
+        _state.update { it.withCloudDailyResult(data, source, LynkCoClock.today().toString(), isStatusOnly) }
     }
 
     private fun parseCloudRemoteControlResult(

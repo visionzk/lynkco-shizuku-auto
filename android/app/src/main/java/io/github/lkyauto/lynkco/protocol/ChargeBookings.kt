@@ -30,20 +30,75 @@ private fun JsonObject.planTime(vararg keys: String): String? = keys.firstNotNul
     } else value)
 }
 
-internal data class ChargeSlot(val raw: JsonObject, private val planEnabled: Boolean? = null) {
+private val plugFields = listOf("isPlugInGunCharging", "plugInGunCharging")
+private const val PLUG_START = "PLUG_IN_GUN_CHARGING"
+
+internal data class ChargeSlot(
+    val raw: JsonObject,
+    private val planEnabled: Boolean? = null,
+    private val parent: JsonObject? = null
+) {
+    private fun field(key: String) = raw.text(key) ?: parent?.text(key)
     val id = raw.text("id")?.toIntOrNull()?.takeIf { it >= 0 }
-    val timerId = raw.text("timerId")?.takeIf { it.length in 1..6 && it.all(Char::isDigit) }
-    val start = raw.planTime("startTime", "scheduledTime", "chargeStartTime", "chargingStartTime")
-    val end = raw.planTime("endTime", "chargeEndTime", "chargingEndTime")
+    val timerId = field("timerId")?.takeIf { it.length in 1..6 && it.all(Char::isDigit) }
+    val onPlug = plugFields.any { field(it).chargeSwitch() == true } ||
+        listOf("startTime", "scheduledTime", "chargeMode", "model").any {
+            field(it).equals(PLUG_START, ignoreCase = true)
+        }
+    val target = field("target")?.toIntOrNull()?.takeIf { it in 1..100 }
+    val model = field("model")?.takeIf { it.length == 1 && it[0] in '0'..'9' }
+    val start = if (onPlug) null else raw.planTime(
+        "startTime", "scheduledTime", "chargeStartTime", "chargingStartTime", "startTimeofDay", "startTimeOfDay"
+    )
+    val end = raw.planTime("endTime", "chargeEndTime", "chargingEndTime", "endTimeofDay", "endTimeOfDay")
     val enabled = raw.planEnabled() ?: planEnabled
-    val hasWindow get() = start != null && end != null && start != end
+    val hasWindow get() = (onPlug || start != null) && end != null && start != end
+    // An active timer with an ID and an end time is still the user's timer.
+    // Without an explicit plug-in flag its missing start remains unknown.
+    val partialTimer get() = enabled == true && timerId != null && start == null && end != null && !onPlug
+
+    /**
+     * Preserve a timer's clock format. An explicit plug-in flag takes precedence
+     * over its cached clock. Only a user edit to a fixed start clears that flag.
+     */
+    fun writeTimes(body: JsonObjectBuilder, config: BookingChargeConfig, startKey: String, v2: Boolean = false) {
+        fun wireClock(key: String, value: String): String {
+            // The v2 setter requires HH:mm even when its getter includes seconds.
+            if (v2 && config.enabled) return value
+            val old = raw.text(key) ?: return value
+            if (!config.enabled && (raw.planTime(key) != null || old.equals(PLUG_START, true))) return old
+            if (raw.planTime(key) == null) return value
+            return when {
+                old.length == 4 && old.all(Char::isDigit) -> value.replace(":", "")
+                old.count { it == ':' } == 2 -> "$value:00"
+                else -> value
+            }
+        }
+        val startValue = wireClock(startKey, config.startTime)
+        if (startValue.isNotBlank()) body.put(startKey, startValue)
+        body.put("endTime", wireClock("endTime", config.endTime))
+        for (key in plugFields) {
+            val original = (raw[key] ?: parent?.get(key)) as? JsonPrimitive ?: continue
+            val flag = original.contentOrNull?.trim()?.lowercase() ?: continue
+            // Do not invent a numeric mode or pass unrelated response fields to a setter.
+            val value = when (flag) {
+                "0", "1" -> if (original.isString) JsonPrimitive("0") else JsonPrimitive(0)
+                "true", "false" -> if (original.isString) JsonPrimitive("false") else JsonPrimitive(false)
+                "on", "off" -> JsonPrimitive("off")
+                else -> continue
+            }
+            body.put(key, if (config.enabled) value else original)
+        }
+    }
 
     fun matches(config: BookingChargeConfig): Boolean =
-        enabled == config.enabled && (!config.enabled || start == config.startTime && end == config.endTime)
+        enabled == config.enabled && (!config.enabled || !onPlug && start == config.startTime && end == config.endTime)
 
     fun describe(): String = when {
         enabled == false -> "已关闭"
+        onPlug -> "插枪后开始" + (end?.let { "，$it 结束" } ?: "")
         start != null && end != null -> "$start–$end"
+        partialTimer -> "开始方式待确认，$end 结束"
         else -> "状态未知"
     }
 }
@@ -61,7 +116,9 @@ internal data class ChargeBookings(
 
     fun summary(): String = when {
         slots.isEmpty() -> "未返回时段"
-        primary?.enabled == false -> if (primary.hasWindow) "${primary.start}–${primary.end} 关闭" else "关闭"
+        primary?.enabled == false -> if (primary.hasWindow && !primary.onPlug) "${primary.start}–${primary.end} 关闭" else "关闭"
+        primary?.partialTimer == true -> primary.describe() + " 开启"
+        primary?.onPlug == true -> primary.describe() + if (active) " 开启" else " 开关未知"
         primary?.hasWindow == true -> primary.describe() + if (active) " 开启" else " 开关未知"
         active -> "开启，时段未知"
         else -> "状态未知"
@@ -69,6 +126,9 @@ internal data class ChargeBookings(
 
     fun forGroup(id: Int): ChargeSlot? = slots.firstOrNull { it.id == id }
         ?: slots.singleOrNull()?.takeIf { it.id == null }
+
+    fun forTimer(timerId: String?): ChargeSlot? = if (timerId == null) primary
+        else slots.singleOrNull { it.timerId == timerId }
 
     fun targetId(requested: Int): Int {
         val active = slots.filter { it.enabled == true }
@@ -85,8 +145,7 @@ internal data class ChargeBookings(
         }
         val changed = buildJsonObject {
             put("id", id)
-            put("startTime", config.startTime)
-            put("endTime", config.endTime)
+            (target ?: ChargeSlot(JsonObject(emptyMap()))).writeTimes(this, config, "startTime", v2 = true)
             put("sts", if (config.enabled) 1 else 0)
         }
         return buildJsonObject {
@@ -105,11 +164,13 @@ internal data class ChargeBookings(
         // The existing v1 setter uses bizType 6. Some read responses for type 1 only contain SOC.
         const val TIMER_TYPE = 6
 
-        fun needsTimerRead(v2: ChargeBookings?, daily: ChargeBookings?): Boolean =
-            v2?.activeWindow != true && daily?.activeWindow != true
+        // The standard plan can contain a valid but stale daily clock. When v2
+        // is inactive, read the same business type that setChargingPlan uses.
+        fun needsTimerRead(v2: ChargeBookings?): Boolean = v2?.activeWindow != true
 
         fun dailyPlan(standard: ChargeBookings?, timer: ChargeBookings?): ChargeBookings? {
-            val plans = listOfNotNull(standard, timer)
+            if (timer?.primary?.partialTimer == true) return timer
+            val plans = listOfNotNull(timer, standard)
             return plans.firstOrNull { it.activeWindow } ?: plans.firstOrNull { it.active }
                 ?: plans.firstOrNull { it.primary?.hasWindow == true } ?: plans.firstOrNull()
         }
@@ -120,9 +181,10 @@ internal data class ChargeBookings(
             val detail = data["bookingDetailSetting"] as? JsonObject ?: data
             val rows = detail["settings"] as? JsonArray ?: data["settings"] as? JsonArray
             val slots = when {
-                rows != null -> rows.map { ChargeSlot(it as? JsonObject ?: return null) }
+                rows != null -> rows.map { ChargeSlot(it as? JsonObject ?: return null, detail.planEnabled(), detail) }
                 data["bookingDetailSetting"] is JsonNull || detail["settings"] is JsonNull -> emptyList()
-                detail.containsKey("startTime") || detail.containsKey("scheduledTime") -> listOf(ChargeSlot(detail))
+                detail.containsKey("startTime") || detail.containsKey("scheduledTime") ||
+                    detail.containsKey("endTime") -> listOf(ChargeSlot(detail))
                 else -> return null
             }
             return ChargeBookings(slots, (detail.text("priorityToSoc") ?: data.text("priorityToSoc")).chargeSwitch(), repeat)
@@ -133,20 +195,23 @@ internal data class ChargeBookings(
             val root = raw as? JsonObject
             val data = root?.get("data")?.takeUnless { it is JsonNull } ?: raw
             val obj = data as? JsonObject
-            val value = obj?.get("chargingPlan") ?: obj?.get("chargingPlanInfo")
-                ?: (if (repeat) obj?.get("cycleChargingPlan") else obj?.get("once") ?: obj?.get("singleChargingPlan"))
-                ?: data
+            val keys = if (repeat) listOf("chargingPlan", "chargingPlanInfo", "cycleChargingPlan")
+                else listOf("chargingPlan", "chargingPlanInfo", "once", "singleChargingPlan")
+            val value = keys.firstNotNullOfOrNull { key ->
+                obj?.get(key)?.takeIf { it is JsonArray || it is JsonObject }
+            } ?: data
             val plan = value as? JsonObject
             val rows = value as? JsonArray ?: plan?.get("timerDataList") as? JsonArray
                 ?: plan?.get("timers") as? JsonArray ?: plan?.get("settings") as? JsonArray
+                ?: plan?.get("reservationChargeTaskList") as? JsonArray
             val enabled = plan?.planEnabled() ?: obj?.planEnabled()
             val slots = when {
-                rows != null -> rows.mapNotNull { (it as? JsonObject)?.let { row -> ChargeSlot(row, enabled) } }
-                plan != null -> listOf(ChargeSlot(plan, enabled))
+                rows != null -> rows.mapNotNull { (it as? JsonObject)?.let { row -> ChargeSlot(row, enabled, plan ?: obj) } }
+                plan != null -> listOf(ChargeSlot(plan, enabled, obj))
                 else -> return null
             }
             // A target-SOC response or generic success envelope alone is not a reservation.
-            val timers = slots.filter { it.start != null || it.end != null }
+            val timers = slots.filter { it.start != null || it.end != null || it.onPlug }
             return if (timers.isEmpty()) null else ChargeBookings(timers, null, repeat)
         }
     }
@@ -155,9 +220,11 @@ internal data class ChargeBookings(
 internal fun bookingV1Payload(config: BookingChargeConfig, existing: ChargeSlot? = null): String = buildJsonObject {
     put("bizType", ChargeBookings.TIMER_TYPE.toString())
     put("command", if (config.enabled) "start" else "stop")
-    put("target", existing?.raw?.text("target")?.toIntOrNull()?.takeIf { it in 1..100 }?.toString() ?: "100")
-    put("model", "1")
-    put(if (config.repeat) "startTime" else "scheduledTime", config.startTime)
-    put("endTime", config.endTime)
+    put("target", existing?.target?.toString() ?: "100")
+    // Preserve the vehicle's existing fixed mode. Numeric model values do not
+    // establish a plug-in mode by themselves.
+    put("model", existing?.takeUnless { it.onPlug && config.enabled }?.model ?: "1")
+    (existing ?: ChargeSlot(JsonObject(emptyMap()))).writeTimes(this, config,
+        if (config.repeat) "startTime" else "scheduledTime")
     put("timerId", if (config.repeat) existing?.timerId ?: "2" else "")
 }.toString()

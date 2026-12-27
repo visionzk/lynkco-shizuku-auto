@@ -258,10 +258,16 @@ fun DashboardScreen(
                     TextButton(onClick = { viewModel.refreshAll() }) { Text("刷新") }
                 }
                 Text(
-                    text = if (uiState.todayDone.done) {
-                        "今日已完成（签到：${uiState.todayDone.signStatus} / 分享：${uiState.todayDone.shareStatus}）"
-                    } else {
-                        "今日待执行"
+                    text = when {
+                        uiState.config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED ->
+                            uiState.protocolStatusSnapshot?.takeIf {
+                                it.tokenSource == "cloud_linked" &&
+                                    it.checkedDate == io.github.lkyauto.lynkco.state.LynkCoClock.today().toString()
+                            }?.let { "${it.signText} · ${uiState.todayDone.cloudShareText()}" } ?: "云端进度待查验"
+                        isProtocol && uiState.todayDone.signNeedsCheck -> "签到待核对"
+                        isProtocol && uiState.todayDone.shareVerificationPending -> "分享待验证"
+                        uiState.todayDone.done -> "今日已完成"
+                        else -> "今日待执行"
                     },
                     color = if (uiState.todayDone.done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
                     fontWeight = FontWeight.SemiBold
@@ -542,7 +548,7 @@ fun DashboardScreen(
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("线上实时状态（只读）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                         Text(
-                            "签到：${if (snap.alreadySigned) "今日已签到" else "今日待签到"} · 连签：${snap.continueDays ?: "-"} 天",
+                            "签到：${snap.signText} · 连签：${snap.continueDays ?: "-"} 天",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Text(
@@ -576,23 +582,23 @@ fun DashboardScreen(
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    "$modeTag ${rec.startedAtIso.take(19).replace('T', ' ')}  [${rec.status}]",
+                                    "$modeTag ${rec.startedAtIso.take(19).replace('T', ' ')}  [${rec.displayStatus}]",
                                     fontWeight = FontWeight.SemiBold,
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Text(
-                                    "签到：${rec.signStatus.ifBlank { "-" }} · 分享：${rec.shareStatus.ifBlank { "-" }}",
+                                    rec.stepSummary,
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 if (rec.coPoints.isNotBlank() || rec.energy.isNotBlank()) {
                                     Text(
-                                        "Co 积分：${rec.coPoints.ifBlank { "-" }} · 能量体：${rec.energy.ifBlank { "-" }}",
+                                        "${rec.pointReview.ifBlank { "Co 积分 ${rec.coPoints.ifBlank { "-" }}" }} · 能量体 ${rec.energy.ifBlank { "-" }}",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
-                                if (rec.error.isNotBlank()) {
+                                if (rec.displayReason.isNotBlank()) {
                                     Text(
-                                        rec.error,
+                                        rec.displayReason,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.error
                                     )

@@ -634,8 +634,7 @@ class GricApiClient(
 
             val enrichedStatus = if (includeExtended && vehicleStatus != null) {
                 val timerPlan = if (ChargeBookings.needsTimerRead(
-                        ChargeBookings.parse(extResults["gric_charge_booking"]),
-                        ChargeBookings.parsePlan(extResults["gric_charge_plan_new"])
+                        ChargeBookings.parse(extResults["gric_charge_booking"])
                     )
                 ) safeExt("gric_charge_timer_plan") {
                     val type = ChargeBookings.TIMER_TYPE
@@ -648,7 +647,8 @@ class GricApiClient(
                     latestSocData = extResults["gric_charge_latest_soc"],
                     chargingPlanData = extResults["gric_charge_plan_new"],
                     oncePlanData = extResults["gric_charge_once_plan"],
-                    timerPlanData = timerPlan
+                    timerPlanData = timerPlan,
+                    widgetStatusData = extResults["gric_widget_status"]
                 )
             } else {
                 vehicleStatus
@@ -1027,6 +1027,9 @@ class GricApiClient(
                 // daily timer. Read both for the same vehicle before choosing.
                 coroutineScope {
                     val tasks = buildMap {
+                        if (chargeReadMode == ChargeReadMode.HEALTH && parsed.charging.healthChargingActive == null) {
+                            put("widget_status", async { readMeta(EP_GRIC_WIDGET_STATUS) })
+                        }
                         put("booking_charge", async { readMeta(EP_GRIC_CHARGE_BOOKING) })
                         put("charging_plan", async { readMeta(EP_GRIC_CHARGE_PLAN_NEW) })
                         put("latest_soc", async { readMeta(EP_GRIC_CHARGE_LATEST_SOC) })
@@ -1040,16 +1043,16 @@ class GricApiClient(
                     for ((key, task) in tasks) chargeMeta[key] = task.await() ?: JsonNull
                 }
                 val checkTimer = chargeReadMode == ChargeReadMode.DAILY_V1 || chargeReadMode == ChargeReadMode.HEALTH ||
-                    parsed.charging.isScheduledCharging == true || parsed.charging.bookingEnabled == true
-                val timerPlan = if (checkTimer && ChargeBookings.needsTimerRead(
-                        ChargeBookings.parse(chargeMeta["booking_charge"]),
-                        ChargeBookings.parsePlan(chargeMeta["charging_plan"])
-                    )
-                ) readMeta(EP_GRIC_CHARGE_PLAN_NEW, ChargeBookings.TIMER_TYPE) else null
+                    parsed.charging.isScheduledCharging == true || parsed.charging.bookingEnabled == true ||
+                    ChargeBookings.parsePlan(chargeMeta["charging_plan"])?.active == true
+                val timerPlan = if (checkTimer && ChargeBookings.needsTimerRead(ChargeBookings.parse(chargeMeta["booking_charge"]))) {
+                    readMeta(EP_GRIC_CHARGE_PLAN_NEW, ChargeBookings.TIMER_TYPE)
+                } else null
                 parsed = GricStatusParser.enrichChargingStatusWithMeta(
                     status = parsed,
                     timerPlanData = timerPlan,
                     qrvsData = chargeMeta.remove("qrvs"),
+                    widgetStatusData = chargeMeta.remove("widget_status"),
                     bookingChargeData = chargeMeta["booking_charge"],
                     chargingPlanData = chargeMeta["charging_plan"],
                     oncePlanData = chargeMeta["once_charging_plan"],
@@ -1160,7 +1163,10 @@ class GricApiClient(
     ): BookingChargeResult {
         val cleanedSecret = gricSecret.trim()
         require(cleanedSecret.isNotEmpty()) { "未配置 GRIC_SECRET（gricSecret）" }
-        val start = normalizeClockTime(config.startTime)
+        // A genuine plug-in reservation may have an end time only. It can
+        // be stopped without synthesizing a fixed start or changing its mode.
+        val stopPlug = !config.enabled && config.repeat && config.startTime.isBlank()
+        val start = if (stopPlug) "" else normalizeClockTime(config.startTime)
         val end = normalizeClockTime(config.endTime)
         if (start == null || end == null || (config.enabled && start == end)) {
             return BookingChargeResult(message = "预约充电需要不同的开始和结束时间，格式为 HH:mm")
@@ -1196,13 +1202,15 @@ class GricApiClient(
                 read(EP_GRIC_CHARGE_PLAN_NEW, type)
             }?.takeIf { it.isOk() }?.let { ChargeBookings.parsePlan(it.dataElement) }
             val standard = if (request.repeat && previous?.activeWindow != true) readDaily(1) else null
-            val timer = if (request.repeat && ChargeBookings.needsTimerRead(previous, standard)) {
+            val timer = if (request.repeat && ChargeBookings.needsTimerRead(previous)) {
                 readDaily(ChargeBookings.TIMER_TYPE)
             } else null
             val daily = ChargeBookings.dailyPlan(standard, timer)
             val dailyType = if (timer != null && daily === timer) ChargeBookings.TIMER_TYPE else 1
-            val useDaily = daily?.primary?.hasWindow == true &&
-                (daily.active || previous?.primary == null && daily.primary.enabled == false)
+            val useDaily = daily?.primary?.let { timerSlot ->
+                timerSlot.partialTimer || (timerSlot.hasWindow &&
+                    (daily.active || previous?.primary == null && timerSlot.enabled == false))
+            } == true
             if (!useDaily && current?.isOk() == true && previous == null &&
                 (current.dataElement as? JsonObject)?.isNotEmpty() == true
             ) {
@@ -1213,11 +1221,26 @@ class GricApiClient(
             }
             val bookings = previous ?: ChargeBookings(emptyList(), null)
             val group = bookings.targetId(request.groupId)
+            val existing = if (useDaily) daily?.primary else bookings.forGroup(group)
+            if (request.repeat && request.observedTimerId != null &&
+                (!useDaily || request.observedTimerId != existing?.timerId)) {
+                return BookingChargeResult(message = "原车定时器已变化或暂时无法读取，未下发。请刷新后再编辑")
+            }
+            if (request.repeat && request.observedGroup &&
+                (useDaily || existing?.id != request.groupId || group != request.groupId)) {
+                return BookingChargeResult(message = "原车预约分组已变化或暂时无法读取，未下发。请刷新后再编辑")
+            }
+            if (stopPlug && existing?.onPlug != true) {
+                return BookingChargeResult(message = "原车开始方式已变化，未关闭预约。请刷新核对")
+            }
             var version = "v2"
             var response = if (!useDaily && current?.isOk() == true) {
                 send(EP_GRIC_CHARGE_SET_BOOKING_V2, bookings.v2Payload(request))
             } else null
             if (response == null || (!response.isOk() && canUseAlternatePlanApi(response))) {
+                if ((stopPlug && !useDaily) || (request.repeat && request.observedGroup)) {
+                    return BookingChargeResult(message = "原车未接受此分组的更改，请在领克 App 核对")
+                }
                 version = "v1"
                 response = send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request, daily?.primary))
             }
@@ -1228,11 +1251,20 @@ class GricApiClient(
                 )
             }
             val sid = RemoteControlEngine.dispatchReference(response)
+            val requested = if (request.enabled) "$start–$end" else "关闭预约"
+            val source = when {
+                version == "v2" -> "多时段"
+                request.repeat -> "每日"
+                else -> "单次"
+            }
+            val expectedTimer = daily?.primary?.timerId.takeIf { version == "v1" && request.repeat }
+            fun readSlot(plan: ChargeBookings?): ChargeSlot? =
+                if (version == "v2") plan?.forGroup(group) else plan?.forTimer(expectedTimer)
             val accepted = BookingChargeResult(
                 ok = true, protocolVersion = version, sessionId = sid,
                 commandStatus = if (sid.isBlank()) "submitted" else "processing",
                 enabled = request.enabled, startTime = start, endTime = end,
-                message = "预约指令已受理，暂未读到原车确认。请稍后下拉刷新核对"
+                message = "$source · 已请求$requested，暂未读到原车确认。请下拉刷新核对"
             )
             val checkEndpoint = when {
                 version == "v2" -> EP_GRIC_CHARGE_BOOKING
@@ -1243,8 +1275,9 @@ class GricApiClient(
             var poll = sid.isNotBlank()
             var result = RemoteControlEngine.normalizeCommandStatus(response)
             // Never replay an acknowledged write. Only poll its status and read the same vehicle.
-            for (attempt in 0..2) {
-                if (attempt > 0) sleepFn(900L * attempt)
+            for ((attempt, wait) in listOf(0L, 900L, 1_800L, 3_000L, 4_000L).withIndex()) {
+                if (attempt >= 3 && last == null && !poll) break
+                if (wait > 0) sleepFn(wait)
                 if (poll && result.status in setOf("processing", "unknown")) {
                     val polled = readChargeResult {
                         queryRemoteControlProcessResult(chosen, sid, cleanedSecret, lynkcoAppsecret)
@@ -1256,27 +1289,42 @@ class GricApiClient(
                     val reason = SecretMasker.redact(result.message.ifBlank { "原车未执行预约充电指令" }).take(120)
                     return accepted.copy(ok = false, commandStatus = "failed", message = reason)
                 }
-                val check = readChargeResult { read(checkEndpoint, dailyType) } ?: break
-                if (!check.isOk()) break
-                val actual = (if (version == "v2") ChargeBookings.parse(check.dataElement)
-                    else ChargeBookings.parsePlan(check.dataElement, request.repeat)) ?: continue
+                // A type-6 timer can appear for the first time after the write.
+                // A cached type-1 clock is insufficient if the setter's own timer is now present.
+                val dailyCheck = version == "v1" && request.repeat
+                val check = readChargeResult {
+                    read(checkEndpoint, if (dailyCheck) ChargeBookings.TIMER_TYPE else dailyType)
+                }
+                val payload = check?.takeIf { it.isOk() }?.dataElement
+                val actual = when {
+                    version == "v2" -> ChargeBookings.parse(payload)
+                    !request.repeat -> ChargeBookings.parsePlan(payload, repeat = false)
+                    else -> ChargeBookings.parsePlan(payload) ?: if (dailyType == 1) readDaily(1) else null
+                } ?: continue
                 last = actual
-                val slot = if (version == "v2") actual.forGroup(group) else actual.primary
+                val slot = readSlot(actual)
                 val off = !request.enabled && version == "v2" && previous?.active == true &&
-                    actual.slots.isEmpty() && (check.dataElement as? JsonObject)?.get("settings") is JsonArray
+                    actual.slots.isEmpty() && (payload as? JsonObject)?.get("settings") is JsonArray
                 if (off || (slot?.matches(request) == true &&
                         (version != "v2" || actual.priority == null || actual.priority == request.priorityToSoc))) {
                     val time = if (request.enabled) "$start–$end" else "已关闭"
                     return accepted.copy(commandStatus = "verified", message = "原车已回读确认，预约充电$time")
                 }
             }
-            val actual = if (version == "v2") last?.forGroup(group) else last?.primary
-            if (last == null) accepted else accepted.copy(
-                ok = false, commandStatus = "unconfirmed",
-                message = if (actual?.enabled == true && actual.hasWindow) {
-                    "尚未确认更改，当前回读时段为${actual.describe()}。请稍后下拉刷新"
-                } else "已受理，尚未回读到匹配的预约时段。请下拉刷新核对"
-            )
+            val actual = readSlot(last)
+            if (last == null) accepted else {
+                val observed = when {
+                    actual == null -> "未读到同一条预约"
+                    actual.enabled == false -> "预约已关闭"
+                    actual.enabled != true -> "开关待确认"
+                    actual.hasWindow || actual.onPlug -> actual.describe()
+                    else -> "时段待确认"
+                }
+                accepted.copy(
+                    ok = false, commandStatus = "unconfirmed",
+                    message = "$source · 已请求$requested，尚未确认更改。\n原车回读为$observed，请下拉刷新核对"
+                )
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exc: Exception) {

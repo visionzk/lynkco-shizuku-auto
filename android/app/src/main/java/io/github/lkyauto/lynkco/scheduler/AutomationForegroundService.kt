@@ -70,6 +70,15 @@ internal object ServiceLifecyclePolicy {
     fun startStickyMode(keepAliveEnabled: Boolean): Int =
         if (keepAliveEnabled) Service.START_STICKY else Service.START_NOT_STICKY
 
+    fun shouldRetryDaily(record: RunRecord, triggeredByAlarm: Boolean, isRetry: Boolean): Boolean {
+        if (!triggeredByAlarm || isRetry || record.shareVerificationRequired || record.signNeedsCheck ||
+            record.shareStatus in setOf("reported", "unconfirmed", "not_shared")
+        ) return false
+        val failedStep = record.status == "failed" ||
+            (record.status == "partial" && record.shareStatus == "failed")
+        return failedStep && !isNonRetryableError(record.error)
+    }
+
     fun isNonRetryableError(error: String): Boolean {
         if (error.isBlank()) return false
         return NON_RETRYABLE_KEYWORDS.any { error.contains(it, ignoreCase = true) }
@@ -86,7 +95,9 @@ internal object ServiceLifecyclePolicy {
         "未配置",
         "签名密钥",
         "账号凭据",
-        "未找到有效"
+        "未找到有效",
+        "share.need.validate.check",
+        "领克要求验证分享"
     )
 }
 
@@ -200,12 +211,9 @@ class AutomationForegroundService : Service() {
                         val record = runner?.invoke(applicationContext, options) { stage ->
                             updateNotification("当前阶段：$stage")
                         }
-                        if (record != null && record.status == "failed" && triggeredByAlarm && !isRetry) {
-                            val nonRetryable = ServiceLifecyclePolicy.isNonRetryableError(record.error)
-                            if (!nonRetryable) {
-                                runCatching {
-                                    AutomationServiceHooks.onTransientFailureRetry?.invoke(applicationContext, options, record)
-                                }
+                        if (record != null && ServiceLifecyclePolicy.shouldRetryDaily(record, triggeredByAlarm, isRetry)) {
+                            runCatching {
+                                AutomationServiceHooks.onTransientFailureRetry?.invoke(applicationContext, options, record)
                             }
                         }
                     }

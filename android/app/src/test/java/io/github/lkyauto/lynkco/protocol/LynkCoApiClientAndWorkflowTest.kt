@@ -9,6 +9,7 @@ import io.github.lkyauto.lynkco.state.DailyDoneStore
 import io.github.lkyauto.lynkco.state.EncryptedConfigStore
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import io.github.lkyauto.lynkco.state.RunArchiveStore
+import io.github.lkyauto.lynkco.state.RunRecord
 import io.github.lkyauto.lynkco.state.SecretCipher
 import io.github.lkyauto.lynkco.state.SecretMasker
 import kotlinx.coroutines.test.runTest
@@ -87,8 +88,573 @@ class LynkCoApiClientAndWorkflowTest {
         protocolManualDeviceId = "dev0011223344556"
     )
 
+    private class DirectDailyCase(
+        val engine: ProtocolWorkflowEngine,
+        val done: DailyDoneStore,
+        val archive: RunArchiveStore,
+        val session: ProtocolStateStore,
+        val notifications: RecordingLocalSink,
+        val calls: MutableList<String>,
+        var today: LocalDate = LocalDate.of(2026, 12, 28),
+        var signed: Boolean = false,
+        var signRejected: Boolean = false,
+        var applySign: Boolean = true,
+        var signReply: String = """{"success":true,"code":"200"}""",
+        var staleDayReads: Int = 0,
+        var stalePointReads: Int = 0,
+        var pointAfter: Int = 5,
+        var growthBefore: Int = 1603,
+        var dayOverride: String? = null,
+        var dayAfter: String? = null,
+        var pointReplyAfter: String? = null,
+        var loseSignResponse: Boolean = false,
+        var loseShareResponse: Boolean = false,
+        var gateAtArticleList: Boolean = false,
+        var redirectReport: Boolean = false,
+        var afterSubmit: () -> Unit = {},
+        var codeReply: String = """{"code":"share.need.validate.check","message":"share.need.validate.check","data":null}""",
+        var reportReply: String = """{"code":"200"}""",
+        var taskReply: String = """{"success":true,"data":[{"taskName":"连续签到7天","taskProcess":"6/7"}]}"""
+    )
+
+    private fun directDailyCase(): DirectDailyCase {
+        val cfg = EncryptedConfigStore(File(tempFolder.root, "case-config.json"), fakeCipher)
+        cfg.save(baseConfig().copy(protocolEnergyDelaySec = 0))
+        val session = ProtocolStateStore(File(tempFolder.root, "case-session.json"), fakeCipher)
+        val done = DailyDoneStore(File(tempFolder.root, "case-done.json"))
+        val archive = RunArchiveStore(File(tempFolder.root, "case-archive"))
+        val sink = RecordingLocalSink()
+        val url = server.url("").toString().trimEnd('/')
+        val steps = mutableListOf<String>()
+        var tick = 0L
+        lateinit var test: DirectDailyCase
+        val engine = ProtocolWorkflowEngine(
+            configStore = cfg, protocolStateStore = session, dailyDoneStore = done, runArchiveStore = archive,
+            notificationDispatcher = NotificationDispatcher(localSink = sink),
+            apiClientFactory = { secrets, deviceId, token, retries ->
+                LynkCoApiClient(testClient(), secrets, deviceId, token, baseUrl = url, nativeBaseUrl = url,
+                    retries = retries, retryDelayMs = 0L, sleepFn = {})
+            },
+            clockDate = { test.today }, nowIso = { "${test.today}T06:30:00+08:00" },
+            nowMillis = { 1_798_400_000_000L + tick++ }, delayFn = {}
+        )
+        test = DirectDailyCase(engine, done, archive, session, sink, steps)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                steps += path
+                val body = when (path) {
+                    LynkCoApiClient.EP_REFRESH ->
+                        """{"code":"success","data":{"centerTokenDto":{"token":"bearerTEST_SIGN","refreshToken":"bearerTEST_REFRESH","expireAt":1999999999999}}}"""
+                    LynkCoApiClient.EP_MY_ENERGY -> {
+                        val after = steps.count { it == path } > 1
+                        val pt = if (after && test.stalePointReads-- <= 0) test.pointAfter else 5
+                        test.pointReplyAfter?.takeIf { after } ?: """{"code":"success","data":{"point":$pt}}"""
+                    }
+                    LynkCoApiClient.EP_SIGN_DAY_INFO -> {
+                        val after = steps.contains(LynkCoApiClient.EP_SIGN_UPGRADE)
+                        val signed = test.signed && (!after || test.staleDayReads-- <= 0)
+                        test.dayOverride ?: test.dayAfter?.takeIf { after } ?:
+                            """{"success":true,"data":{"signStatus":${if (signed) 1 else 0}}}"""
+                    }
+                    LynkCoApiClient.EP_SIGN_UPGRADE -> {
+                        test.signed = !test.signRejected && test.applySign
+                        test.afterSubmit()
+                        if (test.loseSignResponse) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                        if (test.signRejected) """{"success":false,"code":"fail","message":"签到未受理"}"""
+                        else test.signReply
+                    }
+                    LynkCoApiClient.EP_CONTINUE_DAYS -> """{"success":true,"data":{"continueDays":57}}"""
+                    LynkCoApiClient.EP_MY_GROWTH -> {
+                        val value = if (steps.contains(LynkCoApiClient.EP_SIGN_UPGRADE)) 1603 else test.growthBefore
+                        """{"code":"success","data":{"accountLevelVo":{"growth":$value}}}"""
+                    }
+                    LynkCoApiClient.EP_TASK_LIST -> test.taskReply
+                    LynkCoApiClient.EP_EXPLORE_SQUARE_INDEX ->
+                        if (test.gateAtArticleList) return MockResponse().setResponseCode(403)
+                            .setBody("""{"code":"share.need.validate.check","message":"NEVER_LOG_THIS_TEXT"}""")
+                        else """{"code":"success","data":{"list":[{"articleId":"998877","contentType":"文章","title":"模拟测试"}]}}"""
+                    LynkCoApiClient.EP_GET_SHARE_CODE -> test.codeReply
+                    LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE -> {
+                        if (test.redirectReport) return MockResponse().setResponseCode(302)
+                            .setHeader("Location", "/unexpected-redirect")
+                        if (test.loseShareResponse) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                        test.reportReply
+                    }
+                    else -> """{"code":"unknown","message":"unexpected route"}"""
+                }
+                return MockResponse().setBody(body)
+            }
+        }
+        return test
+    }
+
+    @Test
+    fun signSucceededButShareNeedsVerificationRetainsStreakAndNeverRetriesTheChallenge() = runTest {
+        val c = directDailyCase()
+        val record = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true))
+        assertEquals("partial", record.status)
+        assertEquals("signed", record.signStatus)
+        assertEquals("verification_required", record.shareStatus)
+        assertTrue(c.done.isDoneToday(c.today, requireShare = false).done)
+        assertFalse(c.done.isDoneToday(c.today, requireShare = true).done)
+        assertFalse(c.session.load().authInvalid)
+        assertEquals(57, c.session.load().lastContinueDays)
+        assertEquals("5", record.coPoints)
+        assertEquals("1603", record.energy)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+        val notice = c.notifications.events.single()
+        assertTrue(notice.first.contains("签到已确认"))
+        assertTrue(notice.first.contains("分享待验证"))
+        assertFalse(notice.first.contains("失败"))
+        assertTrue(notice.second.contains("57 天"))
+        assertTrue(notice.second.contains("领克 App"))
+        assertFalse(notice.second.contains("getShareCode"))
+        assertFalse(notice.second.contains("bearerTEST"))
+        assertEquals(NotifyPriority.NORMAL, notice.third)
+        val before = c.calls.size
+        val retry = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true, isRetryRun = true))
+        assertEquals("skipped", retry.status)
+        assertEquals("verification_required", retry.shareStatus)
+        assertEquals(before, c.calls.size)
+        assertEquals(1, c.notifications.events.size)
+        assertEquals("skipped", c.engine.run(WorkflowRunOptions(signOnlyOverride = true)).status)
+        assertEquals(before, c.calls.size)
+    }
+
+    @Test
+    fun articleListVerificationStopsBeforePaginationOrRequestingAnyShareCode() = runTest {
+        val c = directDailyCase()
+        c.gateAtArticleList = true
+        val r = c.engine.run()
+        assertTrue(r.signCompleted)
+        assertTrue(r.shareVerificationRequired)
+        assertFalse(r.toString().contains("NEVER_LOG_THIS_TEXT"))
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_EXPLORE_SQUARE_INDEX })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+    }
+
+    @Test
+    fun redirectAfterSubmissionIsNotFollowedOrRetried() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"code":"200","data":{"shareCode":"SYNTHETIC_SHARE"}}"""
+        c.redirectReport = true
+        val r = c.engine.run()
+        assertTrue(r.signCompleted)
+        assertEquals("unconfirmed", r.shareStatus)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+        assertFalse(c.calls.contains("/unexpected-redirect"))
+        assertFalse(r.toString().contains("SYNTHETIC_SHARE"))
+    }
+
+    @Test
+    fun challengeInTheMessageMustNotBeSentAsAShareCodeOrReportedAsSuccess() = runTest {
+        val c = directDailyCase()
+        c.signed = true
+        c.codeReply = """{"code":"failed","msg":"share.need.validate.check","data":"secretChalValue123"}"""
+        val record = c.engine.run()
+        assertEquals("already_signed", record.signStatus)
+        assertEquals("verification_required", record.shareStatus)
+        assertEquals("partial", record.status)
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SIGN_UPGRADE))
+        assertFalse(record.toString().contains("secretChalValue123"))
+        assertTrue(c.notifications.events.single().first.contains("已签到"))
+    }
+
+    @Test
+    fun rejectedSignDoesNotBecomePartialSuccessEvenWhenShareNeedsVerification() = runTest {
+        val c = directDailyCase()
+        c.signRejected = true
+        val record = c.engine.run()
+        assertEquals("failed", record.status)
+        assertEquals("failed", record.signStatus)
+        assertFalse(c.done.isDoneToday(c.today, requireShare = false).done)
+        assertEquals(NotifyPriority.HIGH_ALERT, c.notifications.events.single().third)
+        assertTrue(c.notifications.events.single().first.contains("失败"))
+    }
+
+    @Test
+    fun acceptedSignWithFivePointsButDayStatusStillZeroIsNotCompleted() = runTest {
+        val c = directDailyCase()
+        c.applySign = false
+        val r = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true))
+        assertEquals("not_signed", r.signStatus)
+        assertFalse(c.done.isDoneToday(c.today, requireShare = false).done)
+        assertTrue(r.signDetail.contains("未签到"))
+        assertEquals("verification_required", r.shareStatus)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(4, c.calls.count { it == LynkCoApiClient.EP_SIGN_DAY_INFO })
+        val (title, body) = c.notifications.events.single()
+        assertFalse(title.contains("签到成功"))
+        assertFalse(body.contains("签到成功"))
+        assertTrue(body.contains("5 → 5"))
+        assertTrue(body.contains("无变化"))
+        assertTrue(body.contains("分享"))
+        assertTrue(body.contains("未签到"))
+        val before = c.calls.size
+        assertEquals("skipped", c.engine.run(WorkflowRunOptions(triggeredByAlarm = true)).status)
+        assertEquals(before, c.calls.size)
+    }
+
+    @Test
+    fun zeroRewardAndOneExtraEnergyAreReadSeparatelyAndTheBaselinePrecedesSign() = runTest {
+        val c = directDailyCase()
+        c.signReply = """{"success":true,"data":{"rewardPointNumber":"0","rewardEnergyNumber":1,"rewardSignCardNumber":0}}"""
+        c.growthBefore = 1602
+        val r = c.engine.run()
+        assertTrue(c.calls.indexOf(LynkCoApiClient.EP_MY_GROWTH) < c.calls.indexOf(LynkCoApiClient.EP_SIGN_UPGRADE))
+        assertEquals("signed", r.signStatus)
+        assertTrue(r.energy.contains("+1"))
+        val body = c.notifications.events.single().second
+        assertTrue(body.contains("签到回执"))
+        assertTrue(body.contains("Co 积分 +0"))
+        assertTrue(body.contains("能量体 +1"))
+        assertTrue(body.contains("5 → 5"))
+    }
+
+    @Test
+    fun delayedConfirmationIsReadAgainWithoutAnyDuplicateSubmission() = runTest {
+        val c = directDailyCase()
+        c.staleDayReads = 1
+        c.signReply = """{"code":"200","data":{"rewardPointNumber":10}}"""
+        c.stalePointReads = 1
+        c.pointAfter = 15
+        val r = c.engine.run(WorkflowRunOptions(signOnlyOverride = true))
+        assertEquals("success", r.status)
+        assertTrue(r.coPoints.contains("+10"))
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(3, c.calls.count { it == LynkCoApiClient.EP_SIGN_DAY_INFO })
+        assertEquals(3, c.calls.count { it == LynkCoApiClient.EP_MY_ENERGY })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+    }
+
+    @Test
+    fun rejectedResponseWithCode200AndSuccessFalseIsNotAccepted() = runTest {
+        val c = directDailyCase()
+        c.signReply = """{"success":false,"code":200,"message":"请求未受理","data":{"rewardPointNumber":100}}"""
+        c.applySign = false
+        val r = c.engine.run(WorkflowRunOptions(signOnlyOverride = true))
+        assertEquals("failed", r.signStatus)
+        assertFalse(c.done.isDoneToday(c.today, requireShare = false).done)
+        assertFalse(c.notifications.events.single().second.contains("+100"))
+    }
+
+    @Test
+    fun unverifiedLegacyRunIsOnlyAHintAndDoesNotRewriteOldEvidence() = runTest {
+        val c = directDailyCase()
+        val old = RunRecord(
+            runId = "proto_${c.today}_111", startedAtIso = "${c.today}T06:30:00+08:00", status = "failed",
+            engineMode = ExecutionMode.PROTOCOL_API.name,
+            signStatus = "signed", signDetail = "协议签到成功", shareStatus = "failed",
+            shareDetail = "getShareCode 未返回有效 shareCode（share.need.validate.check）", coPoints = "5"
+        )
+        c.archive.saveRecord(old)
+        assertFalse(old.signCompleted)
+        assertTrue(old.signNeedsCheck)
+        assertTrue(old.stepSummary.contains("签到待核对"))
+        assertFalse(old.displayReason.contains("无需补签"))
+        assertTrue(old.shareVerificationRequired)
+        val hint = c.done.isDoneToday(c.today, true).withLegacyShareHint(c.archive.listRecent())
+        assertTrue(hint.needsReview)
+        assertFalse(hint.done)
+        assertFalse(hint.signCompleted)
+        assertEquals("skipped", c.engine.run(WorkflowRunOptions(triggeredByAlarm = true)).status)
+        assertTrue(c.calls.isEmpty())
+        val result = c.engine.verifyTodayTasks()
+        assertEquals(0, result.daySignStatus)
+        assertEquals("5", result.coPoints)
+        assertFalse(c.done.isDoneToday(c.today, false).done)
+        assertTrue(c.done.isDoneToday(c.today, true).shareVerificationPending)
+        assertEquals(old, c.archive.listRecent().first { it.runId == old.runId })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SIGN_UPGRADE))
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+        assertTrue(c.notifications.events.isEmpty())
+    }
+
+    @Test
+    fun oldSuccessfulPostLockIsNotProofUntilTheDayIsConfirmed() = runTest {
+        val c = directDailyCase()
+        File(tempFolder.root, "case-done.json").writeText(
+            """{"date":"${c.today}","runId":"proto_${c.today}_111","signStatus":"signed","shareStatus":"shared"}"""
+        )
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        c.signed = true
+        c.engine.queryStatusOnly()
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        val result = c.engine.verifyTodayTasks()
+        assertEquals(1, result.daySignStatus)
+        assertTrue(c.done.isDoneToday(c.today, true).done)
+        assertTrue(c.calls.none { it == LynkCoApiClient.EP_SIGN_UPGRADE || it == LynkCoApiClient.EP_GET_SHARE_CODE })
+    }
+
+    @Test
+    fun signOnlyCorrectionPreservesVerificationAndActualShareIsReconciledWithoutWrites() = runTest {
+        val c = directDailyCase()
+        c.applySign = false
+        c.engine.run()
+        assertEquals(0, c.engine.verifyTodayTasks().daySignStatus)
+        c.applySign = true
+        val r = c.engine.run(WorkflowRunOptions(signOnlyOverride = true, forceRun = true))
+        assertTrue(r.signCompleted)
+        assertEquals("partial", r.status)
+        assertTrue(r.shareVerificationRequired)
+        assertTrue(c.notifications.events.last().first.contains("分享待验证"))
+        assertTrue(c.done.isDoneToday(c.today, false).done)
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        assertTrue(c.done.isDoneToday(c.today, true).shareVerificationPending)
+        c.taskReply = """{"success":true,"data":[{"taskName":"每日分享","taskProcess":"0/1"},{"taskName":"连续签到7天","taskProcess":"1/1"}]}"""
+        assertEquals(false, c.engine.verifyTodayTasks().dailyShareCompleted)
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        c.taskReply = """{"success":true,"data":[{"taskName":"每日分享文章","taskProcess":"1/1"}]}"""
+        assertEquals(true, c.engine.queryStatusOnly().dailyShareCompleted)
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        assertEquals(true, c.engine.verifyTodayTasks().dailyShareCompleted)
+        assertTrue(c.done.isDoneToday(c.today, true).done)
+        assertEquals(2, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+        assertEquals(2, c.notifications.events.size)
+        c.today = c.today.plusDays(1)
+        assertFalse(c.done.isDoneToday(c.today, true).withLegacyShareHint(c.archive.listRecent()).needsReview)
+    }
+
+    @Test
+    fun confirmedDayButMissingPromisedPointsIsNotReportedAsAnAwardOrResubmitted() = runTest {
+        val c = directDailyCase()
+        c.signReply = """{"success":true,"data":{"rewardPointNumber":10,"rewardEnergyNumber":"0","rewardSignCardNumber":1,"token":"not-for-history"}}"""
+        val r = c.engine.run(WorkflowRunOptions(signOnlyOverride = true))
+        assertTrue(r.signCompleted)
+        assertTrue(r.pointsPending)
+        assertTrue(r.pointReview.contains("5 → 5"))
+        assertTrue(r.rewardSummary.contains("Co 积分 +10"))
+        assertTrue(r.rewardSummary.contains("补签卡 +1 张"))
+        assertFalse(r.toString().contains("not-for-history"))
+        assertTrue(c.notifications.events.single().first.contains("积分待核对"))
+        assertTrue(c.done.isDoneToday(c.today, false).done)
+        assertEquals("skipped", c.engine.run(WorkflowRunOptions(signOnlyOverride = true)).status)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(4, c.calls.count { it == LynkCoApiClient.EP_MY_ENERGY })
+    }
+
+    @Test
+    fun staleOrFailedReadbackMustNotFabricateUnchangedPointsOrSuccess() = runTest {
+        val c = directDailyCase()
+        c.dayAfter = """{"success":false,"code":200,"data":{"signStatus":1}}"""
+        c.pointReplyAfter = """{"code":"fail","data":{"point":5}}"""
+        val r = c.engine.run(WorkflowRunOptions(signOnlyOverride = true))
+        assertEquals("unconfirmed", r.signStatus)
+        assertEquals(null, r.signReadback)
+        assertTrue(r.coPoints.isBlank())
+        assertTrue(r.pointReview.contains("未能核对"))
+        assertFalse(r.pointReview.contains("无变化"))
+        assertFalse(c.done.isDoneToday(c.today, false).done)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+    }
+
+    @Test
+    fun unknownInitialSignStatusIsNotTreatedAsPermissionToSubmit() = runTest {
+        val c = directDailyCase()
+        c.dayOverride = """{"success":true,"data":{"signStatus":2}}"""
+        val result = c.engine.queryStatusOnly()
+        assertEquals(null, result.daySignStatus)
+        assertTrue(result.signText.contains("核对"))
+        val r = c.engine.run()
+        assertEquals("unconfirmed", r.signStatus)
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SIGN_UPGRADE))
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+        assertFalse(c.done.isDoneToday(c.today, false).done)
+    }
+
+    @Test
+    fun transportLostAfterSignChecksTheDayWithoutRepeatingTheWrite() = runTest {
+        val c = directDailyCase()
+        c.loseSignResponse = true
+        val r = c.engine.run(WorkflowRunOptions(signOnlyOverride = true))
+        assertEquals(1, r.signReadback)
+        assertTrue(r.signCompleted)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertTrue(r.rewardSummary.isEmpty())
+    }
+
+    @Test
+    fun crossingMidnightCannotConfirmYesterdayFromTodaysStatusOrPostAShare() = runTest {
+        val c = directDailyCase()
+        val before = c.today
+        c.afterSubmit = { c.today = c.today.plusDays(1) }
+        val r = c.engine.run()
+        assertFalse(r.signCompleted)
+        assertTrue(r.error.contains("跨日"))
+        assertFalse(c.done.isDoneToday(before, false).done)
+        assertFalse(c.done.isDoneToday(c.today, false).done)
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+    }
+
+    @Test
+    fun challengeInShareReportDoesNotTriggerASecondRequestOrSuppressSignReadback() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"code":"200","data":{"shareCode":"TEST_SHARE_CODE"}}"""
+        c.reportReply = """{"code":200,"success":false,"data":{"errorCode":"share.need.validate.check"}}"""
+        val r = c.engine.run()
+        assertTrue(r.signCompleted)
+        assertTrue(r.shareVerificationRequired)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORT))
+        assertFalse(r.toString().contains("TEST_SHARE_CODE"))
+    }
+
+    @Test
+    fun unrelatedMissionsOrAmbiguousTaskProcessesNeverConfirmAShare() = runTest {
+        val c = directDailyCase()
+        c.signed = true
+        c.engine.run()
+        listOf(
+            """{"taskName":"连续签到7天","taskProcess":"1/1"}""",
+            """{"taskName":"每日分享","taskProcess":"0"}""",
+            """{"taskName":"每日分享","taskProcess":"0/0"}""",
+            """{"taskName":"每日分享","taskProcess":"未知"}""",
+            """{"taskName":"每日分享","taskProcess":"1/1"},{"taskName":"每日分享","taskProcess":"0/1"}"""
+        ).forEach { row ->
+            c.taskReply = """{"code":"200","data":[$row]}"""
+            assertEquals(null, c.engine.verifyTodayTasks().dailyShareCompleted)
+            assertFalse(c.done.isDoneToday(c.today, true).done)
+        }
+        c.taskReply = """{"code":"200","data":[{"taskName":"每日分享","taskProcess":"已完成"}]}"""
+        assertEquals(true, c.engine.verifyTodayTasks().dailyShareCompleted)
+        assertTrue(c.done.isDoneToday(c.today, true).done)
+    }
+
+    @Test
+    fun verificationTextInNestedCodeIsNotAShareCode() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"success":true,"data":{"shareCode":"share.need.validate.check"}}"""
+        val r = c.engine.run()
+        assertTrue(r.shareVerificationRequired)
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+    }
+
+    @Test
+    fun acceptedReportDoesNotOverrideIncompleteDailyMission() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"code":"200","data":"SC_TEST_123"}"""
+        c.taskReply = """{"success":true,"data":[{"taskName":"每日分享","taskProcess":"0/1"}]}"""
+        val r = c.engine.run()
+        assertEquals("partial", r.status)
+        assertEquals("not_shared", r.shareStatus)
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        assertTrue(c.done.isDoneToday(c.today, true).shareNeedsCheck)
+        assertTrue(c.done.isDoneToday(c.today, false).done)
+        assertTrue(r.shareDetail.contains("未完成"))
+        c.engine.run(WorkflowRunOptions(forceRun = true))
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+    }
+
+    @Test
+    fun reportWithoutAnyDailyMissionIsNotClaimedAsConfirmedShare() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"code":"200","data":"SC_TEST_123"}"""
+        val r = c.engine.run()
+        assertEquals("reported", r.shareStatus)
+        assertEquals("partial", r.status)
+        assertTrue(r.shareLabel.contains("已上报"))
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        assertTrue(c.done.isDoneToday(c.today, true).shareNeedsCheck)
+    }
+
+    @Test
+    fun noBlindShareRetryAfterLostReportResponse() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"success":true,"data":"SC_TEST_123"}"""
+        c.loseShareResponse = true
+        val r = c.engine.run()
+        assertEquals("unconfirmed", r.shareStatus)
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        assertEquals("skipped", c.engine.run(WorkflowRunOptions(triggeredByAlarm = true, isRetryRun = true)).status)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+        assertFalse(r.toString().contains("SC_TEST_123"))
+    }
+
+    @Test
+    fun completedMissionBeforeSubmissionSkipsRequestingAShareCode() = runTest {
+        val c = directDailyCase()
+        c.taskReply = """{"success":true,"data":[{"taskName":"每日分享","taskProcess":"1/1"}]}"""
+        val r = c.engine.run()
+        assertTrue(r.signCompleted)
+        assertEquals("shared", r.shareStatus)
+        assertTrue(c.done.isDoneToday(c.today, true).done)
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+    }
+
+    @Test
+    fun ifSignBecameEffectiveBetweenReadbackAndCorrectionNothingIsPosted() = runTest {
+        val c = directDailyCase()
+        c.applySign = false
+        c.engine.run()
+        assertEquals(0, c.engine.verifyTodayTasks().daySignStatus)
+        val countBefore = c.calls.size
+        c.signed = true
+        val result = c.engine.run(WorkflowRunOptions(signOnlyOverride = true, forceRun = true))
+        assertEquals("already_signed", result.signStatus)
+        assertTrue(result.shareVerificationRequired)
+        assertTrue(c.calls.drop(countBefore).none { it == LynkCoApiClient.EP_SIGN_UPGRADE ||
+            it == LynkCoApiClient.EP_GET_SHARE_CODE || it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+    }
+
+    @Test
+    fun logoutBetweenSignAndShareDoesNotWriteToTheNextSession() = runTest {
+        val c = directDailyCase()
+        c.afterSubmit = { c.session.update { it.copy(loggedOut = true) } }
+        val r = c.engine.run()
+        assertFalse(r.signCompleted)
+        assertTrue(r.error.contains("账号或连接方式已更改"))
+        assertTrue(c.session.load().loggedOut)
+        assertFalse(c.done.isDoneToday(c.today, false).done)
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
+    }
+
+    @Test
+    fun completedEnergyOnlySignAndIncompleteShareAreIndependentOfPoints() = runTest {
+        val c = directDailyCase()
+        c.growthBefore = 1602
+        c.signReply = """{"success":true,"data":{"rewardEnergyNumber":1}}"""
+        c.taskReply = """{"success":true,"data":[{"taskName":"签到","taskProcess":"已完成"},{"taskName":"分享热爱","taskProcess":"去完成"}]}"""
+        val r = c.engine.run()
+        assertTrue(r.signCompleted)
+        assertTrue(r.shareVerificationRequired)
+        assertFalse(r.pointsPending)
+        assertEquals("1603 (+1)", r.energy)
+        assertEquals("签到回执 能量体 +1", r.rewardSummary)
+        assertEquals("Co 积分 5 → 5（无变化）", r.pointReview)
+        assertEquals(2, c.calls.count { it == LynkCoApiClient.EP_MY_ENERGY })
+        assertFalse(c.notifications.events.single().first.contains("积分待核对"))
+        assertTrue(c.notifications.events.single().second.contains("当日被浏览"))
+        assertEquals(false, c.engine.verifyTodayTasks().dailyShareCompleted)
+        c.taskReply = """{"success":true,"data":{"dailyTaskList":[{"taskName":"分享热爱","buttonText":"已完成"}]}}"""
+        assertEquals(true, c.engine.verifyTodayTasks().dailyShareCompleted)
+        assertTrue(c.done.isDoneToday(c.today, true).done)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+    }
+
+    @Test
+    fun nonJsonShareResponseIdentifiesStageAndNeverExposesBodyOrRetries() = runTest {
+        val c = directDailyCase()
+        c.codeReply = "<html>private_body_fixture</html>"
+        val r = c.engine.run()
+        assertTrue(r.signCompleted)
+        assertTrue(r.shareDetail.contains("getShareCode"))
+        assertTrue(r.shareDetail.contains("HTTP 200"))
+        assertTrue(r.shareDetail.contains("HTML"))
+        assertFalse(r.toString().contains("private_body_fixture"))
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+    }
+
     @Test
     fun fullDailyWorkflowSignsSharesDelaysAndRecordsMetricsAndDailyLock() = runTest {
+        val signCalls = AtomicInteger(0)
         val energyCalls = AtomicInteger(0)
         val growthCalls = AtomicInteger(0)
         val capturedShareHeaders = mutableListOf<Pair<String?, String?>>()
@@ -105,11 +671,12 @@ class LynkCoApiClientAndWorkflowTest {
                         MockResponse().setBody("""{"code":"success","data":{"point":$pt}}""")
                     }
                     LynkCoApiClient.EP_SIGN_DAY_INFO -> MockResponse().setBody(
-                        """{"success":true,"data":{"signStatus":0}}"""
+                        """{"success":true,"data":{"signStatus":${signCalls.get()}}}"""
                     )
-                    LynkCoApiClient.EP_SIGN_UPGRADE -> MockResponse().setBody(
-                        """{"success":true,"data":{"rewardPointNumber":10,"rewardEnergyNumber":5}}"""
-                    )
+                    LynkCoApiClient.EP_SIGN_UPGRADE -> {
+                        signCalls.incrementAndGet()
+                        MockResponse().setBody("""{"success":true,"data":{"rewardPointNumber":10,"rewardEnergyNumber":5}}""")
+                    }
                     LynkCoApiClient.EP_CONTINUE_DAYS -> MockResponse().setBody(
                         """{"success":true,"data":{"continueDays":7,"signCardNumber":2}}"""
                     )
@@ -117,9 +684,12 @@ class LynkCoApiClientAndWorkflowTest {
                         val g = if (growthCalls.getAndIncrement() == 0) 500 else 515
                         MockResponse().setBody("""{"code":"success","data":{"accountLevelVo":{"name":"Lv3","growth":$g}}}""")
                     }
-                    LynkCoApiClient.EP_TASK_LIST -> MockResponse().setBody(
-                        """{"success":true,"data":[{"taskName":"每日分享","taskProcess":"1/1","rewardContent":["+15积分"]}]}"""
-                    )
+                    LynkCoApiClient.EP_TASK_LIST -> {
+                        val progress = if (capturedShareHeaders.isEmpty()) "0/1" else "1/1"
+                        MockResponse().setBody(
+                            """{"success":true,"data":[{"taskName":"每日分享","taskProcess":"$progress","rewardContent":["+15积分"]}]}"""
+                        )
+                    }
                     LynkCoApiClient.EP_EXPLORE_SQUARE_INDEX -> MockResponse().setBody(
                         """{"code":"success","data":{"list":[{"articleId":"998877","contentType":"文章","title":"测试领克新帖"}]}}"""
                     )

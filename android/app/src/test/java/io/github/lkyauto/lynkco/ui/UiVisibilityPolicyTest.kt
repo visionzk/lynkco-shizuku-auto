@@ -3,12 +3,68 @@ package io.github.lkyauto.lynkco.ui
 import io.github.lkyauto.lynkco.state.AppConfig
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.ExecutionMode
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UiVisibilityPolicyTest {
+
+    private val day = "2026-12-28"
+    private val cloud = AppConfig(connectionMode = ConnectionMode.CLOUD_LINKED, cloudDeviceToken = "test-1")
+    private fun UiState.received(payload: String, statusOnly: Boolean = false): UiState =
+        withCloudDailyResult(Json.parseToJsonElement(payload).jsonObject, cloud, day, statusOnly)
+
+    @Test
+    fun signedOnCloudWithNoShareReceiptIsNeverAllDone() {
+        val status = UiState(config = cloud).received(
+            """{"biz_date":"2026-12-28","sign_ok":true,"share_ok":false,"point_before":"5","point_after":"5",
+                "growth_value":"1603","share_detail":{"enabled":true,"state":"verification_required"}}"""
+        )
+        assertTrue(status.todayDone.signCompleted)
+        assertTrue(status.todayDone.shareVerificationPending)
+        assertFalse(status.todayDone.done)
+        assertEquals("5", status.cloudCoPoints)
+        assertEquals("1603", status.cloudGrowthValue)
+        assertEquals("今日已签到 · 分享待验证", status.statusBanner)
+        val missing = status.received("""{"already_signed":true}""", statusOnly = true)
+        assertTrue(missing.todayDone.shareVerificationPending)
+        val clear = missing.received(
+            """{"day_info":{"sign_status":"1"},"share_task_completed":false}""", statusOnly = true
+        )
+        assertFalse(clear.todayDone.done)
+        assertEquals("今日分享未完成", clear.todayDone.cloudShareText())
+        val done = clear.received("""{"already_signed":true,"share_task_completed":true}""", statusOnly = true)
+        assertTrue(done.todayDone.done)
+        assertEquals("今日分享已完成", done.todayDone.cloudShareText())
+    }
+
+    @Test
+    fun legacyCloudReportIsDistinctFromDisabledOrConfirmedShare() {
+        val current = UiState(config = cloud)
+        val ack = current.received("""{"sign_ok":true,"share_ok":true}""")
+        assertEquals("reported", ack.todayDone.shareStatus)
+        assertFalse(ack.todayDone.done)
+        val off = current.received("""{"sign_ok":true,"share_detail":{"enabled":false}}""")
+        assertTrue(off.todayDone.done)
+        assertEquals("已关闭分享", off.todayDone.cloudShareText())
+        val pending = current.received("""{"point":5,"share_task_completed":true}""", statusOnly = true)
+        assertEquals(null, pending.protocolStatusSnapshot?.daySignStatus)
+        assertFalse(pending.todayDone.done)
+    }
+
+    @Test
+    fun staleCloudCheckDoesNotReplaceOtherAccountsOrAStandaloneCheck() {
+        val current = UiState(config = cloud)
+        val complete = """{"already_signed":true,"share_task_completed":true}"""
+        assertEquals(current, current.received("""{"biz_date":"2026-12-27","sign_ok":true}"""))
+        val changed = current.copy(config = cloud.copy(cloudDeviceToken = "test-2"))
+        assertEquals(changed, changed.received(complete))
+        val local = current.copy(config = AppConfig(connectionMode = ConnectionMode.STANDALONE_LOCAL))
+        assertEquals(local, local.received(complete))
+    }
 
     @Test
     fun shizukuWithoutGricHidesCouponsProtocolAndCarVisualSettings() {

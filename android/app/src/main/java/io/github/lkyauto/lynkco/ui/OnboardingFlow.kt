@@ -1665,7 +1665,7 @@ private fun StandaloneFinalVerifyStage(
             ) {
                 Text("只读查验结果", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "${if (snap.alreadySigned) "今日已签到" else "今日待签到"} · 连签 ${snap.continueDays ?: "-"} 天 · Co 积分 ${snap.coPoints}",
+                    text = "${snap.signText} · 连签 ${snap.continueDays ?: "-"} 天 · Co 积分 ${snap.coPoints}",
                     color = colors.text,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace
@@ -1684,19 +1684,20 @@ private fun StandaloneFinalVerifyStage(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = "试跑结果：${rec.status.uppercase()}",
-                    color = if (rec.status == "success") colors.charge else colors.ink,
+                    text = "试跑结果：${rec.displayStatus}",
+                    color = if (rec.status == "success" && !rec.signNeedsCheck && !rec.pointsPending) colors.charge else colors.ink,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "签到：${rec.signStatus} · 分享：${rec.shareStatus}",
+                    text = rec.stepSummary,
                     color = colors.text,
                     fontSize = 12.sp
                 )
-                if (rec.error.isNotBlank()) {
-                    Text(text = "异常：${rec.error}", color = colors.tail, fontSize = 11.sp)
+                if (rec.pointReview.isNotBlank()) Text(rec.pointReview, color = colors.text, fontSize = 11.sp)
+                if (rec.displayReason.isNotBlank()) {
+                    Text(text = rec.displayReason, color = colors.tail, fontSize = 11.sp)
                 }
             }
         }

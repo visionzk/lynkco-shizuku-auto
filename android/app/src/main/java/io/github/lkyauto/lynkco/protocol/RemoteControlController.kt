@@ -38,6 +38,7 @@ data class RemoteControlUiState(
     val isSavingPlan: Boolean = false,
     val isRunningPlan: Boolean = false,
     val lastResult: RemoteControlResult? = null,
+    val lastHealthResult: RemoteControlResult? = null,
     val pendingSessionId: String = "",
     val auditLogs: List<RemoteControlAuditEntry> = emptyList(),
     val departurePlan: DeparturePlanConfig = DeparturePlanConfig(),
@@ -427,6 +428,7 @@ class RemoteControlController(
             cur.copy(
                 isExecuting = false,
                 lastResult = safeResult,
+                lastHealthResult = safeResult.takeIf { it.action in HEALTH_ACTIONS } ?: cur.lastHealthResult,
                 pendingSessionId = pendingSid,
                 auditLogs = updatedLogs,
                 dailyCountUsed = nextUsed,
@@ -436,6 +438,57 @@ class RemoteControlController(
             )
         }
         return safeResult
+    }
+
+    /**
+     * A slow RSM receipt must not leave the charging screen locked. Follow only
+     * the accepted job, outside the write lock. A late reply remains queryable.
+     */
+    internal suspend fun followHealthReceipt(initial: RemoteControlResult): RemoteControlResult? {
+        val sid = initial.sessionId
+        if (initial.action !in HEALTH_ACTIONS || sid.isBlank() || initial.commandStatus != "processing") return null
+        val config = configStore.load()
+        val device = stateStore.load().deviceId
+        val car = currentCachedVehicle(vehicleCacheStore.load())
+        if (car == null || initial.vin.isBlank() || !initial.vin.equals(car.vin, true)) {
+            finishHealthWait(sid)
+            return null
+        }
+        fun current(): Boolean {
+            val ui = _uiState.value
+            return ui.pendingSessionId == sid && ui.lastResult?.sessionId == sid &&
+                ui.lastResult.action == initial.action && ui.lastResult.commandStatus == "processing" &&
+                !ui.isExecuting && stillAllowed(config, car) && stateStore.load().deviceId == device
+        }
+        try {
+            for (wait in listOf(4_000L, 8_000L, 12_000L)) {
+                sleepFn(wait)
+                val result = pollMutex.withLock {
+                    if (!current()) return null
+                    try {
+                        pollStatusLocked(sid)
+                    } finally {
+                        _uiState.update { it.copy(isPolling = false) }
+                    }
+                }
+                if (_uiState.value.lastResult != result || !stillAllowed(config, car) ||
+                    stateStore.load().deviceId != device) return null
+                if (result.commandStatus != "processing") return result
+            }
+        } finally {
+            finishHealthWait(sid)
+        }
+        return _uiState.value.lastResult?.takeIf { it.sessionId == sid && it.commandStatus == "unconfirmed" }
+    }
+
+    internal fun finishHealthWait(sid: String) {
+        _uiState.update { ui ->
+            val result = ui.lastResult
+            if (sid.isBlank() || ui.pendingSessionId != sid || result?.sessionId != sid ||
+                result.action !in HEALTH_ACTIONS || result.commandStatus != "processing") return@update ui
+            val late = result.copy(commandStatus = "unconfirmed", message = LATE_HEALTH_MESSAGE)
+            ui.copy(lastResult = late, lastHealthResult = late, statusMessage = late.message)
+        }
     }
 
     suspend fun pollPendingStatus(sessionId: String): RemoteControlResult = pollMutex.withLock {
@@ -475,7 +528,7 @@ class RemoteControlController(
 
         val before = _uiState.value
         val original = before.lastResult?.takeIf { it.sessionId == cleanedSid }
-        if (before.pendingSessionId.isNotBlank() && before.pendingSessionId != cleanedSid) {
+        if (before.pendingSessionId != cleanedSid || original == null) {
             return RemoteControlResult(message = "当前指令已变化，停止查询上次指令", commandStatus = "failed")
         }
         val session = stateStore.load()
@@ -483,7 +536,7 @@ class RemoteControlController(
             return RemoteControlResult(message = "领克登录态已失效，请先重新登录", commandStatus = "failed")
         }
         val selectedVehicle = currentCachedVehicle(vehicleCacheStore.load())
-        if (original != null && original.vin.isNotBlank() && !original.vin.equals(selectedVehicle?.vin, true)) {
+        if (original.vin.isNotBlank() && !original.vin.equals(selectedVehicle?.vin, true)) {
             return RemoteControlResult(message = "当前车辆已变化，停止查询上次指令", commandStatus = "failed")
         }
 
@@ -494,14 +547,17 @@ class RemoteControlController(
             lynkcoAppsecret = config.lynkcoAppsecret,
             vehicle = selectedVehicle
         )
-        val polled = if (original == null) reply else reply.copy(
+        val stillPending = reply.commandStatus == "processing"
+        val late = stillPending && original.commandStatus == "unconfirmed" && original.action in HEALTH_ACTIONS
+        val polled = reply.copy(
+            commandStatus = if (late) "unconfirmed" else reply.commandStatus,
+            message = if (late) LATE_HEALTH_MESSAGE else reply.message,
             action = original.action,
             actionLabel = original.actionLabel,
             serviceId = original.serviceId,
             executedAtIso = original.executedAtIso,
             pollHistory = (original.pollHistory + reply.pollHistory).takeLast(12)
         )
-        val stillPending = polled.commandStatus == "processing"
         _uiState.update { cur ->
             if (cur.lastResult != before.lastResult || cur.pendingSessionId != before.pendingSessionId) {
                 return@update cur.copy(isPolling = false)
@@ -509,6 +565,7 @@ class RemoteControlController(
             cur.copy(
                 isPolling = false,
                 lastResult = polled,
+                lastHealthResult = polled.takeIf { it.action in HEALTH_ACTIONS } ?: cur.lastHealthResult,
                 pendingSessionId = if (stillPending) cleanedSid else "",
                 statusMessage = if (polled.ok) polled.message else "",
                 errorMessage = if (!polled.ok) polled.message else ""
@@ -1024,6 +1081,8 @@ class RemoteControlController(
     }
 
     companion object {
+        private val HEALTH_ACTIONS = setOf("health_charge_start", "health_charge_stop")
+        private const val LATE_HEALTH_MESSAGE = "尚未收到最终回执，可稍后查询。请先核对原车开关"
         private const val DEPARTURE_BUSY_RETRIES = 4
         private const val DEPARTURE_BUSY_DELAY_MS = 3_000L
         const val RISKY_COOLDOWN_MS = 3_000L

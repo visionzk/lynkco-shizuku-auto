@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.lkyauto.lynkco.protocol.ProtocolWorkflowEngine
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.ExecutionMode
@@ -71,58 +72,58 @@ fun ServiceHubScreen(
     val caps = remember(cfg, features) { resolveModeUiCapabilities(cfg, features) }
     val snapshot = vehicleState.snapshot
     val profile = snapshot?.profile
-    val protoSnap = uiState.protocolStatusSnapshot
     val isCloudLinked = cfg.connectionMode == ConnectionMode.CLOUD_LINKED
+    val direct = !isCloudLinked && cfg.executionMode == ExecutionMode.PROTOCOL_API
+    val today = LynkCoClock.today().toString()
+    val day = uiState.todayDone.takeIf { it.date == today }
+    val protoSnap = uiState.protocolStatusSnapshot?.takeIf {
+        if (isCloudLinked) it.tokenSource == "cloud_linked" && it.checkedDate == today
+        else it.tokenSource != "cloud_linked" && (it.checkedDate.isBlank() || it.checkedDate == today)
+    }
+    val directCheck = protoSnap?.takeIf { direct && it.checkedDate == today }
+    val lastDaily = if (direct) uiState.recentRuns.firstOrNull {
+        it.runId.startsWith("proto_${today}_") && it.status != "skipped"
+    } else null
+    val hasDaily = direct && day?.runId?.startsWith("proto_${today}_") == true
+    val reviewOnly = direct && (day?.needsReview == true || day?.done == true ||
+        lastDaily?.pointsPending == true)
+    val showShareCheck = direct && day?.shareVerificationPending == true && directCheck?.dailyShareCompleted != true
+    val showShareApp = direct && directCheck?.dailyShareCompleted != true &&
+        (day?.shareNeedsCheck == true || directCheck?.dailyShareCompleted == false)
+    val confirmed = if (isCloudLinked) protoSnap?.daySignStatus == 1
+    else directCheck?.let { it.daySignStatus == 1 } ?: (day?.signCompleted == true || day?.done == true)
 
-    val coPointsDisplay = remember(
-        uiState.cloudCoPoints,
+    // A fresh direct check takes precedence over a profile snapshot or a previous cloud session.
+    val coPointsDisplay = if (directCheck == null && lastDaily?.pointReview?.isNotBlank() == true &&
+        lastDaily.coPoints.isBlank()
+    ) "--" else firstNonBlank(
+        uiState.cloudCoPoints.takeIf { isCloudLinked },
         protoSnap?.coPoints,
+        uiState.protocolState.lastPointAfter.takeIf { hasDaily },
         uiState.sessionProbe?.coPoints,
         profile?.counts?.pointBalance,
         uiState.lastRunResult?.coPoints
-    ) {
-        firstNonBlank(
-            uiState.cloudCoPoints,
-            protoSnap?.coPoints,
-            uiState.sessionProbe?.coPoints,
-            profile?.counts?.pointBalance,
-            uiState.lastRunResult?.coPoints
-        ).let { raw ->
-            raw.toIntOrNull()?.let { formatGroupedInt(it) } ?: raw.ifBlank { "--" }
-        }
+    ).let { raw -> raw.toIntOrNull()?.let { formatGroupedInt(it) } ?: raw.ifBlank { "--" } }
+    val rawDays = firstNonBlank(
+        uiState.cloudContinueDays.takeIf { isCloudLinked },
+        protoSnap?.continueDays?.toString(),
+        uiState.protocolState.lastContinueDays?.toString().takeIf { hasDaily }
+    )
+    val streakDisplay = when {
+        rawDays.isNotBlank() -> if (rawDays.endsWith("天")) rawDays else "$rawDays 天"
+        confirmed || protoSnap?.alreadySigned == true -> "今日已签"
+        directCheck?.daySignStatus == 0 -> "今日未签"
+        day?.signNeedsCheck == true || directCheck != null -> "待核对"
+        else -> "待签到"
     }
-
-    val streakDisplay = remember(
-        uiState.cloudContinueDays,
-        protoSnap?.continueDays,
-        protoSnap?.alreadySigned,
-        uiState.todayDone.done
-    ) {
-        val rawDays = firstNonBlank(uiState.cloudContinueDays, protoSnap?.continueDays?.toString())
-        when {
-            rawDays.isNotBlank() -> if (rawDays.endsWith("天")) rawDays else "$rawDays 天"
-            protoSnap?.alreadySigned == true || uiState.todayDone.done -> "今日已签"
-            else -> "待签到"
-        }
-    }
-
-    val growthDisplay = remember(
-        uiState.cloudGrowthValue,
+    val growthDisplay = firstNonBlank(
+        uiState.cloudGrowthValue.takeIf { isCloudLinked },
         protoSnap?.growthValue,
-        profile?.counts?.growth,
+        uiState.protocolState.lastGrowthAfter.takeIf { hasDaily },
+        profile?.counts?.growth?.toString(),
         profile?.memberGrowth,
         uiState.lastRunResult?.energy
-    ) {
-        firstNonBlank(
-            uiState.cloudGrowthValue,
-            protoSnap?.growthValue,
-            profile?.counts?.growth?.toString(),
-            profile?.memberGrowth,
-            uiState.lastRunResult?.energy
-        ).let { raw ->
-            raw.toIntOrNull()?.let { formatGroupedInt(it) } ?: raw.ifBlank { "--" }
-        }
-    }
+    ).let { raw -> raw.toIntOrNull()?.let { formatGroupedInt(it) } ?: raw.ifBlank { "--" } }
 
     val memberLevelDisplay = remember(
         uiState.cloudMemberLevel,
@@ -327,6 +328,91 @@ fun ServiceHubScreen(
             }
             HorizontalDivider(thickness = 1.dp, color = colors.line)
 
+            if (isCloudLinked && protoSnap != null && day != null) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("${protoSnap.signText} · ${day.cloudShareText()}", color = colors.ink,
+                        fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    if (day.shareNeedsCheck || day.shareStatus == "failed") {
+                        Text(ProtocolWorkflowEngine.SHARE_RULE, color = colors.text, fontSize = 12.sp, lineHeight = 18.sp)
+                    }
+                }
+            }
+            if (direct && (reviewOnly || directCheck != null || lastDaily?.pointReview?.isNotBlank() == true)) {
+                val signText = directCheck?.signText ?: when {
+                    confirmed -> "今日已签到"
+                    day?.signStatus == "not_signed" -> "上次回读未签到"
+                    day?.signStatus == "failed" -> "签到失败"
+                    else -> "签到待核对"
+                }
+                val shareText = when {
+                    directCheck?.dailyShareCompleted == true -> "今日分享已完成"
+                    showShareCheck -> "分享待验证"
+                    directCheck?.dailyShareCompleted == false || day?.shareStatus == "not_shared" -> "今日分享未完成"
+                    day?.shareStatus == "reported" -> "分享已上报，进度待核对"
+                    day?.shareStatus == "shared" -> "已记录分享"
+                    !cfg.protocolDoShare -> "已关闭分享"
+                    else -> "分享待核对"
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("$signText · $shareText", color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    if (directCheck != null) {
+                        Text(
+                            "本次核对  Co 积分 ${directCheck.coPoints} · 能量体 ${directCheck.growthValue}",
+                            color = colors.text, fontSize = 12.sp
+                        )
+                    }
+                    if (!lastDaily?.pointReview.isNullOrBlank()) {
+                        Text("执行时  ${lastDaily?.pointReview}", color = colors.muted, fontSize = 12.sp)
+                    }
+                    if (!lastDaily?.rewardSummary.isNullOrBlank()) {
+                        Text(lastDaily?.rewardSummary.orEmpty(), color = colors.muted, fontSize = 12.sp)
+                    }
+                    if (showShareApp) {
+                        Text(ProtocolWorkflowEngine.SHARE_RULE, color = colors.text, fontSize = 12.sp, lineHeight = 18.sp)
+                        Text(
+                            if (showShareCheck) "请在领克 App 按提示验证并完成分享，再回来核对。重新登录可能让直连账号下线。"
+                            else "请在领克 App 的日常任务中查看。重新登录可能让直连账号下线。",
+                            color = colors.muted, fontSize = 12.sp, lineHeight = 18.sp
+                        )
+                    }
+                    if (reviewOnly) {
+                        Text(
+                            if (directCheck?.daySignStatus == 0) "仅补签到会先复查当天状态，不会重试分享。"
+                            else "核对只查询领克记录，不会提交签到或分享。",
+                            color = colors.muted, fontSize = 12.sp
+                        )
+                    }
+                    val canSignOnly = reviewOnly && directCheck?.daySignStatus == 0 && hasLogin
+                    if (canSignOnly || showShareApp) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (canSignOnly) {
+                                WhisperPillButton(
+                                    text = "仅补签到", enabled = !busy, active = true,
+                                    onClick = { viewModel.signOnlyAfterCheck() }
+                                )
+                            }
+                            if (showShareApp) {
+                                WhisperPillButton(
+                                    text = "打开领克 App", enabled = !busy,
+                                    onClick = {
+                                        val intent = context.packageManager.getLaunchIntentForPackage("com.lynkco.customer")
+                                        if (intent == null) viewModel.setBanner("未找到领克 App，请在已安装的设备上核对")
+                                        else runCatching { context.startActivity(intent) }
+                                            .onFailure { viewModel.setBanner("请手动打开领克 App 完成验证") }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // 3. Primary Dual Capsule Action Row
             Row(
                 modifier = Modifier
@@ -343,7 +429,10 @@ fun ServiceHubScreen(
                         .clickable(
                             enabled = !busy,
                             role = Role.Button,
-                            onClick = { viewModel.runWorkflowNow(forceRun = true) }
+                            onClick = {
+                                if (reviewOnly) viewModel.verifyTodayTasks()
+                                else viewModel.runWorkflowNow(forceRun = true)
+                            }
                         ),
                     contentAlignment = Alignment.Center
                 ) {
@@ -351,7 +440,11 @@ fun ServiceHubScreen(
                         text = if (uiState.isRunning) {
                             uiState.liveStage.ifBlank { "执行中…" }
                         } else {
-                            "立即签到复查"
+                            when {
+                                reviewOnly -> "核对今日任务"
+                                direct -> if (cfg.protocolDoShare) "执行签到和分享" else "立即签到"
+                                else -> "立即签到复查"
+                            }
                         },
                         color = colors.bgHi,
                         fontSize = 12.sp,
@@ -475,10 +568,13 @@ fun ServiceHubScreen(
                 HairlineSummaryRow(label = "Shizuku 服务状态", value = shizukuStatusText)
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
 
-                val todayStatusText = if (uiState.todayDone.done) {
-                    "已完成（${uiState.todayDone.date}）"
-                } else {
-                    "待执行 · ${uiState.nextTriggerText}"
+                val todayStatusText = when {
+                    directCheck?.daySignStatus == 0 -> "今日未签到"
+                    direct && day?.signNeedsCheck == true -> "签到待核对"
+                    showShareCheck -> "分享待验证"
+                    direct && day?.shareNeedsCheck == true -> "分享待核对"
+                    day?.done == true -> "已完成（$today）"
+                    else -> "待执行 · ${uiState.nextTriggerText}"
                 }
                 HairlineSummaryRow(label = "今日任务状态", value = todayStatusText, isMonospace = true)
                 HorizontalDivider(thickness = 1.dp, color = colors.line)

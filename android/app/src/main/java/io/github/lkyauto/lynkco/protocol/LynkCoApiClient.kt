@@ -1,6 +1,7 @@
 package io.github.lkyauto.lynkco.protocol
 
 import io.github.lkyauto.lynkco.state.SecretMasker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -27,6 +28,9 @@ import java.io.IOException
 class ProtocolAuthExpiredException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
 class ProtocolConfigMissingException(message: String) : RuntimeException(message)
+
+private class ShareResponseException(message: String, val verification: Boolean = false) :
+    IllegalStateException(message)
 
 internal class ProtocolHttpStatusException(
     val statusCode: Int,
@@ -72,6 +76,10 @@ data class ApiJsonResponse(
         if (codeStr in setOf("403", "429", "500", "502", "503", "504")) return true
         return GATEWAY_KEYWORDS.any { combined.contains(it) }
     }
+
+    fun isSubmissionAccepted(): Boolean = httpStatus in 200..299 && !hasGatewayHeaderError() &&
+        (!json.containsKey("success") || successFlag) &&
+        (codeStr == "200" || codeStr.equals("success", true) || (codeStr.isBlank() && successFlag))
 
     fun isBaselineHealthy(): Boolean {
         if (httpStatus !in 200..299) return false
@@ -200,7 +208,9 @@ data class ShareTaskResult(
     val via: String,
     val articleId: String,
     val articleTitle: String,
-    val detailMessage: String
+    val detailMessage: String,
+    val verificationRequired: Boolean = false,
+    val reportUnconfirmed: Boolean = false
 )
 
 data class ProtocolStatusSnapshot(
@@ -210,8 +220,17 @@ data class ProtocolStatusSnapshot(
     val growthLevel: String,
     val growthValue: String,
     val continueDays: Int?,
-    val tasksSummary: List<String>
-)
+    val tasksSummary: List<String>,
+    val dailyShareCompleted: Boolean? = null,
+    val daySignStatus: Int? = if (alreadySigned) 1 else null,
+    val checkedDate: String = ""
+) {
+    val signText: String get() = when (daySignStatus) {
+        1 -> "今日已签到"
+        0 -> "今日未签到"
+        else -> "签到状态待核对"
+    }
+}
 
 class LynkCoApiClient(
     private val httpClient: OkHttpClient,
@@ -229,6 +248,11 @@ class LynkCoApiClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
+    // A redirect or implicit connection retry could replay a write or forward a share code.
+    private val taskClient by lazy {
+        httpClient.newBuilder().retryOnConnectionFailure(false)
+            .followRedirects(false).followSslRedirects(false).build()
+    }
     @Volatile
     var deviceId: String = deviceId.trim()
         private set
@@ -274,7 +298,13 @@ class LynkCoApiClient(
     ): ApiJsonResponse = withContext(Dispatchers.IO) {
         val url = GatewaySigner.buildRequestUrl(targetBaseUrl, path, query)
         var lastIo: IOException? = null
-        val maxAttempts = retries.coerceAtLeast(0)
+        val sharePath = path in SHARE_PATHS
+        val client = if (sharePath || path == EP_SIGN_UPGRADE) taskClient else httpClient
+        // A lost reply may follow a committed write. Settle these tasks through reads only.
+        val maxAttempts = when (path) {
+            EP_SIGN_UPGRADE, EP_SHARE_REPORTING_SIMPLE, EP_SHARE_REPORT -> 0
+            else -> retries.coerceAtLeast(0)
+        }
 
         for (attempt in 0..maxAttempts) {
             val headers = buildHeaders()
@@ -295,7 +325,7 @@ class LynkCoApiClient(
             }
 
             try {
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                client.newCall(reqBuilder.build()).execute().use { resp ->
                     val statusCode = resp.code
                     val text = resp.body?.string().orEmpty()
                     val respHeaders = linkedMapOf<String, String>()
@@ -317,6 +347,17 @@ class LynkCoApiClient(
                                 },
                                 rawText = text,
                                 headers = respHeaders
+                            )
+                        }
+                        if (sharePath) {
+                            val type = when {
+                                text.isBlank() -> "空响应"
+                                text.trimStart().startsWith("<") -> "HTML 或标记页面"
+                                else -> "无效 JSON"
+                            }
+                            throw ShareResponseException(
+                                "${path.substringAfterLast('/')}（HTTP $statusCode）返回$type",
+                                verification = text.contains("need.validate.check", ignoreCase = true)
                             )
                         }
                         val snippet = SecretMasker.redact(text.take(200))
@@ -896,10 +937,18 @@ class LynkCoApiClient(
                     put("pageNo", pageNo)
                 }.toString().toByteArray(Charsets.UTF_8)
                 val resp = h5Request("POST", EP_EXPLORE_SQUARE_INDEX, bodyBytes = bodyBytes)
+                if (resp.requiresShareVerification()) throw ShareResponseException("分享待验证", verification = true)
+                if (resp.httpStatus in setOf(401, 403, 429)) {
+                    throw ShareResponseException("读取文章列表失败（HTTP ${resp.httpStatus}）")
+                }
                 val found = findArticle(resp.json)
                 if (found != null) return found
-            } catch (e: Throwable) {
-                onWarn("拉取第 $pageNo 页广场文章异常: ${SecretMasker.redact(e.message ?: e.toString())}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: ShareResponseException) {
+                throw e
+            } catch (e: Exception) {
+                onWarn("拉取第 $pageNo 页广场文章异常：${e.javaClass.simpleName}")
             }
         }
         return null
@@ -966,6 +1015,33 @@ class LynkCoApiClient(
     suspend fun shareReport(contentId: String, shareCode: String): ApiJsonResponse =
         h5Request("POST", EP_SHARE_REPORT, bodyBytes = buildJsonObject { put("contentId", contentId); put("shareCode", shareCode) }.toString().toByteArray())
 
+    /** A verification challenge is a request for user interaction, never a share code. */
+    private fun ApiJsonResponse.requiresShareVerification(): Boolean {
+        val fields = listOf("code", "message", "msg", "errMsg", "errorCode", "errorMessage", "shareCode")
+        fun challenge(value: String?): Boolean {
+            val text = value?.trim()?.lowercase().orEmpty()
+            return text.contains("need.validate.check") || text.contains("请先完成安全验证") ||
+                text.contains("需要安全验证") || text.contains("请完成安全验证")
+        }
+        val data = dataElement
+        return fields.any { key ->
+            challenge((json[key] as? JsonPrimitive)?.contentOrNull) ||
+                challenge(((data as? JsonObject)?.get(key) as? JsonPrimitive)?.contentOrNull)
+        } || challenge((data as? JsonPrimitive)?.contentOrNull)
+    }
+
+    private fun ApiJsonResponse.isShareAccepted(): Boolean = isSubmissionAccepted() ||
+        (httpStatus in 200..299 && isAlreadySharedMessage(message))
+
+    private fun ApiJsonResponse.shareCodeOrNull(): String? {
+        if (httpStatus !in 200..299 || (json.containsKey("success") && !successFlag)) return null
+        if (codeStr.isNotBlank() && codeStr != "200" && !codeStr.equals("success", true)) return null
+        val data = dataElement
+        val value = if (data is JsonObject) data["shareCode"] else data
+        return (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+    }
+
     suspend fun doShare(
         articleId: String = "",
         accountId: String = "",
@@ -973,65 +1049,86 @@ class LynkCoApiClient(
     ): ShareTaskResult {
         var targetId = articleId.trim()
         var title = ""
+
+        fun pending(via: String) = ShareTaskResult(
+            ok = false, via = via, articleId = targetId, articleTitle = title,
+            detailMessage = "领克要求验证分享，请在领克 App 按提示验证并完成今日分享，再回到“服务”核对",
+            verificationRequired = true
+        )
+        fun failed(detail: String) = ShareTaskResult(
+            ok = false, via = "simple", articleId = targetId, articleTitle = title,
+            detailMessage = SecretMasker.redact(detail).take(180)
+        )
         if (targetId.isEmpty()) {
-            val latest = getLatestArticle()
+            val latest = try {
+                getLatestArticle()
+            } catch (e: ShareResponseException) {
+                if (e.verification) return pending("simple")
+                return failed(e.message ?: "读取文章列表失败").copy(reportUnconfirmed = true)
+            }
             targetId = latest?.articleId ?: DEFAULT_SHARE_ARTICLE_ID
             title = latest?.title.orEmpty()
         }
-
-        try {
-            val codeResp = getShareCode(targetId, accountId)
-            val shareCode = (codeResp.json["data"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            if (shareCode.isEmpty()) {
-                throw IllegalStateException("getShareCode 未返回有效 shareCode（${SecretMasker.redact(codeResp.message.ifBlank { codeResp.codeStr })}）")
-            }
-            val reportResp = shareReporting(shareCode, targetId)
-            val ok = reportResp.codeStr == "200" ||
-                reportResp.codeStr.equals("success", ignoreCase = true) ||
-                isAlreadySharedMessage(reportResp.message)
-            if (ok) {
-                return ShareTaskResult(
-                    ok = true,
-                    via = "simple",
-                    articleId = targetId,
-                    articleTitle = title,
-                    detailMessage = if (title.isNotBlank()) "协议上报成功（《$title》）" else "协议上报成功"
-                )
-            }
-            if (contentId.isBlank()) {
-                return ShareTaskResult(
-                    ok = false,
-                    via = "simple",
-                    articleId = targetId,
-                    articleTitle = title,
-                    detailMessage = SecretMasker.redact(reportResp.message.ifBlank { "分享上报返回 code=${reportResp.codeStr}" })
-                )
-            }
-        } catch (e: Throwable) {
-            if (contentId.isBlank()) {
-                return ShareTaskResult(
-                    ok = false,
-                    via = "simple",
-                    articleId = targetId,
-                    articleTitle = title,
-                    detailMessage = "简化两步法失败: ${SecretMasker.redact(e.message ?: e.toString())}"
-                )
-            }
+        val codeResp = try {
+            getShareCode(targetId, accountId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Exception) {
+            if (err is ShareResponseException && err.verification) return pending("simple")
+            return failed((err as? ShareResponseException)?.message ?: "获取分享码失败，请稍后核对")
+                .copy(reportUnconfirmed = err is ShareResponseException)
+        }
+        if (codeResp.requiresShareVerification()) return pending("simple")
+        val shareCode = codeResp.shareCodeOrNull() ?: return failed(
+            "领克未返回有效分享码" + codeResp.message.ifBlank { codeResp.codeStr }
+                .takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+        )
+        val reportResp = try {
+            shareReporting(shareCode, targetId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Exception) {
+            if (err is ShareResponseException && err.verification) return pending("simple")
+            val reason = (err as? ShareResponseException)?.message ?: "分享回执未收到"
+            return failed("$reason，请在领克 App 核对").copy(reportUnconfirmed = true)
+        }
+        if (reportResp.requiresShareVerification()) return pending("simple")
+        if (reportResp.httpStatus !in 200..299) {
+            return failed("分享回执暂不可用，请核对今日分享进度").copy(reportUnconfirmed = true)
+        }
+        if (reportResp.isShareAccepted()) {
+            return ShareTaskResult(
+                ok = true, via = "simple", articleId = targetId, articleTitle = title,
+                detailMessage = if (title.isNotBlank()) "协议上报成功（《$title》）" else "协议上报成功"
+            )
+        }
+        if (contentId.isBlank()) {
+            return failed(reportResp.message.ifBlank { "分享上报返回 code=${reportResp.codeStr}" })
         }
 
-        // Optional 3-step fallback when contentId is provided
-        val codeForFull = runCatching {
-            (getShareCode(targetId, accountId).json["data"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        }.getOrDefault("")
-        shareLookup(codeForFull)
-        shareCheck(contentId, codeForFull)
-        val fullResp = shareReport(contentId, codeForFull)
-        val ok = fullResp.codeStr == "200" ||
-            fullResp.codeStr.equals("success", ignoreCase = true) ||
-            isAlreadySharedMessage(fullResp.message)
+        // Optional legacy flow. Never retry a verification gate or submit an empty code.
+        val fullCode = getShareCode(targetId, accountId)
+        if (fullCode.requiresShareVerification()) return pending("full")
+        val codeForFull = fullCode.shareCodeOrNull() ?: return failed("领克未返回有效分享码")
+        val lookup = shareLookup(codeForFull)
+        if (lookup.requiresShareVerification()) return pending("full")
+        if (!lookup.isSubmissionAccepted()) return failed("分享码未通过核对").copy(via = "full")
+        val check = shareCheck(contentId, codeForFull)
+        if (check.requiresShareVerification()) return pending("full")
+        if (!check.isSubmissionAccepted()) return failed("分享内容未通过核对").copy(via = "full")
+        val fullResp = try {
+            shareReport(contentId, codeForFull)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return failed("分享回执未收到，请核对今日分享进度").copy(via = "full", reportUnconfirmed = true)
+        }
+        if (fullResp.requiresShareVerification()) return pending("full")
+        val ok = fullResp.isShareAccepted()
         return ShareTaskResult(
             ok = ok,
             via = "full",
+            reportUnconfirmed = fullResp.httpStatus >= 500,
             articleId = targetId,
             articleTitle = title,
             detailMessage = if (ok) "协议三步上报成功" else SecretMasker.redact(fullResp.message.ifBlank { "code=${fullResp.codeStr}" })
@@ -1058,6 +1155,10 @@ class LynkCoApiClient(
         const val EP_SHARE_REPORT = "/app/v1/task/shareContentContectReporting"
         const val EP_SHARE_REPORTING_SIMPLE = "/app/v1/task/shareReporting"
         const val EP_EXPLORE_SQUARE_INDEX = "/app/explore/home-page/square/index2"
+        private val SHARE_PATHS by lazy {
+            setOf(EP_GET_SHARE_CODE, EP_SHARE_REPORTING_SIMPLE, EP_SHARE_REPORT,
+                EP_SHARE_LOOKUP, EP_SHARE_CHECK, EP_EXPLORE_SQUARE_INDEX)
+        }
 
         const val EP_OAUTH2_ACCESS_CODE = "/auth/oauth2/access-code"
         const val EP_USER_INFO = "/auth/user/info"
@@ -1108,7 +1209,7 @@ class LynkCoApiClient(
                 .build()
         }
 
-        private val ALREADY_SHARED_KEYWORDS = listOf("已分享", "已领取", "今日已", "已结束")
+        private val ALREADY_SHARED_KEYWORDS = listOf("已分享", "已完成分享", "分享已完成", "分享奖励已领取", "已领取分享奖励")
 
         fun isAlreadySharedMessage(msg: String): Boolean =
             ALREADY_SHARED_KEYWORDS.any { msg.contains(it) }

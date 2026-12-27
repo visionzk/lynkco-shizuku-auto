@@ -312,9 +312,13 @@ data class VehicleChargingStatus(
     // A saved reservation remains enabled even when the car is unplugged.
     val bookingEnabled: Boolean? = null,
     val bookingGroupId: Int? = null,
+    val bookingTimerId: String? = null,
     val bookingPriorityToSoc: Boolean? = null,
     val bookingRepeat: Boolean? = null,
     val bookingSource: String = "",
+    // An old clock can be retained even if the active rule is now "when plugged in".
+    val bookingStartOnPlug: Boolean = false,
+    val healthChargingSignal: String = "",
     // Only normalized times and flags. Never store a raw vehicle response in UI diagnostics.
     val chargeReadbackSummary: String = ""
 )
@@ -339,7 +343,10 @@ data class BookingChargeConfig(
     val endTime: String = "08:00",
     val priorityToSoc: Boolean = false,
     val repeat: Boolean = true,
-    val groupId: Int = 1
+    val groupId: Int = 1,
+    // Read-only identity of the plan presented in the editor. Never sent to the cloud API.
+    val observedTimerId: String? = null,
+    val observedGroup: Boolean = false
 )
 
 @Serializable

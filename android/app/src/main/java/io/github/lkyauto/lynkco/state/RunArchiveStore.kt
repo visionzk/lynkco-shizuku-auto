@@ -25,8 +25,70 @@ data class RunRecord(
     val error: String = "",
     val logLines: List<String> = emptyList(),
     val screenshotFiles: List<String> = emptyList(),
-    val xmlFiles: List<String> = emptyList()
-)
+    val xmlFiles: List<String> = emptyList(),
+    val signReadback: Int? = null,
+    val pointReview: String = "",
+    val rewardSummary: String = "",
+    val pointsPending: Boolean = false
+) {
+    private val direct: Boolean get() = engineMode == ExecutionMode.PROTOCOL_API.name
+    val signCompleted: Boolean get() = signStatus == "already_signed" ||
+        (signStatus == "signed" && (!direct || signReadback == 1))
+    val signNeedsCheck: Boolean get() = direct && (signStatus == "unconfirmed" ||
+        signStatus == "not_signed" || (signStatus == "signed" && !signCompleted))
+
+    // Read old 2.0.3 archives without rewriting the evidence or changing other engines' records.
+    val shareVerificationRequired: Boolean get() = engineMode == ExecutionMode.PROTOCOL_API.name &&
+        (shareStatus == "verification_required" || (shareStatus == "failed" &&
+            (shareDetail.contains("share.need.validate.check", true) || error.contains("share.need.validate.check", true))))
+
+    val partialDaily: Boolean get() = direct && signCompleted &&
+        (status == "partial" || (status == "failed" && shareStatus == "failed"))
+
+    val displayStatus: String get() = when {
+        signStatus == "not_signed" -> "未签到"
+        signNeedsCheck -> "签到待核对"
+        partialDaily && shareVerificationRequired -> "分享待验证"
+        partialDaily -> "部分完成"
+        pointsPending -> "积分待核对"
+        else -> status.uppercase()
+    }
+
+    val signLabel: String get() = when {
+        signStatus == "not_signed" -> "今日未签到"
+        signNeedsCheck -> "签到待核对"
+        signStatus == "signed" -> "签到已确认"
+        signStatus == "already_signed" -> "今日已签到"
+        signStatus == "failed" -> "签到失败"
+        else -> signStatus.ifBlank { "未执行签到" }
+    }
+
+    val shareLabel: String get() = when {
+        shareVerificationRequired -> "分享待验证"
+        shareStatus == "shared" -> "分享完成"
+        shareStatus == "reported" -> "分享已上报，进度待核对"
+        shareStatus == "unconfirmed" -> "分享待核对"
+        shareStatus == "not_shared" -> "今日分享未完成"
+        shareStatus == "skipped" -> "分享已跳过"
+        shareStatus == "failed" -> "分享未完成"
+        else -> shareStatus.ifBlank { "未执行分享" }
+    }
+
+    val stepSummary: String get() = if (engineMode == ExecutionMode.PROTOCOL_API.name) {
+        "$signLabel · $shareLabel"
+    } else "签到：${signStatus.ifBlank { "-" }} · 分享：${shareStatus.ifBlank { "-" }}"
+
+    val displayReason: String get() = when {
+        signNeedsCheck || shareVerificationRequired -> buildList {
+            if (signNeedsCheck) add(if (signStatus == "signed") "旧版仅记录了提交结果，未核对当天签到状态。" else signDetail)
+            if (shareVerificationRequired) add("请在领克 App 按提示验证并完成分享，再回到“服务”核对。")
+            else if (shareStatus !in setOf("shared", "skipped")) add(shareDetail)
+            if (signStatus == "failed") add(signDetail)
+            if (signNeedsCheck && signDetail.isBlank()) add(error)
+        }.filter { it.isNotBlank() }.joinToString(" ")
+        else -> error
+    }
+}
 
 class RunArchiveStore(
     private val rootDir: File,
@@ -53,6 +115,8 @@ class RunArchiveStore(
         val safeRecord = record.copy(
             signDetail = SecretMasker.redact(record.signDetail),
             shareDetail = SecretMasker.redact(record.shareDetail),
+            pointReview = SecretMasker.redact(record.pointReview),
+            rewardSummary = SecretMasker.redact(record.rewardSummary),
             error = SecretMasker.redact(record.error),
             logLines = record.logLines.map { SecretMasker.redact(it) }
         )

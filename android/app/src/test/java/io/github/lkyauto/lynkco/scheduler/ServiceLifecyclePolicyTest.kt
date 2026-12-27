@@ -3,6 +3,8 @@ package io.github.lkyauto.lynkco.scheduler
 import android.app.Service
 import io.github.lkyauto.lynkco.protocol.ProtocolRuntimeState
 import io.github.lkyauto.lynkco.state.AppConfig
+import io.github.lkyauto.lynkco.state.ExecutionMode
+import io.github.lkyauto.lynkco.state.RunRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,6 +14,25 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 class ServiceLifecyclePolicyTest {
+
+    @Test
+    fun retryOnlyTransientFailuresAndNeverResubmitAChallengeOrUnsettledSign() {
+        val failed = RunRecord(
+            runId = "proto_test", startedAtIso = "", status = "failed",
+            engineMode = ExecutionMode.PROTOCOL_API.name, error = "网络超时"
+        )
+        fun retry(r: RunRecord) = ServiceLifecyclePolicy.shouldRetryDaily(r, triggeredByAlarm = true, isRetry = false)
+        assertTrue(retry(failed))
+        assertFalse(retry(failed.copy(signStatus = "not_signed")))
+        assertFalse(retry(failed.copy(signStatus = "unconfirmed")))
+        assertFalse(retry(failed.copy(shareStatus = "verification_required")))
+        assertFalse(retry(failed.copy(signStatus = "signed", shareStatus = "failed", error = "share.need.validate.check")))
+        val partial = failed.copy(status = "partial", signStatus = "signed", signReadback = 1, shareStatus = "failed")
+        assertTrue(retry(partial))
+        assertFalse(ServiceLifecyclePolicy.shouldRetryDaily(partial, triggeredByAlarm = false, isRetry = false))
+        assertFalse(ServiceLifecyclePolicy.shouldRetryDaily(partial, triggeredByAlarm = true, isRetry = true))
+        assertFalse(retry(partial.copy(shareStatus = "verification_required")))
+    }
 
     @Test
     fun keepAliveDisabledByDefaultInAppConfig() {

@@ -71,6 +71,21 @@ class VehicleInteractionsTest {
         assertFalse(chargeReservationLabel(scheduled.copy(bookingEnabled = true, scheduledStart = "invalid")).contains("invalid"))
     }
 
+    @Test fun plugInTimeAndHealthDirectionAreNotReportedAsFixedOrConfirmed() {
+        val plug = VehicleChargingStatus(bookingEnabled = true, bookingStartOnPlug = true,
+            scheduledStart = "21:00", scheduledEnd = "08:00")
+        assertEquals("原车预约已开启 · 每日 插枪后开始，08:00 结束", chargeReservationLabel(plug))
+        assertTrue(chargeReservationLabel(plug.copy(bookingStartOnPlug = false, scheduledStart = "")).contains("开始方式待确认"))
+        val result = io.github.lkyauto.lynkco.protocol.RemoteControlResult(
+            action = "health_charge_stop", commandStatus = "processing", executedAtIso = "2026-12-28T01:33:00+08:00"
+        )
+        assertEquals("01:33 · 请求关闭 · 处理中", healthCommandLabel(result, pending = true))
+        assertEquals("01:33 · 请求关闭 · 回执待确认", healthCommandLabel(result, pending = false))
+        assertFalse(healthCommandLabel(result, true).contains("已关闭"))
+        assertTrue(healthChargeReceipt(true, null, "unconfirmed").contains("尚未收到"))
+        assertEquals("", healthCommandLabel(result.copy(action = "charge_stop"), false))
+    }
+
     @Test fun validTrackIsVisibleBeforeAnyTilesLoad() {
         val route = projectTrack(listOf(
             DrivingTrackPoint(0.0, 0.0), DrivingTrackPoint(null, 0.0),

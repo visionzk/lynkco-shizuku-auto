@@ -8,6 +8,9 @@ import io.github.lkyauto.lynkco.state.SecretCipher
 import io.github.lkyauto.lynkco.state.SecretMasker
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -1663,6 +1666,285 @@ class GricVehicleAndControlTest {
     }
 
     @Test
+    fun readsActualHealthStatusAcrossDifferentVehicleBlocksWithoutGuessingAFlag() {
+        for ((raw, expected) in listOf("1.0" to true, "0.0" to false, "HEALTH_CHARGING_ACTIVE" to true,
+            "HEALTH_CHARGING_INACTIVE" to false, "2" to null, "255" to null)) {
+            val data = json.parseToJsonElement(
+                """{"data":{"vehicleStatus":{"additionalVehicleStatus":{"powerManagement":{"healthChargingActive":{"value":"$raw"}}}}}}"""
+            ).jsonObject
+            val chg = GricStatusParser.parseGricVehicleStatus(data).charging
+            assertEquals(raw, expected, chg.healthChargingActive)
+        }
+        val result = GricStatusParser.enrichChargingStatusWithMeta(
+            VehicleGricStatus(), qrvsData = json.parseToJsonElement(
+                """{"nested":{"parts":[{"healthChargingActive":0}]}}"""
+            )
+        )
+        assertEquals(false, result.charging.healthChargingActive)
+        val unsupported = GricStatusParser.parseGricVehicleStatus(json.parseToJsonElement(
+            """{"vehicleStatus":{"commands":[{"healthChargingActive":true}],"settings":{"active":1},"healthChargingSupported":true}}"""
+        ).jsonObject)
+        assertNull(unsupported.charging.healthChargingActive)
+    }
+
+    @Test
+    fun plugInReservationMustNotConfirmAnOldClockOrExposeItAsFixed() {
+        val raw = json.parseToJsonElement(
+            """{"command":"start","timerId":"3","isPlugInGunCharging":true,"startTime":"21:00","endTime":"08:00"}"""
+        )
+        val active = GricStatusParser.enrichChargingStatusWithMeta(
+            VehicleGricStatus(), chargingPlanData = raw
+        ).charging
+        assertEquals(true, active.bookingEnabled)
+        assertEquals("", active.scheduledStart)
+        assertEquals("08:00", active.scheduledEnd)
+        assertTrue(active.chargeReadbackSummary.contains("插枪"))
+        assertFalse(ChargeBookings.parsePlan(raw)!!.primary!!.matches(
+            BookingChargeConfig(startTime = "21:00", endTime = "08:00")
+        ))
+        val midnight = ChargeBookings.parsePlan(json.parseToJsonElement(
+            """{"command":"start","startTime":"00:00","endTime":"08:00"}"""
+        ))
+        assertEquals("00:00", midnight?.primary?.start)
+    }
+
+    @Test
+    fun editingTheTimerAt2130UsesItsOwnFieldsAndWaitsForAnActualFixedStart() = runTest {
+        val written = mutableListOf<String>()
+        val after = AtomicInteger()
+        lateinit var client: GricApiClient
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST ->
+                    """{"code":"success","data":{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"6"}}}}"""
+                GricApiClient.EP_GRIC_CHARGE_BOOKING ->
+                    """{"code":"success","data":{"settings":[{"id":1,"sts":0,"startTime":"22:00","endTime":"06:00"}]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> when {
+                    req.requestUrl?.queryParameter("bizType") == "1" ->
+                        """{"code":"success","data":{"timerId":"2","startTime":"21:00","endTime":"08:00","command":"start"}}"""
+                    written.isEmpty() ->
+                        """{"code":"success","data":{"bizType":6,"timerId":"4","target":"85","command":"start","startTime":"21:00:00","endTime":"08:00:00","isPlugInGunCharging":true,"vin":"PRIVATE","phone":"DUMMY"}}"""
+                    after.incrementAndGet() <= 3 ->
+                        """{"code":"success","data":{"timerId":"4","command":"start","isPlugInGunCharging":true,"startTime":"21:30:00","endTime":"08:00:00"}}"""
+                    else ->
+                        """{"code":"success","data":{"timerId":"4","command":"start","isPlugInGunCharging":false,"startTime":"21:30:00","endTime":"08:00:00"}}"""
+                }
+                GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2 -> {
+                    written.add(req.body.readUtf8())
+                    """{"code":"success","data":{}}"""
+                }
+                else -> """{"code":"success","data":{}}"""
+            }
+        }, onClient = { client = it }) { control, _, _ ->
+            val car = cacheStore.load().lastVehicleSnapshot!!.gricVehicleDetail!!
+            val first = client.fetchFastVehicleStatus(configStore.load().gricSecret, vehicle = car).vehicleStatus!!.charging
+            assertTrue(first.bookingStartOnPlug)
+            assertEquals("", first.scheduledStart)
+            assertTrue(first.chargeReadbackSummary.contains("插枪后开始"))
+            assertTrue(first.chargeReadbackSummary.contains("21:00"))
+            assertFalse(first.chargeReadbackSummary.contains("PRIVATE"))
+            assertFalse(first.chargeReadbackSummary.contains("DUMMY"))
+            val saved = control.setBookingCharge(BookingChargeConfig(startTime = "21:30", endTime = "08:00"))
+            assertEquals("verified", saved.commandStatus)
+            assertEquals(4, after.get())
+            val payload = json.parseToJsonElement(written.single()).jsonObject
+            assertEquals("4", payload["timerId"]?.jsonPrimitive?.content)
+            assertEquals("85", payload["target"]?.jsonPrimitive?.content)
+            assertEquals("21:30:00", payload["startTime"]?.jsonPrimitive?.content)
+            assertEquals("08:00:00", payload["endTime"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(false), payload["isPlugInGunCharging"])
+            assertFalse(payload.containsKey("vin"))
+            assertFalse(payload.containsKey("phone"))
+        }
+    }
+
+    @Test
+    fun aDifferentTimerWithTheRequestedClockCannotConfirmTheWrite() = runTest {
+        val writes = mutableListOf<String>()
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":{"settings":[]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> if (writes.isEmpty()) {
+                    """{"code":"success","data":{"timerId":"5","model":"2","command":"start","startTime":"2100","endTime":"0800"}}"""
+                } else {
+                    """{"code":"success","data":{"timerId":"3","command":"start","startTime":"2130","endTime":"0800"}}"""
+                }
+                else -> {
+                    writes.add(req.body.readUtf8())
+                    """{"code":"success","data":{}}"""
+                }
+            }
+        }) { control, _, _ ->
+            val saved = control.setBookingCharge(BookingChargeConfig(startTime = "21:30", endTime = "08:00"))
+            assertFalse(saved.ok)
+            assertEquals("unconfirmed", saved.commandStatus)
+            assertTrue(saved.message.contains("21:30"))
+            val body = json.parseToJsonElement(writes.single()).jsonObject
+            assertEquals("2", body["model"]?.jsonPrimitive?.content)
+            assertEquals("2130", body["startTime"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun v2PlugInSwitchAndOtherWindowsSurviveFixedStartEditsOrDisabling() {
+        val raw = json.parseToJsonElement(
+            """{"settings":[{"id":7,"sts":1,"startTime":"21:00","endTime":"08:00","isPlugInGunCharging":"1"},{"id":3,"sts":0,"startTime":"13:00","endTime":"14:00"}]}"""
+        )
+        val groups = ChargeBookings.parse(raw)!!
+        fun first(config: BookingChargeConfig): JsonObject {
+            val payload = json.parseToJsonElement(groups.v2Payload(config)).jsonObject
+            val slots = payload["bookingDetailSetting"]!!.jsonObject["settings"]!!.jsonArray
+            assertEquals(raw.jsonObject["settings"]!!.jsonArray.last(), slots.last())
+            return slots.first().jsonObject
+        }
+        val edit = first(BookingChargeConfig(startTime = "21:30", endTime = "08:00"))
+        assertEquals("21:30", edit["startTime"]?.jsonPrimitive?.content)
+        assertEquals(JsonPrimitive("0"), edit["isPlugInGunCharging"])
+        val stop = first(BookingChargeConfig(enabled = false, startTime = "", endTime = "08:00"))
+        assertEquals(JsonPrimitive("1"), stop["isPlugInGunCharging"])
+        assertEquals(JsonPrimitive("21:00"), stop["startTime"])
+        assertEquals(JsonPrimitive(0), stop["sts"])
+    }
+
+    @Test
+    fun aTimerWithOnlyAnEndMustNotBeReplacedByAnOldStartOrAnInactiveV2Group() = runTest {
+        val standard = """{"timerId":"2","command":"start","startTime":"21:00","endTime":"08:00"}"""
+        val partial = """{"chargingPlan":null,"cycleChargingPlan":{"timerId":"4","command":"start","startTime":"","endTime":"08:00"}}"""
+        val first = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(),
+            chargingPlanData = json.parseToJsonElement(standard),
+            timerPlanData = json.parseToJsonElement(partial)).charging
+        assertEquals("4", first.bookingTimerId)
+        assertEquals("", first.scheduledStart)
+        assertEquals("08:00", first.scheduledEnd)
+        assertFalse(first.bookingStartOnPlug)
+        assertTrue(first.chargeReadbackSummary.contains("开始方式待确认"))
+        val writes = mutableListOf<String>()
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING ->
+                    """{"code":"success","data":{"settings":[{"id":1,"sts":0,"startTime":"22:00","endTime":"06:00"}]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> when {
+                    req.requestUrl?.queryParameter("bizType") == "1" -> """{"code":"success","data":$standard}"""
+                    writes.isEmpty() -> """{"code":"success","data":$partial}"""
+                    else -> """{"code":"success","data":{"timerId":"4","command":"start","startTime":"21:30","endTime":"08:00"}}"""
+                }
+                GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1 -> {
+                    writes.add(req.body.readUtf8())
+                    """{"code":"success","data":{}}"""
+                }
+                else -> """{"code":"500","message":"unexpected route"}"""
+            }
+        }) { control, _, _ ->
+            val result = control.setBookingCharge(BookingChargeConfig(
+                startTime = "21:30", endTime = "08:00", observedTimerId = first.bookingTimerId
+            ))
+            assertEquals("verified", result.commandStatus)
+            val body = json.parseToJsonElement(writes.single()).jsonObject
+            assertEquals("4", body["timerId"]?.jsonPrimitive?.content)
+            assertEquals("21:30", body["startTime"]?.jsonPrimitive?.content)
+            assertFalse(body.containsKey("isPlugInGunCharging"))
+        }
+    }
+
+    @Test
+    fun changingAPlanOnAnotherPhoneCannotRedirectThePendingEdit() = runTest {
+        for (daily in listOf(true, false)) {
+            val writes = AtomicInteger()
+            directScenario({ path, _ ->
+                when (path) {
+                    GricApiClient.EP_GRIC_CHARGE_BOOKING -> if (daily) """{"code":"success","data":{"settings":[]}}"""
+                    else """{"code":"success","data":{"settings":[{"id":7,"sts":1,"startTime":"21:00","endTime":"08:00"}]}}"""
+                    GricApiClient.EP_GRIC_CHARGE_PLAN_NEW ->
+                        """{"code":"success","data":{"timerId":"5","command":"start","startTime":"21:00","endTime":"08:00"}}"""
+                    else -> {
+                        writes.incrementAndGet()
+                        """{"code":"success","data":{}}"""
+                    }
+                }
+            }) { control, _, _ ->
+                val edit = BookingChargeConfig(startTime = "21:30", endTime = "08:00", groupId = 2,
+                    observedGroup = !daily, observedTimerId = if (daily) "4" else null)
+                val result = control.setBookingCharge(edit)
+                assertFalse(result.ok)
+                assertTrue(result.message.contains("未下发"))
+                assertEquals(0, writes.get())
+            }
+        }
+    }
+
+    @Test
+    fun disablingEndOnlyPlugInTimerDoesNotManufactureAStartOrEnableAnotherGroup() = runTest {
+        val writes = mutableListOf<String>()
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":{"settings":[]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> {
+                    val mode = if (writes.isEmpty()) "start" else "stop"
+                    """{"code":"success","data":{"timerId":"5","command":"$mode","isPlugInGunCharging":1,"endTime":"08:00"}}"""
+                }
+                GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1 -> {
+                    writes.add(req.body.readUtf8())
+                    """{"code":"success","data":{}}"""
+                }
+                else -> """{"code":"500","message":"unexpected request"}"""
+            }
+        }) { control, _, _ ->
+            val result = control.setBookingCharge(BookingChargeConfig(
+                enabled = false, startTime = "", endTime = "08:00", observedTimerId = "5"
+            ))
+            assertEquals("verified", result.commandStatus)
+            val sent = json.parseToJsonElement(writes.single()).jsonObject
+            assertEquals(JsonPrimitive(1), sent["isPlugInGunCharging"])
+            assertEquals("stop", sent["command"]?.jsonPrimitive?.content)
+            assertFalse(sent.containsKey("startTime"))
+            assertFalse(sent.containsKey("scheduledTime"))
+        }
+    }
+
+    @Test
+    fun plugInTimerCreatedOnWriteOverridesAnApparentlyConfirmedStandardClock() = runTest {
+        val writes = AtomicInteger()
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":{"settings":[]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> when {
+                    req.requestUrl?.queryParameter("bizType") == "6" && writes.get() == 0 ->
+                        """{"code":"success","data":{}}"""
+                    req.requestUrl?.queryParameter("bizType") == "6" ->
+                        """{"code":"success","data":{"timerId":"5","command":"start","isPlugInGunCharging":1,"endTime":"08:00"}}"""
+                    writes.get() == 0 ->
+                        """{"code":"success","data":{"timerId":"5","command":"start","startTime":"21:00","endTime":"08:00"}}"""
+                    else ->
+                        """{"code":"success","data":{"timerId":"5","command":"start","startTime":"21:30","endTime":"08:00"}}"""
+                }
+                else -> {
+                    writes.incrementAndGet()
+                    """{"code":"success","data":{}}"""
+                }
+            }
+        }) { control, _, _ ->
+            val result = control.setBookingCharge(BookingChargeConfig(startTime = "21:30", endTime = "08:00", observedTimerId = "5"))
+            assertFalse(result.ok)
+            assertEquals("unconfirmed", result.commandStatus)
+            assertTrue(result.message.contains("插枪后开始"))
+            assertTrue(result.message.contains("21:30"))
+            assertEquals(1, writes.get())
+        }
+    }
+
+    @Test
+    fun healthSignalsFromWidgetAndSameBlockConflictsAreReportedWithoutIdentifiers() {
+        val widget = json.parseToJsonElement("""{"data":{"power":{"isHealthChargeOpen":"0","phone":"DUMMY"}}}""")
+        val fromWidget = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(), widgetStatusData = widget).charging
+        assertEquals(false, fromWidget.healthChargingActive)
+        assertFalse(fromWidget.chargeReadbackSummary.contains("DUMMY"))
+        val conflict = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(), widgetStatusData =
+            json.parseToJsonElement("""{"healthChargingActive":true,"isHealthChargeOpen":false}""")).charging
+        assertNull(conflict.healthChargingActive)
+        assertTrue(conflict.healthChargingSignal.contains("不一致"))
+    }
+
+    @Test
     fun pendingHealthReceiptRetainsActionAndOnlyQueriesTheSameSession() = runTest {
         val posts = AtomicInteger()
         val sessions = mutableListOf<String?>()
@@ -1699,6 +1981,66 @@ class GricVehicleAndControlTest {
             assertEquals(1, controller.uiState.value.dailyCountUsed)
             assertEquals(List(7) { "health-job" }, sessions)
             assertEquals(1, posts.get())
+        }
+    }
+
+    @Test
+    fun lateHealthReceiptIsReadWithoutAnotherCommandAndManualRefreshStaysAvailable() = runTest {
+        val queries = AtomicInteger()
+        val writes = AtomicInteger()
+        directScenario({ path, req ->
+            if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY) {
+                assertEquals("slow-health", req.requestUrl?.queryParameter("sessionId"))
+                if (queries.incrementAndGet() < 10)
+                    """{"code":"success","data":{"serviceStatus":"serviceProcessingStarted"}}"""
+                else """{"code":"success","data":{"serviceResult":"CMD_SUCCESS"}}"""
+            } else {
+                writes.incrementAndGet()
+                """{"code":"success","data":{},"sessionId":"slow-health"}"""
+            }
+        }) { controller, _, _ ->
+            val initial = controller.executeAction("health_charge_stop")
+            assertEquals("processing", initial.commandStatus)
+            val late = controller.followHealthReceipt(initial)
+            assertEquals(8, queries.get())
+            assertEquals("unconfirmed", late?.commandStatus)
+            assertEquals("health_charge_stop", controller.uiState.value.lastHealthResult?.action)
+            assertEquals("slow-health", controller.uiState.value.pendingSessionId)
+            assertEquals("unconfirmed", controller.pollPendingStatus(initial.sessionId).commandStatus)
+            assertEquals("success", controller.pollPendingStatus(initial.sessionId).commandStatus)
+            assertEquals("success", controller.uiState.value.lastHealthResult?.commandStatus)
+            assertEquals("", controller.uiState.value.pendingSessionId)
+            assertEquals(1, controller.uiState.value.dailyCountUsed)
+            assertEquals(1, writes.get())
+        }
+    }
+
+    @Test
+    fun healthFollowUpStopsOnSuccessAndOnVehicleChange() = runTest {
+        for (change in listOf(false, true)) {
+            val queries = AtomicInteger()
+            val writes = AtomicInteger()
+            directScenario({ path, _ ->
+                if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY) {
+                    if (queries.incrementAndGet() < 7)
+                        """{"code":"success","data":{"serviceStatus":"serviceProcessingStarted"}}"""
+                    else """{"code":"success","data":{"serviceResult":"CMD_SUCCESS"}}"""
+                } else {
+                    writes.incrementAndGet()
+                    """{"code":"success","data":{"sessionId":"read-health"}}"""
+                }
+            }, onDelay = { _, ms ->
+                if (change && ms == 4_000L) {
+                    cacheStore.saveSnapshot(VehicleSnapshot(ok = true, gricVehicleDetail = GricVehicleSummary(vin = "other")))
+                }
+            }) { controller, _, _ ->
+                val initial = controller.executeAction("health_charge_start")
+                val done = controller.followHealthReceipt(initial)
+                assertEquals(if (change) null else "success", done?.commandStatus)
+                assertEquals(if (change) 5 else 7, queries.get())
+                assertEquals(1, writes.get())
+                assertFalse(controller.uiState.value.isPolling)
+            }
         }
     }
 
