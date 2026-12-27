@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "2.0.0",
-  "tag": "server-v2.0.0",
-  "publishedAtIso": "2026-12-27T07:29:48Z",
-  "releaseNotes": "feat(v2.0.0): release CloudCheck 2.0 unified suite (Server, Windows, Android) with full connected-car docs",
-  "artifactFile": "cloudcheck-server-server-v2.0.0.tar.gz",
-  "sha256": "fba4bea5aeac11bc436771c399c05001f8b1cae194519d0efecfa16dc8ec8175",
-  "bytes": 466617,
+  "version": "2.0.1",
+  "tag": "server-v2.0.1",
+  "publishedAtIso": "2026-12-27T11:32:30Z",
+  "releaseNotes": "feat(v2.0.1): sync Mist Studio 2.1 UI to Windows/Web & bump unified release to 2.0.1",
+  "artifactFile": "cloudcheck-server-server-v2.0.1.tar.gz",
+  "sha256": "f97fa6aa1da057319b2d60adff065c051252921344a6543970e09a932678bc51",
+  "bytes": 497895,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.0/cloudcheck-server-server-v2.0.0.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.1/cloudcheck-server-server-v2.0.1.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.0/cloudcheck-server-server-v2.0.0.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.1/cloudcheck-server-server-v2.0.1.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v2.0.0.tar.gz",
+  "packageFile": "cloudcheck-server-server-v2.0.1.tar.gz",
   "requirementsSha256": "a380af579b65e8d899f1fb186c9d649d99e3f70aff8d51481af2798df1f831bc"
 }
