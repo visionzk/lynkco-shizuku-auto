@@ -6,6 +6,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -84,6 +89,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.io.File
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 private enum class SecondaryPage {
     RUN_HISTORY,
@@ -259,40 +267,30 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun persistCustomCarCoverSelection(uri: Uri) {
-        val persisted = runCatching {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            true
-        }.getOrDefault(false)
-        if (persisted) {
-            viewModel.setCustomCarCoverUri(uri.toString())
-            viewModel.setBanner("已更新爱车自定义相册封面")
-            lifecycleScope.launch(Dispatchers.IO) {
-                filesDir.listFiles()
-                    ?.filter { it.name.startsWith("custom_car_cover_") }
-                    ?.forEach { runCatching { it.delete() } }
-            }
-            return
-        }
         lifecycleScope.launch {
-            val fallbackUri = withContext(Dispatchers.IO) {
-                val dest = File(filesDir, "custom_car_cover_${System.currentTimeMillis()}.img")
+            val savedResult = withContext(Dispatchers.IO) {
+                val dest = File(filesDir, "custom_car_cover_${System.currentTimeMillis()}.jpg")
+                var tempCopy: File? = null
                 try {
-                    val input = contentResolver.openInputStream(uri) ?: error("无法读取所选图片")
-                    input.use { stream ->
+                    val decoded = decodeNormalizedCoverBitmap(
+                        uri = uri,
+                        maxWidth = 1600,
+                        maxHeight = 900,
+                        onCreateTempCopy = { tmp -> tempCopy = tmp }
+                    ) ?: error("无法解码所选图片，请更换 JPG/PNG/WebP 图片重试")
+
+                    try {
                         dest.outputStream().use { out ->
-                            val buffer = ByteArray(16 * 1024)
-                            var totalBytes = 0L
-                            val maxBytes = 20 * 1024 * 1024L
-                            while (true) {
-                                val read = stream.read(buffer)
-                                if (read == -1) break
-                                totalBytes += read
-                                if (totalBytes > maxBytes) {
-                                    error("图片文件超过 20 MB 上限")
-                                }
-                                out.write(buffer, 0, read)
+                            val compressed = decoded.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                            if (!compressed) {
+                                error("封面图片编码保存失败")
                             }
                         }
+                    } finally {
+                        if (!decoded.isRecycled) decoded.recycle()
+                    }
+                    if (!dest.isFile || dest.length() <= 0L) {
+                        error("保存后的封面文件为空")
                     }
                     filesDir.listFiles()
                         ?.filter { it.name.startsWith("custom_car_cover_") && it != dest }
@@ -304,16 +302,125 @@ class MainActivity : FragmentActivity() {
                 } catch (err: Throwable) {
                     runCatching { if (dest.exists()) dest.delete() }
                     Result.failure(err)
+                } finally {
+                    tempCopy?.let { runCatching { if (it.exists()) it.delete() } }
                 }
             }
-            fallbackUri
+            savedResult
                 .onSuccess { localUri ->
                     viewModel.setCustomCarCoverUri(localUri)
-                    viewModel.setBanner("已保存爱车自定义封面")
+                    viewModel.setBanner("已应用爱车自定义封面")
                 }
                 .onFailure { err ->
-                    viewModel.setBanner("读取封面图片失败：${err.message}")
+                    viewModel.setBanner("封面图片读取失败：${err.message ?: "未知错误"}")
                 }
+        }
+    }
+
+    private fun decodeNormalizedCoverBitmap(
+        uri: Uri,
+        maxWidth: Int,
+        maxHeight: Int,
+        onCreateTempCopy: (File) -> Unit
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val fromDecoder = runCatching {
+                val source = ImageDecoder.createSource(contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    if (srcW > 0 && srcH > 0) {
+                        val scale = min(
+                            1f,
+                            min(maxWidth.toFloat() / srcW.toFloat(), maxHeight.toFloat() / srcH.toFloat())
+                        )
+                        val targetW = max(1, (srcW * scale).roundToInt())
+                        val targetH = max(1, (srcH * scale).roundToInt())
+                        if (targetW < srcW || targetH < srcH) {
+                            decoder.setTargetSize(targetW, targetH)
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (fromDecoder != null) {
+                return fromDecoder
+            }
+        }
+        // Fallback: copy content URI once to a temp file, then decode + EXIF-rotate via BitmapFactory
+        val tmp = File(cacheDir, "cover_import_${System.currentTimeMillis()}.tmp")
+        onCreateTempCopy(tmp)
+        val input = contentResolver.openInputStream(uri) ?: error("无法读取所选图片")
+        input.use { stream ->
+            tmp.outputStream().use { out ->
+                val buffer = ByteArray(16 * 1024)
+                var totalBytes = 0L
+                val maxBytes = 20 * 1024 * 1024L
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read == -1) break
+                    totalBytes += read
+                    if (totalBytes > maxBytes) {
+                        error("图片文件超过 20 MB 上限")
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
+        }
+        return decodeNormalizedCoverFromFile(tmp, maxWidth, maxHeight)
+    }
+
+    private fun decodeNormalizedCoverFromFile(
+        file: File,
+        maxWidth: Int,
+        maxHeight: Int
+    ): Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+        var sampleSize = 1
+        while ((srcW / (sampleSize * 2)) >= maxWidth || (srcH / (sampleSize * 2)) >= maxHeight) {
+            sampleSize *= 2
+        }
+        val exifOrientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+        val rotateDeg = when (exifOrientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        val oriented = if (rotateDeg != 0f) {
+            val matrix = Matrix().apply { postRotate(rotateDeg) }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } else {
+            decoded
+        }
+        val scale = min(
+            1f,
+            min(maxWidth.toFloat() / oriented.width.toFloat(), maxHeight.toFloat() / oriented.height.toFloat())
+        )
+        return if (scale < 1f) {
+            val tw = max(1, (oriented.width * scale).roundToInt())
+            val th = max(1, (oriented.height * scale).roundToInt())
+            val scaled = Bitmap.createScaledBitmap(oriented, tw, th, true)
+            if (scaled !== oriented) oriented.recycle()
+            scaled
+        } else {
+            oriented
         }
     }
 

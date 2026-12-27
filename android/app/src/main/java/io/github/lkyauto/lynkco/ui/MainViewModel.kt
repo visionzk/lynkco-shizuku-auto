@@ -254,7 +254,7 @@ class MainViewModel(
     fun refreshAll() {
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = container.appContext
-            val cfg = container.configStore.load()
+            val cfg = configMutex.withLock { container.configStore.load() }
             val protoState = container.protocolStateStore.load()
             val protoSecrets = container.protocolStateStore.resolveSecrets(cfg)
             val protoCreds = container.protocolStateStore.resolveCredentials(cfg, protoState)
@@ -323,9 +323,12 @@ class MainViewModel(
             container.vehicleController.loadCached()
             container.remoteControlController.loadState()
 
+            val latestCfg = configMutex.withLock { container.configStore.load() }
+            val latestNextText = computeNextTriggerText(latestCfg)
+
             _state.update {
                 it.copy(
-                    config = cfg,
+                    config = latestCfg,
                     configLoaded = true,
                     todayDone = todayCheck,
                     protocolState = protoState,
@@ -338,7 +341,7 @@ class MainViewModel(
                     hasNotificationPermission = notifGranted,
                     canScheduleExactAlarms = exactAlarmOk,
                     ignoringBatteryOptimizations = batteryIgnored,
-                    nextTriggerText = nextText,
+                    nextTriggerText = latestNextText,
                     isKeepAliveRunning = AutomationForegroundService.isKeepAliveActive,
                     recentRuns = recent,
                     calibrationProfile = cal,
@@ -1716,13 +1719,19 @@ class MainViewModel(
         return when {
             cfg.connectionMode == ConnectionMode.CLOUD_LINKED -> "云端零顶号托管"
             cfg.scheduleEnabled -> {
+                val (effH, effM) = DailyAlarmScheduler.resolveEffectiveHourMinute(cfg)
                 val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
-                    cfg.scheduleHour,
-                    cfg.scheduleMinute,
+                    effH,
+                    effM,
                     ZonedDateTime.now()
                 )
                 val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
-                dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                val formatted = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                if (DailyAlarmScheduler.isDynamicScheduleEffective(cfg)) {
+                    "动态错峰 ${cfg.scheduleWindowMode.label} · $formatted"
+                } else {
+                    formatted
+                }
             }
             else -> "未开启定时"
         }

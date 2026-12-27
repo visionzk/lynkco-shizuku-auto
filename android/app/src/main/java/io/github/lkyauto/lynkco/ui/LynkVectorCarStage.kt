@@ -3,11 +3,13 @@ package io.github.lkyauto.lynkco.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix as AndroidMatrix
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Typeface
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
@@ -1855,27 +1857,74 @@ internal fun decodeDownsampledCoverBitmap(
     val trimmed = rawUri.trim()
     if (trimmed.isEmpty()) return null
 
-    fun openStream(uri: Uri): InputStream? {
-        return when (uri.scheme?.lowercase()) {
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+
+    // Prefer ImageDecoder on API 28+ (handles HEIC/HEIF/WebP/10-bit HDR & EXIF orientation natively)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val scheme = uri.scheme?.lowercase()
+        val source = runCatching {
+            when (scheme) {
+                null, "" -> {
+                    val file = File(trimmed)
+                    if (file.isFile && file.canRead()) ImageDecoder.createSource(file) else null
+                }
+                "file" -> {
+                    val path = uri.path
+                    val file = if (!path.isNullOrBlank()) File(path) else null
+                    if (file != null && file.isFile && file.canRead()) {
+                        ImageDecoder.createSource(file)
+                    } else {
+                        ImageDecoder.createSource(context.contentResolver, uri)
+                    }
+                }
+                else -> ImageDecoder.createSource(context.contentResolver, uri)
+            }
+        }.getOrNull()
+        if (source != null) {
+            val decoded = runCatching {
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    if (srcW > 0 && srcH > 0) {
+                        val scale = min(
+                            1f,
+                            min(reqMaxWidth.toFloat() / srcW.toFloat(), reqMaxHeight.toFloat() / srcH.toFloat())
+                        )
+                        val targetW = max(1, (srcW * scale).roundToInt())
+                        val targetH = max(1, (srcH * scale).roundToInt())
+                        if (targetW < srcW || targetH < srcH) {
+                            decoder.setTargetSize(targetW, targetH)
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (decoded != null) {
+                return decoded.asImageBitmap()
+            }
+        }
+    }
+
+    fun openStream(targetUri: Uri): InputStream? {
+        return when (targetUri.scheme?.lowercase()) {
             null, "" -> {
                 val file = File(trimmed)
                 if (file.isFile && file.canRead()) file.inputStream() else null
             }
             "file" -> {
-                val path = uri.path
+                val path = targetUri.path
                 val file = if (!path.isNullOrBlank()) File(path) else null
                 if (file != null && file.isFile && file.canRead()) {
                     file.inputStream()
                 } else {
-                    context.contentResolver.openInputStream(uri)
+                    context.contentResolver.openInputStream(targetUri)
                 }
             }
-            else -> context.contentResolver.openInputStream(uri)
+            else -> context.contentResolver.openInputStream(targetUri)
         }
     }
 
     return try {
-        val uri = Uri.parse(trimmed)
 
         // Pass 1: Bounds only (zero pixel allocation)
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }

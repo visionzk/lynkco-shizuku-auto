@@ -135,8 +135,59 @@ class VehicleController(
             "unlock_doors", "door_unlock", "unlock" -> nextSec = nextSec.copy(centralLocked = false)
             "unlock_trunk" -> nextSec = nextSec.copy(trunkOpen = true, trunkLocked = false)
             "lock_trunk" -> nextSec = nextSec.copy(trunkOpen = false, trunkLocked = true)
+            "close_windows" -> nextSec = nextSec.copy(windowsOpenCount = 0)
+            "vent_windows", "open_windows" -> nextSec = nextSec.copy(windowsOpenCount = 4)
             "climate_start" -> nextClimate = nextClimate.copy(acOn = true, preClimateActive = true)
-            "climate_stop" -> nextClimate = nextClimate.copy(acOn = false, preClimateActive = false)
+            "climate_stop" -> nextClimate = nextClimate.copy(
+                acOn = false,
+                preClimateActive = false,
+                rapidWarmActive = false,
+                rapidCoolActive = false
+            )
+            "steering_heat" -> {
+                val on = (params["enable"] as? Boolean) ?: true
+                nextClimate = nextClimate.copy(steeringHeatActive = on)
+            }
+            "defrost" -> {
+                val on = (params["enable"] as? Boolean) ?: true
+                nextClimate = nextClimate.copy(defrostActive = on)
+            }
+            "cabin_ventilation" -> {
+                val on = (params["enable"] as? Boolean) ?: true
+                nextClimate = nextClimate.copy(cabinVentActive = on)
+            }
+            "rapid_warm" -> {
+                val on = (params["enable"] as? Boolean) ?: true
+                nextClimate = nextClimate.copy(
+                    rapidWarmActive = on,
+                    rapidCoolActive = if (on) false else nextClimate.rapidCoolActive,
+                    acOn = if (on) true else nextClimate.acOn
+                )
+            }
+            "rapid_cool" -> {
+                val on = (params["enable"] as? Boolean) ?: true
+                nextClimate = nextClimate.copy(
+                    rapidCoolActive = on,
+                    rapidWarmActive = if (on) false else nextClimate.rapidWarmActive,
+                    acOn = if (on) true else nextClimate.acOn
+                )
+            }
+            "seat_heat" -> {
+                val lvl = (params["level"] as? Number)?.toInt()?.coerceIn(0, 3) ?: 0
+                nextClimate = nextClimate.copy(
+                    seatHeatActive = lvl > 0,
+                    seatHeatLevel = lvl.toString(),
+                    seatVentActive = if (lvl > 0) false else nextClimate.seatVentActive
+                )
+            }
+            "seat_ventilation" -> {
+                val lvl = (params["level"] as? Number)?.toInt()?.coerceIn(0, 3) ?: 0
+                nextClimate = nextClimate.copy(
+                    seatVentActive = lvl > 0,
+                    seatVentLevel = lvl.toString(),
+                    seatHeatActive = if (lvl > 0) false else nextClimate.seatHeatActive
+                )
+            }
             "charge_start" -> nextCharging = nextCharging.copy(
                 isCharging = true,
                 chargePhaseCode = "charging",

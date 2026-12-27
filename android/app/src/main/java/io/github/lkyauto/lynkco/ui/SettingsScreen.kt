@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,12 +41,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -75,6 +80,8 @@ import io.github.lkyauto.lynkco.state.ScheduleWindowMode
 import io.github.lkyauto.lynkco.state.ShareMode
 import io.github.lkyauto.lynkco.state.UnlockMode
 import io.github.lkyauto.lynkco.state.resolveEffectiveFeatures
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1467,34 +1474,78 @@ private fun LocalPreferencesSection(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("爱车页自定义相册封面", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = if (cfg.customCarCoverUri.isNotBlank()) "当前已使用自定义相册图片（下拉仍可看 3D 俯视胎压）" else "当前使用默认纯黑线矢量车模",
-                        color = colors.muted,
-                        fontSize = 11.sp
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingsPillButton(
-                        text = "相册选择",
-                        primary = false,
-                        onClick = onPickCustomCarCover
-                    )
-                    if (cfg.customCarCoverUri.isNotBlank()) {
-                        SettingsPillButton(
-                            text = "恢复矢量",
-                            primary = false,
-                            onClick = {
-                                viewModel.setCustomCarCoverUri("")
-                                viewModel.setBanner("已恢复默认纯黑线矢量车模")
-                            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("爱车页自定义相册封面", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = if (cfg.customCarCoverUri.isNotBlank()) "当前已使用自定义相册图片（下拉仍可看 3D 俯视胎压）" else "当前使用默认纯黑线矢量车模",
+                            color = colors.muted,
+                            fontSize = 11.sp
                         )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SettingsPillButton(
+                            text = "相册选择",
+                            primary = false,
+                            onClick = onPickCustomCarCover
+                        )
+                        if (cfg.customCarCoverUri.isNotBlank()) {
+                            SettingsPillButton(
+                                text = "恢复矢量",
+                                primary = false,
+                                onClick = {
+                                    viewModel.setCustomCarCoverUri("")
+                                    viewModel.setBanner("已恢复默认纯黑线矢量车模")
+                                }
+                            )
+                        }
+                    }
+                }
+                if (cfg.customCarCoverUri.isNotBlank()) {
+                    val context = LocalContext.current
+                    val coverThumb by produceState<Pair<Boolean, ImageBitmap?>>(
+                        initialValue = false to null,
+                        key1 = cfg.customCarCoverUri,
+                        key2 = context
+                    ) {
+                        val bmp = withContext(Dispatchers.IO) {
+                            decodeDownsampledCoverBitmap(context, cfg.customCarCoverUri, 360, 180)
+                        }
+                        value = true to bmp
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val (loaded, bmp) = coverThumb
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = "自定义封面缩略预览",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(72.dp)
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(0.75.dp, colors.line, RoundedCornerShape(8.dp))
+                            )
+                            Text(
+                                text = "封面已就绪，切回「爱车」页即可生效",
+                                color = colors.muted,
+                                fontSize = 11.sp
+                            )
+                        } else if (loaded) {
+                            Text(
+                                text = "⚠ 当前封面图片无法解码，请重新选择或恢复矢量",
+                                color = colors.tail,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }

@@ -154,6 +154,30 @@ class CloudBackendClient(
     private var optimisticTargetSoc: Int? = null
 
     @Volatile
+    private var optimisticWindowsOpenCount: Int? = null
+
+    @Volatile
+    private var optimisticSteeringHeat: Boolean? = null
+
+    @Volatile
+    private var optimisticDefrost: Boolean? = null
+
+    @Volatile
+    private var optimisticCabinVent: Boolean? = null
+
+    @Volatile
+    private var optimisticRapidWarm: Boolean? = null
+
+    @Volatile
+    private var optimisticRapidCool: Boolean? = null
+
+    @Volatile
+    private var optimisticSeatHeatLevel: Int? = null
+
+    @Volatile
+    private var optimisticSeatVentLevel: Int? = null
+
+    @Volatile
     private var optimisticExpiresAtMs: Long = 0L
 
     private val client: OkHttpClient = httpClient.newBuilder()
@@ -603,6 +627,14 @@ class CloudBackendClient(
             optimisticChargingState = null
             optimisticHealthCharging = null
             optimisticTargetSoc = null
+            optimisticWindowsOpenCount = null
+            optimisticSteeringHeat = null
+            optimisticDefrost = null
+            optimisticCabinVent = null
+            optimisticRapidWarm = null
+            optimisticRapidCool = null
+            optimisticSeatHeatLevel = null
+            optimisticSeatVentLevel = null
             return snapshot
         }
         if (
@@ -611,7 +643,15 @@ class CloudBackendClient(
             optimisticAcOn == null &&
             optimisticChargingState == null &&
             optimisticHealthCharging == null &&
-            optimisticTargetSoc == null
+            optimisticTargetSoc == null &&
+            optimisticWindowsOpenCount == null &&
+            optimisticSteeringHeat == null &&
+            optimisticDefrost == null &&
+            optimisticCabinVent == null &&
+            optimisticRapidWarm == null &&
+            optimisticRapidCool == null &&
+            optimisticSeatHeatLevel == null &&
+            optimisticSeatVentLevel == null
         ) {
             return snapshot
         }
@@ -619,8 +659,28 @@ class CloudBackendClient(
         var nextSec = curStatus.security
         optimisticLockState?.let { nextSec = nextSec.copy(centralLocked = it) }
         optimisticTrunkOpen?.let { nextSec = nextSec.copy(trunkOpen = it, trunkLocked = !it) }
+        optimisticWindowsOpenCount?.let { nextSec = nextSec.copy(windowsOpenCount = it) }
         var nextClimate = curStatus.climate
         optimisticAcOn?.let { nextClimate = nextClimate.copy(acOn = it, preClimateActive = it) }
+        optimisticSteeringHeat?.let { nextClimate = nextClimate.copy(steeringHeatActive = it) }
+        optimisticDefrost?.let { nextClimate = nextClimate.copy(defrostActive = it) }
+        optimisticCabinVent?.let { nextClimate = nextClimate.copy(cabinVentActive = it) }
+        optimisticRapidWarm?.let { nextClimate = nextClimate.copy(rapidWarmActive = it) }
+        optimisticRapidCool?.let { nextClimate = nextClimate.copy(rapidCoolActive = it) }
+        optimisticSeatHeatLevel?.let { lvl ->
+            nextClimate = nextClimate.copy(
+                seatHeatActive = lvl > 0,
+                seatHeatLevel = lvl.toString(),
+                seatVentActive = if (lvl > 0) false else nextClimate.seatVentActive
+            )
+        }
+        optimisticSeatVentLevel?.let { lvl ->
+            nextClimate = nextClimate.copy(
+                seatVentActive = lvl > 0,
+                seatVentLevel = lvl.toString(),
+                seatHeatActive = if (lvl > 0) false else nextClimate.seatHeatActive
+            )
+        }
         var nextCharging = curStatus.charging
         optimisticChargingState?.let { isChg ->
             nextCharging = nextCharging.copy(
@@ -651,8 +711,43 @@ class CloudBackendClient(
             "unlock_doors", "door_unlock", "unlock" -> optimisticLockState = false
             "unlock_trunk" -> optimisticTrunkOpen = true
             "lock_trunk" -> optimisticTrunkOpen = false
+            "close_windows" -> optimisticWindowsOpenCount = 0
+            "vent_windows", "open_windows" -> optimisticWindowsOpenCount = 4
             "climate_start" -> optimisticAcOn = true
-            "climate_stop" -> optimisticAcOn = false
+            "climate_stop" -> {
+                optimisticAcOn = false
+                optimisticRapidWarm = false
+                optimisticRapidCool = false
+            }
+            "steering_heat" -> optimisticSteeringHeat = (params["enable"] as? JsonPrimitive)?.booleanOrNull ?: true
+            "defrost" -> optimisticDefrost = (params["enable"] as? JsonPrimitive)?.booleanOrNull ?: true
+            "cabin_ventilation" -> optimisticCabinVent = (params["enable"] as? JsonPrimitive)?.booleanOrNull ?: true
+            "rapid_warm" -> {
+                val on = (params["enable"] as? JsonPrimitive)?.booleanOrNull ?: true
+                optimisticRapidWarm = on
+                if (on) {
+                    optimisticRapidCool = false
+                    optimisticAcOn = true
+                }
+            }
+            "rapid_cool" -> {
+                val on = (params["enable"] as? JsonPrimitive)?.booleanOrNull ?: true
+                optimisticRapidCool = on
+                if (on) {
+                    optimisticRapidWarm = false
+                    optimisticAcOn = true
+                }
+            }
+            "seat_heat" -> {
+                val lvl = (params["level"] as? JsonPrimitive)?.intOrNull?.coerceIn(0, 3) ?: 0
+                optimisticSeatHeatLevel = lvl
+                if (lvl > 0) optimisticSeatVentLevel = 0
+            }
+            "seat_ventilation" -> {
+                val lvl = (params["level"] as? JsonPrimitive)?.intOrNull?.coerceIn(0, 3) ?: 0
+                optimisticSeatVentLevel = lvl
+                if (lvl > 0) optimisticSeatHeatLevel = 0
+            }
             "charge_start" -> optimisticChargingState = true
             "charge_stop" -> optimisticChargingState = false
             "health_charge_start" -> optimisticHealthCharging = true

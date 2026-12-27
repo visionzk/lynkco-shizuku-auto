@@ -246,6 +246,46 @@ class V2ImprovementsTest {
 
         vc.applyOptimisticActionOverlay("charge_target_soc", mapOf("soc" to 80))
         assertEquals(80, vc.uiState.value.snapshot?.gricVehicleStatus?.charging?.targetSoc)
+
+        // Expanded cabin & window overlays
+        vc.applyOptimisticActionOverlay("open_windows")
+        assertEquals(4, vc.uiState.value.snapshot?.gricVehicleStatus?.security?.windowsOpenCount)
+        vc.applyOptimisticActionOverlay("close_windows")
+        assertEquals(0, vc.uiState.value.snapshot?.gricVehicleStatus?.security?.windowsOpenCount)
+        vc.applyOptimisticActionOverlay("steering_heat", mapOf("enable" to true))
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.steeringHeatActive)
+        vc.applyOptimisticActionOverlay("defrost", mapOf("enable" to true))
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.defrostActive)
+        vc.applyOptimisticActionOverlay("cabin_ventilation", mapOf("enable" to true))
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.cabinVentActive)
+        vc.applyOptimisticActionOverlay("rapid_warm", mapOf("enable" to true))
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.rapidWarmActive)
+        vc.applyOptimisticActionOverlay("rapid_cool", mapOf("enable" to true))
+        assertEquals(false, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.rapidWarmActive)
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.rapidCoolActive)
+        vc.applyOptimisticActionOverlay("seat_heat", mapOf("level" to 2))
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.seatHeatActive)
+        assertEquals("2", vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.seatHeatLevel)
+        vc.applyOptimisticActionOverlay("seat_ventilation", mapOf("level" to 3))
+        assertEquals(false, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.seatHeatActive)
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.seatVentActive)
+        assertEquals("3", vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.seatVentLevel)
+    }
+
+    @Test
+    fun remoteControlScreenUsesMistStudio21VectorStagesAndDropsIndirectToggles() {
+        val rcFile = File("src/main/java/io/github/lkyauto/lynkco/ui/RemoteControlScreen.kt")
+            .takeIf { it.exists() }
+            ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/RemoteControlScreen.kt")
+        assertTrue(rcFile.exists())
+        val rcSrc = rcFile.readText(Charsets.UTF_8)
+        assertTrue(rcSrc.contains("MistHairlineSwitch"))
+        assertTrue(rcSrc.contains("RemoteCabinVectorStage"))
+        assertTrue(rcSrc.contains("RemoteBatteryVectorStage"))
+        assertTrue(rcSrc.contains("ValleyTimelineRuler"))
+        assertTrue(rcSrc.contains("BiometricRingVectorIcon"))
+        assertFalse(rcSrc.contains("开关项: 开启"))
+        assertFalse(rcSrc.contains("座椅: 主驾"))
     }
 
     @Test
@@ -380,6 +420,28 @@ class V2ImprovementsTest {
         val stageSource = stageFile.readText(Charsets.UTF_8)
         assertFalse(stageSource.contains("doorOverrides"))
         assertFalse(stageSource.contains("handleDoorTap"))
+    }
+
+    @Test
+    fun customCarCoverAlwaysImportsLocalJpegAndUsesImageDecoder() {
+        val sampleUri = "file:///data/user/0/io.github.lkyauto.lynkco/files/custom_car_cover_123.jpg"
+        val encoded = json.encodeToString(AppConfig.serializer(), AppConfig(customCarCoverUri = sampleUri))
+        val decoded = json.decodeFromString<AppConfig>(encoded)
+        assertEquals(sampleUri, decoded.customCarCoverUri)
+
+        val mainActFile = File("src/main/java/io/github/lkyauto/lynkco/ui/MainActivity.kt")
+            .takeIf { it.exists() }
+            ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/MainActivity.kt")
+        val mainActSrc = mainActFile.readText(Charsets.UTF_8)
+        assertTrue(mainActSrc.contains("custom_car_cover_"))
+        assertTrue(mainActSrc.contains(".jpg"))
+        assertTrue(mainActSrc.contains("ImageDecoder.decodeBitmap"))
+        assertFalse(mainActSrc.contains("takePersistableUriPermission"))
+
+        val stageFile = File("src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
+            .takeIf { it.exists() }
+            ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
+        assertTrue(stageFile.readText(Charsets.UTF_8).contains("ImageDecoder.decodeBitmap"))
     }
 
     private fun buildFakeJwt(expSec: Long): String {
