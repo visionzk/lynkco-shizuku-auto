@@ -63,7 +63,11 @@ from src.lynkco.vehicle import (
     fetch_gric_driving_trips,
     fetch_gric_trip_trackpoints,
     fetch_vehicle_and_profile_snapshot,
+    fetch_vehicle_fast_status,
+    merge_fast_status_into_snapshot,
     poll_gric_remote_control_result,
+    query_gric_valley_charge,
+    set_gric_booking_charge,
     set_gric_travel_plan,
 )
 from src.lynkco.notify import (
@@ -3139,6 +3143,8 @@ class TaskExecutor:
         account_id: str,
         *,
         trigger_source: str = "manual",
+        mode: str = "full",
+        vault_priv_raw: bytes | None = None,
     ) -> dict[str, Any]:
         """
         只读采集领克车辆档案、账户扩展参数与可选 GRIC 实时车况：
@@ -3399,7 +3405,80 @@ class TaskExecutor:
             else:
                 return await _handle_veh_auth_invalid("缺少有效领克登录凭据，请重新登录领克 App")
 
+            def _load_existing_snapshot_for_fast() -> dict[str, Any] | None:
+                raw_enc = str(row.get("vehicle_snapshot_enc") or "").strip()
+                if not raw_enc:
+                    return None
+                uv_pfx = f"{USER_VAULT_DATA_PREFIX}:"
+                if raw_enc.startswith(uv_pfx):
+                    if not (isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32):
+                        return None
+                    try:
+                        plain = unseal_user_vault_data(
+                            bytes(vault_priv_raw),
+                            raw_enc,
+                            account_id=account_id,
+                            column="vehicle_snapshot_enc",
+                        )
+                        parsed = json.loads(plain)
+                        return parsed if isinstance(parsed, dict) else None
+                    except (ValueError, json.JSONDecodeError):
+                        return None
+                if raw_enc.startswith("v1:"):
+                    try:
+                        plain = self.crypto.decrypt_field(
+                            raw_enc,
+                            table="accounts",
+                            record_id=account_id,
+                            column="vehicle_snapshot_enc",
+                        )
+                        parsed = json.loads(plain)
+                        return parsed if isinstance(parsed, dict) else None
+                    except Exception:
+                        return None
+                return None
+
+            existing_for_fast = (
+                _load_existing_snapshot_for_fast()
+                if (mode == "fast" and not is_scheduled and bool(gric_secret))
+                else None
+            )
+            use_fast_mode = existing_for_fast is not None
+
             def _invoke_fetch(tok: str, jwt_val: str, jwt_exp_val: int) -> dict[str, Any]:
+                if use_fast_mode:
+                    fast_res = self._call_with_session(
+                        lambda sess: fetch_vehicle_fast_status(
+                            token=tok,
+                            device_id=device_id,
+                            secrets=secrets,
+                            gric_secret=gric_secret,
+                            lynkco_appsecret=lynkco_appsecret,
+                            cached_gric_jwt=jwt_val,
+                            cached_gric_jwt_exp=jwt_exp_val,
+                            include_charging_meta=True,
+                            mask_personal_data=False,
+                            session=sess,
+                            now_ts=now_ts,
+                        ),
+                        observe_gateway=True,
+                    )
+                    if not fast_res.get("ok"):
+                        if fast_res.get("error_kind") == "auth_invalid":
+                            return {
+                                "ok": False,
+                                "error_kind": "auth_invalid",
+                                "error_message": str(fast_res.get("message") or "登录态已失效"),
+                                "gric_jwt_updated": bool(fast_res.get("gric_jwt_updated")),
+                                "new_gric_jwt": str(fast_res.get("new_gric_jwt") or ""),
+                                "new_gric_jwt_exp": int(fast_res.get("new_gric_jwt_exp") or 0),
+                            }
+                        raise RuntimeError(str(fast_res.get("message") or "极速车况刷新失败"))
+                    merged = merge_fast_status_into_snapshot(existing_for_fast, fast_res)
+                    merged["gric_jwt_updated"] = bool(fast_res.get("gric_jwt_updated"))
+                    merged["new_gric_jwt"] = str(fast_res.get("new_gric_jwt") or "")
+                    merged["new_gric_jwt_exp"] = int(fast_res.get("new_gric_jwt_exp") or 0)
+                    return merged
                 return self._call_with_session(
                     lambda sess: fetch_vehicle_and_profile_snapshot(
                         token=tok,
@@ -3598,6 +3677,7 @@ class TaskExecutor:
 
             return {
                 "mode": "vehicle_snapshot",
+                "refresh_mode": "fast" if use_fast_mode else "full",
                 "outcome_kind": "success",
                 "account_id": account_id,
                 "biz_date": biz_date,
@@ -3605,7 +3685,10 @@ class TaskExecutor:
                 "duration_ms": int((time.monotonic() - started_mono) * 1000),
                 "snapshot": owner_snapshot,
                 "gric_configured": bool(gric_secret),
-                "summary": redact_text("；".join(summary_parts), extra_secrets=extra_secrets),
+                "summary": redact_text(
+                    "极速实时车况已同步" if use_fast_mode else "；".join(summary_parts),
+                    extra_secrets=extra_secrets,
+                ),
                 "token_status": _token_status(),
                 "steps": steps,
             }
@@ -3907,8 +3990,8 @@ class TaskExecutor:
                 cached_gric_jwt=jwt,
                 cached_gric_jwt_exp=exp,
                 poll_result=True,
-                poll_attempts=3,
-                poll_interval_sec=2.0,
+                poll_attempts=5,
+                poll_interval_sec=0.8,
                 session=sess,
                 now_ts=ts,
             ),
@@ -4005,6 +4088,105 @@ class TaskExecutor:
                         (sealed_logs, now_iso, account_id),
                     )
 
+        # 控车成功时立即触发 1 次极速车况回刷并附带 snapshot 返回，消除端侧状态滞后
+        if clean_res.get("ok") is True and clean_res.get("command_status") in ("success", "submitted"):
+            try:
+                pre_snap_res = await self.run_vehicle_snapshot(
+                    account_id,
+                    mode="fast",
+                    vault_priv_raw=vault_priv_raw,
+                )
+                refreshed_snap = pre_snap_res.get("snapshot")
+                if isinstance(refreshed_snap, dict):
+                    clean_res["snapshot"] = refreshed_snap
+                    clean_res["refreshed_snapshot"] = refreshed_snap
+            except Exception:
+                pass
+
+        return clean_res
+
+    async def run_vehicle_valley_charge(
+        self,
+        account_id: str,
+        *,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        month: int | None = None,
+        coord_type: int | None = None,
+    ) -> dict[str, Any]:
+        """查询车辆所在地峰谷电价最优波谷时段（`POST /ms-ai-cloud/api/v1.0/trough/charge`）。"""
+        use_coord = 1 if coord_type is None else (1 if int(coord_type) else 0)
+        _, clean_res, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="查询一键峰谷波谷时段",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: query_gric_valley_charge(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                latitude=latitude,
+                longitude=longitude,
+                month=month,
+                coord_type=use_coord,
+                session=sess,
+                now_ts=ts,
+            ),
+        )
+        return clean_res
+
+    async def run_vehicle_booking_charge(
+        self,
+        account_id: str,
+        *,
+        enabled: bool,
+        start_time: str,
+        end_time: str,
+        priority_to_soc: bool = False,
+        repeat: bool = True,
+        group_id: int = 1,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
+        """设置原车预约充电（v2 ZAZ 优先，自动降级 v1 setChargingPlan），成功后补刷极速快照。"""
+        _, clean_res, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="设置预约充电",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: set_gric_booking_charge(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                enabled=enabled,
+                start_time=start_time,
+                end_time=end_time,
+                priority_to_soc=priority_to_soc,
+                repeat=repeat,
+                group_id=group_id,
+                poll_result=True,
+                poll_attempts=4,
+                poll_interval_sec=0.8,
+                session=sess,
+                now_ts=ts,
+            ),
+        )
+        if clean_res.get("ok") is True:
+            try:
+                snap_res = await self.run_vehicle_snapshot(
+                    account_id,
+                    mode="fast",
+                    vault_priv_raw=vault_priv_raw,
+                )
+                refreshed_snap = snap_res.get("snapshot")
+                if isinstance(refreshed_snap, dict):
+                    clean_res["snapshot"] = refreshed_snap
+                    clean_res["refreshed_snapshot"] = refreshed_snap
+            except Exception:
+                pass
         return clean_res
 
     async def poll_vehicle_remote_control(

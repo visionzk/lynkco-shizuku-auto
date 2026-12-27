@@ -174,10 +174,22 @@ sealed class BackendResult<out T> {
 
 interface AppBackendRepository {
     val isCloudLinked: Boolean
-    suspend fun fetchSnapshot(forceRefresh: Boolean = false): BackendResult<VehicleSnapshot>
+    suspend fun fetchSnapshot(forceRefresh: Boolean = false, mode: String = "full"): BackendResult<VehicleSnapshot>
     suspend fun fetchTrips(pageNum: Int = 1, pageSize: Int = 20): BackendResult<JsonObject>
     suspend fun fetchTrackpoints(tripId: String, tripReportTime: String = ""): BackendResult<JsonObject>
     suspend fun fetchChargingRecords(pageNum: Int = 1, pageSize: Int = 20): BackendResult<JsonObject>
+    suspend fun queryValleyCharge(
+        latitude: Double? = null,
+        longitude: Double? = null,
+        month: Int? = null,
+        coordType: Int? = null
+    ): BackendResult<JsonObject> =
+        BackendResult.Error("当前模式不支持云端峰谷查询", code = "unsupported_local")
+    suspend fun saveBookingCharge(
+        config: BookingChargeConfig,
+        confirmAck: Boolean = true
+    ): BackendResult<JsonObject> =
+        BackendResult.Error("当前模式不支持云端预约充电", code = "unsupported_local")
     suspend fun executeRemoteControl(
         action: String,
         params: Map<String, JsonElement> = emptyMap(),
@@ -212,10 +224,14 @@ class LocalBackendRepository(
 ) : AppBackendRepository {
     override val isCloudLinked: Boolean = false
 
-    override suspend fun fetchSnapshot(forceRefresh: Boolean): BackendResult<VehicleSnapshot> {
+    override suspend fun fetchSnapshot(forceRefresh: Boolean, mode: String): BackendResult<VehicleSnapshot> {
         val controller = vehicleController
             ?: return BackendResult.Error("本地车辆控制器未初始化")
-        val snap = controller.refreshSnapshot(forceRefresh = forceRefresh)
+        val snap = if (mode == "fast") {
+            controller.refreshFastStatus()
+        } else {
+            controller.refreshSnapshot(forceRefresh = forceRefresh)
+        }
         if (snap.ok) return BackendResult.Fresh(snap)
         val cached = vehicleCacheStore?.load()?.lastVehicleSnapshot
         return if (cached != null) {
@@ -280,8 +296,8 @@ class CloudBackendRepository(
     @Volatile
     private var lastInMemorySnapshot: VehicleSnapshot? = null
 
-    override suspend fun fetchSnapshot(forceRefresh: Boolean): BackendResult<VehicleSnapshot> {
-        return when (val res = client.refreshVehicleSnapshotRaw()) {
+    override suspend fun fetchSnapshot(forceRefresh: Boolean, mode: String): BackendResult<VehicleSnapshot> {
+        return when (val res = client.refreshVehicleSnapshotRaw(mode = mode)) {
             is CloudApiResult.Success -> {
                 lastInMemorySnapshot = res.data
                 runCatching { saveSnapshot(res.data) }
@@ -333,6 +349,20 @@ class CloudBackendRepository(
 
     override suspend fun fetchChargingRecords(pageNum: Int, pageSize: Int): BackendResult<JsonObject> =
         client.fetchChargingRecords(pageNum, pageSize).toBackendResult()
+
+    override suspend fun queryValleyCharge(
+        latitude: Double?,
+        longitude: Double?,
+        month: Int?,
+        coordType: Int?
+    ): BackendResult<JsonObject> =
+        client.queryValleyCharge(latitude, longitude, month, coordType).toBackendResult()
+
+    override suspend fun saveBookingCharge(
+        config: BookingChargeConfig,
+        confirmAck: Boolean
+    ): BackendResult<JsonObject> =
+        client.saveBookingCharge(config, confirmAck).toBackendResult()
 
     override suspend fun executeRemoteControl(
         action: String,

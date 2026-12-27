@@ -243,3 +243,96 @@ class SlidingWindowLimiter:
         with self._lock:
             self._failures.pop(bucket, None)
             self._locks.pop(bucket, None)
+
+    def check_burst_cooldown(
+        self,
+        bucket: str,
+        *,
+        burst_limit: int = 3,
+        burst_window_sec: int = 15,
+        cooldown_sec: int = 5,
+        now_ts: float | None = None,
+    ) -> tuple[bool, int, int]:
+        """
+        连续触发冷却限流（例如：单次刷新无限制，15s 内连续 3 次刷新后触发 5s 冷却）：
+        - 若当前处于冷却锁定期内，返回 `(False, retry_after_sec, burst_limit)`；
+        - 否则放行本次请求并记录命中：
+          * 未满 `burst_limit` 次时返回 `(True, 0, used_count)`；
+          * 刚好达到第 `burst_limit` 次时立即进入 `cooldown_sec` 秒冷却，返回 `(True, cooldown_sec, used_count)`；
+        - 冷却到期后自动清空旧命中记录，重新允许连续 `burst_limit` 次即时请求。
+        """
+        now = self._now(now_ts)
+        limit_n = max(1, int(burst_limit))
+        win_sec = max(1, int(burst_window_sec))
+        cd_sec = max(1, int(cooldown_sec))
+        cutoff = now - float(win_sec)
+        lock_key = f"__burst_cd__:{bucket}"
+
+        with self._lock:
+            self._maybe_gc_locked(now)
+            until = self._locks.get(lock_key)
+            if until is not None:
+                if until > now:
+                    self._locks.move_to_end(lock_key)
+                    return False, max(1, int(math.ceil(until - now))), limit_n
+                del self._locks[lock_key]
+                self._hits.pop(bucket, None)
+
+            dq = self._hits.get(bucket)
+            if dq is None:
+                if len(self._hits) >= self._max_buckets:
+                    self._prune_expired_locked(now)
+                    while len(self._hits) >= self._max_buckets:
+                        self._hits.popitem(last=False)
+                dq = deque()
+                self._hits[bucket] = dq
+            else:
+                self._hits.move_to_end(bucket)
+
+            while dq and dq[0][0] <= cutoff:
+                dq.popleft()
+
+            dq.append((now, now + float(win_sec)))
+            used = len(dq)
+            if used >= limit_n:
+                if lock_key not in self._locks and len(self._locks) >= self._max_buckets:
+                    self._prune_expired_locked(now)
+                    while len(self._locks) >= self._max_buckets:
+                        self._locks.popitem(last=False)
+                self._locks[lock_key] = now + float(cd_sec)
+                self._locks.move_to_end(lock_key)
+                self._hits.pop(bucket, None)
+                return True, cd_sec, limit_n
+            return True, 0, used
+
+    def get_burst_cooldown_state(
+        self,
+        bucket: str,
+        *,
+        burst_limit: int = 3,
+        burst_window_sec: int = 15,
+        now_ts: float | None = None,
+    ) -> tuple[int, int]:
+        """只读窥视连刷冷却状态，返回 `(retry_after_sec, burst_used)`。"""
+        now = self._now(now_ts)
+        limit_n = max(1, int(burst_limit))
+        cutoff = now - float(max(1, int(burst_window_sec)))
+        lock_key = f"__burst_cd__:{bucket}"
+
+        with self._lock:
+            until = self._locks.get(lock_key)
+            if until is not None:
+                if until > now:
+                    return max(1, int(math.ceil(until - now))), limit_n
+                del self._locks[lock_key]
+                self._hits.pop(bucket, None)
+
+            dq = self._hits.get(bucket)
+            if not dq:
+                return 0, 0
+            while dq and dq[0][0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._hits.pop(bucket, None)
+                return 0, 0
+            return 0, min(limit_n, len(dq))

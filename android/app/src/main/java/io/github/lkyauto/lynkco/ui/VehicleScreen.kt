@@ -154,7 +154,7 @@ fun VehicleScreen(
             }
             Button(
                 enabled = !vehicleState.isLoading,
-                onClick = { viewModel.refreshVehicleSnapshot(forceRefresh = true) }
+                onClick = { viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = false) }
             ) {
                 Text(if (vehicleState.isLoading) "刷新中" else "刷新车况")
             }
@@ -726,6 +726,8 @@ private fun VehicleChargingTab(
         }
     }
 
+    // 历史充电记录 UI 暂时隐藏（底层 API 与解析代码保留）
+    if (false) {
     // Paginated Charge Records
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -774,6 +776,7 @@ private fun VehicleChargingTab(
                 }
             }
         }
+    }
     }
 }
 

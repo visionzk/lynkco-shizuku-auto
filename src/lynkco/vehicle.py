@@ -43,6 +43,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import sys
 import threading
 import time
@@ -141,6 +142,7 @@ EP_GRIC_GET_TOKEN = "/ms-midground-user/api/v1.0/user/auth/get/token"
 EP_GRIC_FAVORITE_VEHICLES = "/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"
 EP_GRIC_VEHICLE_DETAIL = "/ms-vehicle-account/api/v1.0/vehicle-detail"
 EP_GRIC_VEHICLE_STATUS_LATEST = "/ms-vehicle-status/api/v2.0/vehicle/status/latest"
+EP_GRIC_VEHICLE_STATUS_QRVS = "/ms-vehicle-status/api/v1.0/vehicle/status/qrvs"
 EP_GRIC_MESSAGE_COUNT = "/ms-app-message-center/api/v1.0/car/message/messageCount"
 EP_GRIC_MESSAGE_COUNT_V2 = "/ms-app-message-center/api/v2.0/car/message/messageCount"
 EP_GRIC_HEARTBEAT = "/ms-app-online-center/api/v2.0/app/hb"
@@ -164,6 +166,9 @@ EP_GRIC_CHARGE_LATEST_DISCHARGE_SOC = "/ms-charge-manage/api/v1.0/charge/getLate
 EP_GRIC_CHARGE_PLAN_NEW = "/ms-charge-manage/api/v1.0/charge/getChargingPlanNew"
 EP_GRIC_CHARGE_ONCE_PLAN = "/ms-charge-manage/api/v1.0/charge/getOnceChargingPlan"
 EP_GRIC_CHARGE_BOOKING = "/ms-charge-manage/api/v2.0/charge/getBookingCharge"
+EP_GRIC_CHARGE_SET_BOOKING_V2 = "/ms-charge-manage/api/v2.0/charge/setBookingCharge"
+EP_GRIC_CHARGE_SET_PLAN_V1 = "/ms-charge-manage/api/v1.0/charge/setChargingPlan"
+EP_GRIC_VALLEY_CHARGE = "/ms-ai-cloud/api/v1.0/trough/charge"
 EP_GRIC_CHARGE_TRAVEL_PLAN_V2 = "/ms-charge-manage/api/v2.0/charge/getTravelPlan"
 EP_GRIC_CHARGE_TRAVEL_PLAN_NEW = "/ms-charge-manage/api/v1.0/charge/getLatestTravelPlanNew"
 EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2 = "/ms-charge-manage/api/v2.0/charge/setTravelPlan"
@@ -211,7 +216,7 @@ EP_GRIC_REMOTE_CONTROL = "/ms-remote-control/api/v1.0/remoteControl/control"
 EP_GRIC_REMOTE_CONTROL_QUERY = "/ms-remote-control/api/v1.0/remoteControl/queryProcessResult"
 EP_GRIC_CHARGE_CONTROL = "/ms-charge-manage/api/v1.0/charge/control"
 
-# ---- 远程车控受控动作元数据表（共 20 项，含环境温度页全套控制） ----
+# ---- 远程车控受控动作元数据表（共 23 项，含环境温度与健康充电/目标 SOC 控制） ----
 REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
     "lock_doors": {
         "action": "lock_doors",
@@ -485,6 +490,39 @@ REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
         "risk_level": "medium",
         "confirm_warning": "确认发送立即停止充电指令？",
         "params_schema": {},
+    },
+    "health_charge_start": {
+        "action": "health_charge_start",
+        "label": "开启健康充电",
+        "category": "charge",
+        "risk_level": "low",
+        "confirm_warning": "确认开启健康充电模式以延长动力电池寿命？",
+        "params_schema": {},
+    },
+    "health_charge_stop": {
+        "action": "health_charge_stop",
+        "label": "关闭健康充电",
+        "category": "charge",
+        "risk_level": "low",
+        "confirm_warning": "确认关闭健康充电模式？",
+        "params_schema": {},
+    },
+    "charge_target_soc": {
+        "action": "charge_target_soc",
+        "label": "设置充电目标上限",
+        "category": "charge",
+        "risk_level": "low",
+        "confirm_warning": "确认修改车辆充电目标电量上限（SOC）？",
+        "params_schema": {
+            "soc": {
+                "type": "integer",
+                "min": 50,
+                "max": 100,
+                "default": 90,
+                "step": 5,
+                "unit": "%",
+            },
+        },
     },
 }
 
@@ -1532,6 +1570,9 @@ class GricTelematicsClient:
     def get_vehicle_status_latest(self) -> dict[str, Any]:
         return self._request("GET", EP_GRIC_VEHICLE_STATUS_LATEST)
 
+    def vehicle_status_qrvs(self) -> dict[str, Any]:
+        return self.request_read_flexible(EP_GRIC_VEHICLE_STATUS_QRVS, preferred_method="GET")
+
     def get_car_message_count(self) -> dict[str, Any]:
         """优先查询 v2.0 车端未读消息数，非成功或异常时无缝回退 v1.0。"""
         return self._read_with_fallback(
@@ -1679,6 +1720,52 @@ class GricTelematicsClient:
 
     def get_booking_charge(self) -> dict[str, Any]:
         return self.request_read_flexible(EP_GRIC_CHARGE_BOOKING)
+
+    def set_booking_charge(self, body_dict: Mapping[str, Any]) -> dict[str, Any]:
+        """写入原车预约充电计划（v2.0 `BookingChargeRequestBean`, `serviceId='ZAZ'`）。"""
+        body = json.dumps(dict(body_dict), ensure_ascii=False, separators=(",", ":"))
+        status_code, payload = self._request_raw(
+            "POST", EP_GRIC_CHARGE_SET_BOOKING_V2, body=body, allow_405_non_json=True
+        )
+        out = dict(payload) if isinstance(payload, Mapping) else {"data": payload}
+        out["_http_status"] = int(status_code or 0)
+        return out
+
+    def set_charging_plan(self, body_dict: Mapping[str, Any]) -> dict[str, Any]:
+        """写入原车 v1.0 充电计划（`SetChargingPlanRequest` / `SingleChargingPlanRequest`）。"""
+        body = json.dumps(dict(body_dict), ensure_ascii=False, separators=(",", ":"))
+        status_code, payload = self._request_raw(
+            "POST", EP_GRIC_CHARGE_SET_PLAN_V1, body=body, allow_405_non_json=True
+        )
+        out = dict(payload) if isinstance(payload, Mapping) else {"data": payload}
+        out["_http_status"] = int(status_code or 0)
+        return out
+
+    def get_valley_charge(
+        self,
+        *,
+        longitude: str | float,
+        latitude: str | float,
+        month: int | str,
+        coord_type: int = 1,
+    ) -> dict[str, Any]:
+        """查询当地波谷电价最优充电时段（`/ms-ai-cloud/api/v1.0/trough/charge`）。"""
+        body = json.dumps(
+            {
+                "longitude": str(longitude).strip(),
+                "latitude": str(latitude).strip(),
+                "month": str(int(month)),
+                "coordType": 1 if int(coord_type) else 0,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        status_code, payload = self._request_raw(
+            "POST", EP_GRIC_VALLEY_CHARGE, body=body, allow_405_non_json=True
+        )
+        out = dict(payload) if isinstance(payload, Mapping) else {"data": payload}
+        out["_http_status"] = int(status_code or 0)
+        return out
 
     def get_travel_plan(self) -> dict[str, Any]:
         return self._read_with_fallback(
@@ -2118,23 +2205,128 @@ def parse_gric_vehicle_status(
     )
     discharging = _safe_bool(_first_present(ev, "discharging"))
 
-    # ---- Charging ----
+    # ---- Charging (aligned with APK ElectricUtil / IEnergyApi / QrvsStatusRsp) ----
     charge_state = _safe_str(_first_present(ev, "chargerState", "chargeState", "chargeSts", "chargingStatus"))
+    charger_conn_status = _safe_str(
+        _first_present(ev, "statusOfChargerConnection", "chargerConnectionStatus", "plugStatus")
+    )
+    dc_connect_status = _safe_str(_first_present(ev, "dcDcConnectStatus", "dcConnectStatus"))
+    dc_charge_sts = _safe_str(_first_present(ev, "dcChargeSts"))
+    charge_sts = _safe_str(_first_present(ev, "chargeSts"))
+    bmsh_conn_state = _safe_str(_first_present(ev, "bmshChgConnState"))
+    state_of_charge = _safe_str(_first_present(ev, "stateOfCharge"))
+    discharge_conn_status = _safe_str(_first_present(ev, "disChargeConnectStatus"))
+    book_charge_sts = _safe_str(_first_present(ev, "bookChargeSts"))
+    raw_is_plugged = _safe_bool(_first_present(ev, "isPluggedIn"))
+    health_charging_active = _safe_bool(
+        _first_present(ev, "healthChargingActive", "isHealthChargeOpen")
+    )
+    health_charging_supported = _safe_bool(
+        _first_present(ev, "healthChargingSupported", "isHealthChargingEnabled")
+    )
+
+    is_plugged_in: bool | None = None
+    if (
+        charger_conn_status in ("1", "2", "3", "9")
+        or dc_connect_status in ("1", "2", "3", "5")
+        or bmsh_conn_state in ("1", "2")
+        or raw_is_plugged is True
+    ):
+        is_plugged_in = True
+    elif (
+        charger_conn_status == "0"
+        or dc_connect_status == "0"
+        or bmsh_conn_state == "0"
+        or raw_is_plugged is False
+    ):
+        is_plugged_in = False
+
     is_charging = _safe_bool(_first_present(ev, "isCharging"))
-    if is_charging is None and charge_state:
-        cl = charge_state.lower()
-        if cl in ("1", "2", "charging", "fast_charging", "slow_charging"):
+    cl = charge_state.lower()
+    if is_charging is None:
+        if (
+            cl in ("1", "2", "12", "15", "24", "30", "31", "charging", "fast_charging", "slow_charging", "super_charging")
+            or dc_connect_status in ("2", "3", "12")
+            or dc_charge_sts == "2"
+            or state_of_charge == "1"
+        ):
             is_charging = True
-        elif cl in ("0", "3", "4", "idle", "not_charging", "complete", "completed", "disconnected"):
+        elif (
+            cl in ("0", "3", "4", "5", "6", "8", "9", "10", "14", "17", "27", "idle", "not_charging", "complete", "completed", "disconnected")
+            or dc_connect_status in ("0", "4", "5", "6", "7", "8", "10", "11", "13")
+        ):
             is_charging = False
+
+    is_super_charging = charge_state == "31" or cl == "super_charging"
+    is_discharging = (
+        discharging is True
+        or charge_state == "8"
+        or discharge_conn_status == "5"
+    )
+    is_battery_heating = charge_state == "5" or dc_connect_status == "11"
+    is_charge_fault = (
+        charge_state in ("14", "17", "27")
+        or dc_connect_status in ("4", "5", "6", "7", "8")
+    )
+    is_charge_completed = (
+        charge_state in ("3", "4")
+        or dc_connect_status in ("10", "13")
+        or cl in ("complete", "completed")
+    )
+    is_scheduled_charging = (not bool(is_charging)) and (
+        charge_sts == "1"
+        or charge_state == "6"
+        or state_of_charge == "6"
+        or book_charge_sts.lower() in ("1", "true")
+    )
+
+    if is_discharging:
+        charge_phase_code = "discharging"
+        charge_status_label = "对外放电中"
+    elif is_super_charging:
+        is_charging = True
+        charge_phase_code = "super_charging"
+        charge_status_label = "超充中"
+    elif is_charging is True:
+        charge_phase_code = "charging"
+        charge_status_label = "充电中"
+    elif is_scheduled_charging:
+        charge_phase_code = "scheduled"
+        charge_status_label = "预约充电中"
+    elif is_battery_heating:
+        charge_phase_code = "heating"
+        charge_status_label = "电池预热中"
+    elif is_charge_fault:
+        charge_phase_code = "fault"
+        charge_status_label = "充电故障"
+    elif is_charge_completed:
+        charge_phase_code = "completed"
+        charge_status_label = "充电完成"
+    elif is_plugged_in is True:
+        charge_phase_code = "plugged_idle"
+        charge_status_label = "已插枪未充电"
+    else:
+        charge_phase_code = "unplugged"
+        charge_status_label = "未插枪"
+
+    if is_plugged_in is None and charge_phase_code in (
+        "super_charging", "charging", "scheduled", "heating", "completed", "fault", "discharging"
+    ):
+        is_plugged_in = True
 
     power_kw = _safe_float(
         _first_present(ev, "chargePower", "chargingPower", "acChargePower", "dcChargePower")
     )
-    if power_kw is None and is_charging is True:
-        charge_u = _safe_float(_first_present(ev, "chargeUAct"))
-        charge_i = _safe_float(_first_present(ev, "chargeIAct"))
-        if charge_u is not None and charge_i is not None and charge_u > 0 and charge_i > 0:
+    if power_kw is None:
+        charge_u = _safe_float(_first_present(ev, "chargeUAct", "dcUAct", "chargeVoltage"))
+        charge_i = _safe_float(_first_present(ev, "chargeIAct", "dcIAct", "chargeCurrent"))
+        if (
+            charge_u is not None
+            and charge_i is not None
+            and charge_u > 0
+            and charge_i > 0
+            and (is_charging is True or charge_phase_code in ("charging", "super_charging"))
+        ):
             power_kw = round(abs(charge_u * charge_i) / 1000.0, 2)
 
     time_to_full_min = _safe_int(_first_present(ev, "timeToFullyCharged", "remainChargeTime", "chargeTime"))
@@ -2233,6 +2425,7 @@ def parse_gric_vehicle_status(
         lng = _safe_coord(raw_lng)
     altitude = _safe_float(_first_present(pos, "altitude"))
     direction = _safe_float(_first_present(pos, "direction"))
+    mars_coordinates = _safe_bool(_first_present(pos, "marsCoordinates"))
     pos_updated = _format_ts(_first_present(pos, "timestamp", "updateTime", "gpsTime"))
     updated_at = _format_ts(
         _first_present(vs, "updateTime", "timestamp")
@@ -2252,6 +2445,7 @@ def parse_gric_vehicle_status(
             "longitude": lng,
             "altitude": altitude,
             "direction": direction,
+            "mars_coordinates": mars_coordinates,
             "updated_at": pos_updated or None,
         }
 
@@ -2280,6 +2474,18 @@ def parse_gric_vehicle_status(
         "charging": {
             "status": charge_state or None,
             "is_charging": is_charging,
+            "is_plugged_in": is_plugged_in,
+            "is_scheduled_charging": is_scheduled_charging,
+            "charge_phase_code": charge_phase_code,
+            "charge_status_label": charge_status_label,
+            "charger_connection_status": charger_conn_status or None,
+            "dc_connect_status": dc_connect_status or None,
+            "charge_sts": charge_sts or None,
+            "health_charging_active": health_charging_active,
+            "health_charging_supported": health_charging_supported,
+            "target_soc": None,
+            "scheduled_start": "",
+            "scheduled_end": "",
             "power_kw": power_kw,
             "time_to_full_min": time_to_full_min,
         },
@@ -3275,7 +3481,14 @@ def fetch_vehicle_and_profile_snapshot(
 
                     gric_res_map = _run_tasks(gric_tasks)
                     gric_result["vehicle_detail"] = gric_res_map["gric_vehicle_detail"]
-                    gric_result["vehicle_status"] = gric_res_map["gric_vehicle_status"]
+                    vs_parsed = gric_res_map["gric_vehicle_status"]
+                    if include_extended and isinstance(vs_parsed, dict):
+                        vs_parsed = enrich_charging_status_with_meta(
+                            vs_parsed,
+                            booking_charge_data=gric_res_map.get("gric_charge_booking"),
+                            latest_soc_data=gric_res_map.get("gric_charge_latest_soc"),
+                        )
+                    gric_result["vehicle_status"] = vs_parsed
                     gric_result["unread_car_messages"] = gric_res_map["gric_message_count"]
 
                     if include_extended:
@@ -4100,6 +4313,12 @@ def _validate_remote_control_params(
         dur_raw = raw_params.get("duration_min", 15)
         normalized["enable"] = enable_raw
         normalized["duration_min"] = _parse_strict_int(dur_raw, "duration_min", 5, 30)
+    elif action == "charge_target_soc":
+        soc_val = _parse_strict_int(raw_params.get("soc", 90), "soc", 50, 100)
+        if soc_val % 5 != 0:
+            soc_val = int(round(soc_val / 5.0) * 5)
+            soc_val = max(50, min(100, soc_val))
+        normalized["soc"] = soc_val
     return normalized
 
 
@@ -4808,6 +5027,30 @@ def _build_remote_control_candidates(
         return [_pack(EP_GRIC_CHARGE_CONTROL, "start", "RCS", [{"key": "rcs.restart", "value": "1"}])]
     if action == "charge_stop":
         return [_pack(EP_GRIC_CHARGE_CONTROL, "stop", "RCS", [{"key": "rcs.terminate", "value": "1"}])]
+    if action == "health_charge_start":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RSM", [{"key": "rsm", "value": "44"}])]
+    if action == "health_charge_stop":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "stop", "RSM", [{"key": "rsm", "value": "44"}])]
+    if action == "charge_target_soc":
+        soc_val = int(normalized_params["soc"])
+        soc_x10 = str(soc_val * 10)
+        return [
+            _pack(
+                EP_GRIC_CHARGE_CONTROL,
+                "start",
+                "RCS",
+                [
+                    {"key": "soc", "value": soc_x10},
+                    {"key": "rcs.setting", "value": "1"},
+                    {"key": "altCurrent", "value": "1"},
+                ],
+            ),
+            (
+                EP_GRIC_CHARGE_SET_PLAN_V1,
+                "CHARGE_PLAN_V1",
+                {"bizType": "1", "command": "start", "soc": soc_x10},
+            ),
+        ]
     raise ValueError(f"不支持的远程车控动作: {action!r}")
 
 
@@ -4931,8 +5174,8 @@ def execute_gric_remote_control(
     cached_gric_jwt: str = "",
     cached_gric_jwt_exp: int = 0,
     poll_result: bool = True,
-    poll_attempts: int = 3,
-    poll_interval_sec: float = 2.0,
+    poll_attempts: int = 5,
+    poll_interval_sec: float = 0.8,
     busy_retries: int = 0,
     busy_retry_delay_sec: float = 3.0,
     preferred_service_id: str = "",
@@ -5309,6 +5552,7 @@ def _run_cli_dry_run() -> int:
             EP_GRIC_FAVORITE_VEHICLES,
             EP_GRIC_VEHICLE_DETAIL,
             EP_GRIC_VEHICLE_STATUS_LATEST,
+            EP_GRIC_VEHICLE_STATUS_QRVS,
             EP_GRIC_MESSAGE_COUNT_V2,
             EP_GRIC_MESSAGE_COUNT,
             EP_GRIC_POWER_MODE,
@@ -5319,6 +5563,9 @@ def _run_cli_dry_run() -> int:
             EP_GRIC_TRIP_LIST,
             EP_GRIC_TRACKPOINT_LIST,
             EP_GRIC_CHARGE_RECORD_QUERY,
+            EP_GRIC_CHARGE_SET_BOOKING_V2,
+            EP_GRIC_CHARGE_SET_PLAN_V1,
+            EP_GRIC_VALLEY_CHARGE,
             EP_GRIC_FLOW_QUERY,
             EP_GRIC_OTA_VERSION,
             EP_GRIC_SENTINEL_PHOTOS,
@@ -5338,6 +5585,626 @@ def _run_cli_dry_run() -> int:
     }
     logger.info("车辆档案与 GRIC 车联离线 Dry-run 完成:\n{}", json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
+
+
+def _normalize_target_soc(raw: Any) -> int | None:
+    val = _safe_float(raw)
+    if val is None:
+        return None
+    if val > 100:
+        val = val / 10.0
+    iv = int(round(val))
+    return iv if 1 <= iv <= 100 else None
+
+
+def _extract_active_booking_window(booking_data: Any) -> tuple[bool, str, str, bool]:
+    """解析 `getBookingCharge` 响应，返回 `(has_active, start_hhmm, end_hhmm, priority_to_soc)`。"""
+    if not isinstance(booking_data, Mapping):
+        return False, "", "", False
+    inner = booking_data.get("data") if isinstance(booking_data.get("data"), Mapping) else booking_data
+    detail = inner.get("bookingDetailSetting") if isinstance(inner.get("bookingDetailSetting"), Mapping) else inner
+    priority_to_soc = bool(_safe_bool(detail.get("priorityToSoc")) is True or _safe_bool(inner.get("priorityToSoc")) is True)
+    settings = detail.get("settings")
+    if not isinstance(settings, list):
+        settings = inner.get("settings")
+    if isinstance(settings, list):
+        for item in settings:
+            if not isinstance(item, Mapping):
+                continue
+            sts = _safe_int(item.get("sts"))
+            if sts == 1 or _safe_bool(item.get("sts")) is True:
+                st = _safe_str(item.get("startTime"))[:5]
+                et = _safe_str(item.get("endTime"))[:5]
+                return True, st, et, priority_to_soc
+    return False, "", "", priority_to_soc
+
+
+def enrich_charging_status_with_meta(
+    vehicle_status: dict[str, Any],
+    *,
+    qrvs_data: Any = None,
+    booking_charge_data: Any = None,
+    latest_soc_data: Any = None,
+) -> dict[str, Any]:
+    """将 `qrvs`、`getBookingCharge`、`getLatestSoc` 合并补强进 `vehicle_status.charging`。"""
+    out = copy.deepcopy(vehicle_status)
+    chg = out.get("charging")
+    if not isinstance(chg, dict):
+        chg = {}
+        out["charging"] = chg
+
+    if isinstance(qrvs_data, Mapping):
+        qr = qrvs_data.get("data") if isinstance(qrvs_data.get("data"), Mapping) else qrvs_data
+        q_state = _safe_str(qr.get("chargerState"))
+        if q_state and not chg.get("status"):
+            chg["status"] = q_state
+        q_power = _safe_float(qr.get("chargePower"))
+        if q_power is None:
+            qu = _safe_float(qr.get("chargeVoltage"))
+            qi = _safe_float(qr.get("chargeCurrent"))
+            if qu is not None and qi is not None and qu > 0 and qi > 0:
+                q_power = round(abs(qu * qi) / 1000.0, 2)
+        if q_power is not None and q_power > 0 and chg.get("power_kw") is None:
+            chg["power_kw"] = q_power
+        if q_state == "31":
+            chg["is_charging"] = True
+            chg["is_plugged_in"] = True
+            chg["charge_phase_code"] = "super_charging"
+            chg["charge_status_label"] = "超充中"
+        elif q_state in ("2", "12", "15", "24", "30") and chg.get("charge_phase_code") in ("unplugged", "plugged_idle", ""):
+            chg["is_charging"] = True
+            chg["is_plugged_in"] = True
+            chg["charge_phase_code"] = "charging"
+            chg["charge_status_label"] = "充电中"
+
+    if latest_soc_data is not None:
+        soc_obj = (
+            latest_soc_data.get("data")
+            if isinstance(latest_soc_data, Mapping) and isinstance(latest_soc_data.get("data"), Mapping)
+            else latest_soc_data
+        )
+        raw_soc = (
+            _first_present(soc_obj, "soc", "targetSoc", "chargeLimit")
+            if isinstance(soc_obj, Mapping)
+            else soc_obj
+        )
+        norm_soc = _normalize_target_soc(raw_soc)
+        if norm_soc is not None:
+            chg["target_soc"] = norm_soc
+
+    if booking_charge_data is not None:
+        has_active, st_hm, et_hm, _ = _extract_active_booking_window(booking_charge_data)
+        if has_active:
+            chg["scheduled_start"] = st_hm
+            chg["scheduled_end"] = et_hm
+            if chg.get("is_charging") is not True and chg.get("charge_phase_code") in ("plugged_idle", "scheduled"):
+                chg["is_scheduled_charging"] = True
+                chg["charge_phase_code"] = "scheduled"
+                chg["charge_status_label"] = "预约充电中"
+    return out
+
+
+def fetch_vehicle_fast_status(
+    *,
+    token: str,
+    device_id: str = "",
+    secrets: Mapping[str, str] | None = None,
+    gric_secret: str = "",
+    lynkco_appsecret: str = "",
+    cached_gric_jwt: str = "",
+    cached_gric_jwt_exp: int = 0,
+    include_charging_meta: bool = True,
+    mask_personal_data: bool = False,
+    session: requests.Session | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """
+    轻量极速车况刷新：跳过 Layer1 与 ~37 个低频扩展接口，仅请求
+    `vehicle/status/latest`（及可选插枪/充电补充 `qrvs` / `getBookingCharge` / `getLatestSoc`）。
+    """
+    ref_ts = float(now_ts if now_ts is not None else time.time())
+    checked_at = datetime.fromtimestamp(ref_ts, tz=_SHANGHAI_TZ).isoformat()
+    jwt_updated = False
+    new_jwt = ""
+    new_exp = 0
+    car_vin = ""
+    endpoint_statuses: dict[str, Any] = {}
+
+    try:
+        boot = _bootstrap_gric_vehicle_session(
+            token=token,
+            device_id=device_id,
+            secrets=secrets,
+            gric_secret=gric_secret,
+            lynkco_appsecret=lynkco_appsecret,
+            cached_gric_jwt=cached_gric_jwt,
+            cached_gric_jwt_exp=cached_gric_jwt_exp,
+            session=session,
+            now_ts=ref_ts,
+        )
+        jwt_updated = boot["gric_jwt_updated"]
+        new_jwt = boot["new_gric_jwt"]
+        new_exp = boot["new_gric_jwt_exp"]
+        car_vin = boot["car_vin"]
+        veh_client = boot["veh_client"]
+        if veh_client is None:
+            return {
+                "ok": False,
+                "error_kind": "no_vehicle",
+                "message": "未查询到绑定车辆",
+                "checked_at": checked_at,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+
+        t0 = time.monotonic()
+        st_resp = veh_client.get_vehicle_status_latest()
+        ms_st = int((time.monotonic() - t0) * 1000)
+        if not is_api_ok(st_resp):
+            err_msg = _gric_resp_error(st_resp)
+            endpoint_statuses["gric_vehicle_status"] = {"ok": False, "ms": ms_st, "error": err_msg}
+            return {
+                "ok": False,
+                "error_kind": "gateway_error",
+                "message": err_msg or "车况接口未返回有效数据",
+                "checked_at": checked_at,
+                "endpoint_statuses": endpoint_statuses,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+        endpoint_statuses["gric_vehicle_status"] = {"ok": True, "ms": ms_st}
+        vs_parsed = parse_gric_vehicle_status(st_resp, strip_gps=mask_personal_data)
+
+        qrvs_data = None
+        booking_data = None
+        latest_soc_data = None
+        chg = vs_parsed.get("charging") or {}
+        need_meta = include_charging_meta or bool(chg.get("is_plugged_in")) or bool(chg.get("is_charging"))
+        if need_meta:
+            def _safe_opt(key: str, fn: Callable[[], dict[str, Any]]) -> Any:
+                ts0 = time.monotonic()
+                try:
+                    r = fn()
+                    ms0 = int((time.monotonic() - ts0) * 1000)
+                    if is_api_ok(r):
+                        endpoint_statuses[key] = {"ok": True, "ms": ms0}
+                        return r.get("data")
+                    endpoint_statuses[key] = {"ok": False, "ms": ms0, "error": _gric_resp_error(r)}
+                except Exception as exc:
+                    endpoint_statuses[key] = {
+                        "ok": False,
+                        "ms": int((time.monotonic() - ts0) * 1000),
+                        "error": redact_text(str(exc))[:120],
+                    }
+                return None
+
+            meta_tasks: list[tuple[str, Callable[[], Any]]] = [
+                ("gric_charge_booking", lambda: _safe_opt("gric_charge_booking", veh_client.get_booking_charge)),
+                ("gric_charge_latest_soc", lambda: _safe_opt("gric_charge_latest_soc", veh_client.get_latest_soc)),
+            ]
+            if bool(chg.get("is_plugged_in")) or bool(chg.get("is_charging")):
+                meta_tasks.append(
+                    ("gric_vehicle_qrvs", lambda: _safe_opt("gric_vehicle_qrvs", veh_client.vehicle_status_qrvs))
+                )
+            with ThreadPoolExecutor(max_workers=len(meta_tasks)) as pool:
+                futs = {k: pool.submit(fn) for k, fn in meta_tasks}
+                meta_res = {k: f.result() for k, f in futs.items()}
+            qrvs_data = meta_res.get("gric_vehicle_qrvs")
+            booking_data = meta_res.get("gric_charge_booking")
+            latest_soc_data = meta_res.get("gric_charge_latest_soc")
+            vs_parsed = enrich_charging_status_with_meta(
+                vs_parsed,
+                qrvs_data=qrvs_data,
+                booking_charge_data=booking_data,
+                latest_soc_data=latest_soc_data,
+            )
+
+        return {
+            "ok": True,
+            "mode": "fast",
+            "vin": car_vin,
+            "checked_at": checked_at,
+            "vehicle_status": vs_parsed,
+            "qrvs": qrvs_data,
+            "booking_charge": booking_data,
+            "latest_soc": latest_soc_data,
+            "endpoint_statuses": endpoint_statuses,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "error_kind": "auth_invalid",
+            "message": redact_text(str(exc))[:180],
+            "checked_at": checked_at,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error_kind": "gateway_error",
+            "message": redact_text(str(exc))[:180],
+            "checked_at": checked_at,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+
+
+def merge_fast_status_into_snapshot(
+    base_snapshot: Mapping[str, Any] | None,
+    fast_result: Mapping[str, Any],
+) -> dict[str, Any]:
+    """将极速刷新的 `vehicle_status` 与充电元数据无损合并至既有完整快照。"""
+    merged = copy.deepcopy(dict(base_snapshot)) if isinstance(base_snapshot, Mapping) else {
+        "ok": True,
+        "profile": {},
+        "vehicles": [],
+        "extended_direct": {},
+        "gric": {},
+        "endpoint_statuses": {},
+    }
+    checked_at = _safe_str(fast_result.get("checked_at")) or merged.get("checked_at") or ""
+    merged["checked_at"] = checked_at
+    merged["ok"] = True
+
+    gric = merged.get("gric")
+    if not isinstance(gric, dict):
+        gric = {}
+        merged["gric"] = gric
+    if isinstance(fast_result.get("vehicle_status"), Mapping):
+        gric["vehicle_status"] = copy.deepcopy(dict(fast_result["vehicle_status"]))
+        gric["status"] = "ok"
+        gric["message"] = "GRIC 极速车况刷新完成。"
+
+    ext = gric.get("extended")
+    if not isinstance(ext, dict):
+        ext = {}
+        gric["extended"] = ext
+    chg_ext = ext.get("charging")
+    if not isinstance(chg_ext, dict):
+        chg_ext = {}
+        ext["charging"] = chg_ext
+    if fast_result.get("booking_charge") is not None:
+        chg_ext["booking_charge"] = copy.deepcopy(fast_result["booking_charge"])
+    if fast_result.get("latest_soc") is not None:
+        chg_ext["latest_soc"] = copy.deepcopy(fast_result["latest_soc"])
+
+    eps = merged.get("endpoint_statuses")
+    if not isinstance(eps, dict):
+        eps = {}
+        merged["endpoint_statuses"] = eps
+    for k, v in (fast_result.get("endpoint_statuses") or {}).items():
+        eps[k] = copy.deepcopy(v)
+    return merged
+
+
+def _parse_optimal_valley_window(optimal_time: str) -> tuple[str, str]:
+    """解析 `optimalTime`（如 `"22:00-08:00"` / `"22:00 - 次日08:00"`）为 `(start_hhmm, end_hhmm)`。"""
+    cleaned = re.sub(r"\s+", "", str(optimal_time or ""))
+    parts = cleaned.split("-")
+    if len(parts) != 2:
+        return "", ""
+    m_start = re.search(r"([01]?\d|2[0-3]):([0-5]\d)", parts[0])
+    m_end = re.search(r"([01]?\d|2[0-3]):([0-5]\d)", parts[1])
+    if not m_start or not m_end:
+        return "", ""
+    s_hm = f"{int(m_start.group(1)):02d}:{int(m_start.group(2)):02d}"
+    e_hm = f"{int(m_end.group(1)):02d}:{int(m_end.group(2)):02d}"
+    return s_hm, e_hm
+
+
+def query_gric_valley_charge(
+    *,
+    token: str,
+    device_id: str = "",
+    secrets: Mapping[str, str] | None = None,
+    gric_secret: str = "",
+    lynkco_appsecret: str = "",
+    cached_gric_jwt: str = "",
+    cached_gric_jwt_exp: int = 0,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    month: int | None = None,
+    coord_type: int = 1,
+    session: requests.Session | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """查询车辆所在地峰谷电价最优波谷充电时段（`POST /ms-ai-cloud/api/v1.0/trough/charge`）。"""
+    ref_ts = float(now_ts if now_ts is not None else time.time())
+    ref_dt = datetime.fromtimestamp(ref_ts, tz=_SHANGHAI_TZ)
+    use_month = int(month) if month is not None else ref_dt.month
+    if not (1 <= use_month <= 12):
+        raise ValueError("month 必须在 1..12 之间")
+    jwt_updated = False
+    new_jwt = ""
+    new_exp = 0
+    car_vin = ""
+    try:
+        boot = _bootstrap_gric_vehicle_session(
+            token=token,
+            device_id=device_id,
+            secrets=secrets,
+            gric_secret=gric_secret,
+            lynkco_appsecret=lynkco_appsecret,
+            cached_gric_jwt=cached_gric_jwt,
+            cached_gric_jwt_exp=cached_gric_jwt_exp,
+            session=session,
+            now_ts=ref_ts,
+        )
+        jwt_updated = boot["gric_jwt_updated"]
+        new_jwt = boot["new_gric_jwt"]
+        new_exp = boot["new_gric_jwt_exp"]
+        car_vin = boot["car_vin"]
+        veh_client = boot["veh_client"]
+        if veh_client is None:
+            return {
+                "ok": False,
+                "message": "未查询到绑定车辆",
+                "vin": "",
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+
+        use_lat = latitude
+        use_lng = longitude
+        use_coord = coord_type
+        if use_lat is None or use_lng is None:
+            st_resp = veh_client.get_vehicle_status_latest()
+            if is_api_ok(st_resp):
+                vs = parse_gric_vehicle_status(st_resp, strip_gps=False)
+                pos = vs.get("position") or {}
+                use_lat = pos.get("latitude")
+                use_lng = pos.get("longitude")
+                if pos.get("mars_coordinates") is False:
+                    use_coord = 0
+        if use_lat is None or use_lng is None:
+            return {
+                "ok": False,
+                "message": "暂无有效车辆定位坐标，无法自动查询当地峰谷电价时段",
+                "vin": car_vin,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+
+        resp = veh_client.get_valley_charge(
+            longitude=f"{float(use_lng):.6f}",
+            latitude=f"{float(use_lat):.6f}",
+            month=use_month,
+            coord_type=use_coord,
+        )
+        if not is_api_ok(resp):
+            ec, em = _extract_code_and_msg(resp)
+            return {
+                "ok": False,
+                "message": redact_text(f"{ec}: {em}" if ec and em else (em or ec or "峰谷电价查询失败"))[:180],
+                "vin": car_vin,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+        data = resp.get("data") if isinstance(resp.get("data"), Mapping) else {}
+        optimal_time = _safe_str(data.get("optimalTime"))
+        start_time, end_time = _parse_optimal_valley_window(optimal_time)
+        return {
+            "ok": bool(start_time and end_time),
+            "message": (
+                f"已获取 {data.get('province', '')}{data.get('city', '')} 波谷时段：{optimal_time}"
+                if (start_time and end_time)
+                else "上游未返回有效波谷时段"
+            ),
+            "vin": car_vin,
+            "month": _safe_str(data.get("month")) or str(use_month),
+            "adcode": _safe_str(data.get("adcode")),
+            "province": _safe_str(data.get("province")),
+            "city": _safe_str(data.get("city")),
+            "optimal_time": optimal_time,
+            "start_time": start_time,
+            "end_time": end_time,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": redact_text(str(exc))[:180],
+            "vin": car_vin,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+
+
+def _validate_hhmm_str(raw: str, field_name: str) -> str:
+    cleaned = str(raw or "").strip()
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", cleaned):
+        raise ValueError(f"{field_name} 格式必须为 HH:MM（如 22:00）")
+    return cleaned
+
+
+def set_gric_booking_charge(
+    *,
+    token: str,
+    device_id: str = "",
+    secrets: Mapping[str, str] | None = None,
+    gric_secret: str = "",
+    lynkco_appsecret: str = "",
+    cached_gric_jwt: str = "",
+    cached_gric_jwt_exp: int = 0,
+    enabled: bool,
+    start_time: str,
+    end_time: str,
+    priority_to_soc: bool = False,
+    repeat: bool = True,
+    group_id: int = 1,
+    poll_result: bool = True,
+    poll_attempts: int = 4,
+    poll_interval_sec: float = 0.8,
+    session: requests.Session | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """
+    设置原车预约充电（优先 v2.0 `setBookingCharge` (`serviceId='ZAZ'`)，不支持时自动降级 v1.0 `setChargingPlan`）。
+    """
+    s_hm = _validate_hhmm_str(start_time, "start_time")
+    e_hm = _validate_hhmm_str(end_time, "end_time")
+    gid = max(1, int(group_id))
+    ref_ts = float(now_ts if now_ts is not None else time.time())
+    executed_at = datetime.fromtimestamp(ref_ts, tz=_SHANGHAI_TZ).isoformat()
+
+    payload_v2 = {
+        "serviceId": "ZAZ",
+        "bookingDetailSetting": {
+            "priorityToSoc": bool(priority_to_soc),
+            "settings": [
+                {
+                    "id": gid,
+                    "startTime": s_hm,
+                    "endTime": e_hm,
+                    "sts": 1 if enabled else 0,
+                }
+            ],
+        },
+    }
+    payload_v1: dict[str, Any] = {
+        "bizType": "6",
+        "command": "start" if enabled else "stop",
+        "target": "100",
+        "model": "1",
+    }
+    if repeat:
+        payload_v1["startTime"] = s_hm
+        payload_v1["endTime"] = e_hm
+        payload_v1["timerId"] = "2"
+    else:
+        payload_v1["scheduledTime"] = s_hm
+        payload_v1["endTime"] = e_hm
+        payload_v1["timerId"] = ""
+
+    jwt_updated = False
+    new_jwt = ""
+    new_exp = 0
+    car_vin = ""
+    try:
+        boot = _bootstrap_gric_vehicle_session(
+            token=token,
+            device_id=device_id,
+            secrets=secrets,
+            gric_secret=gric_secret,
+            lynkco_appsecret=lynkco_appsecret,
+            cached_gric_jwt=cached_gric_jwt,
+            cached_gric_jwt_exp=cached_gric_jwt_exp,
+            session=session,
+            now_ts=ref_ts,
+        )
+        jwt_updated = boot["gric_jwt_updated"]
+        new_jwt = boot["new_gric_jwt"]
+        new_exp = boot["new_gric_jwt_exp"]
+        car_vin = boot["car_vin"]
+        veh_client = boot["veh_client"]
+        if veh_client is None:
+            return {
+                "ok": False,
+                "message": "未查询到绑定车辆",
+                "vin": "",
+                "protocol_version": "",
+                "executed_at": executed_at,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+
+        resp = veh_client.set_booking_charge(payload_v2)
+        protocol_ver = "v2"
+        endpoint_used = EP_GRIC_CHARGE_SET_BOOKING_V2
+        if not is_api_ok(resp) and _is_rc_sync_dispatch_error(resp):
+            resp = veh_client.set_charging_plan(payload_v1)
+            protocol_ver = "v1"
+            endpoint_used = EP_GRIC_CHARGE_SET_PLAN_V1
+
+        if not is_api_ok(resp):
+            ec, em = _extract_code_and_msg(resp)
+            return {
+                "ok": False,
+                "message": redact_text(f"{ec}: {em}" if ec and em else (em or ec or "预约充电设置失败"))[:200],
+                "vin": car_vin,
+                "protocol_version": protocol_ver,
+                "endpoint": endpoint_used,
+                "executed_at": executed_at,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+
+        send_data = resp.get("data")
+        session_id = ""
+        if isinstance(send_data, Mapping):
+            session_id = _safe_str(_first_present(send_data, "sessionId", "eventId", "commandId", "taskId"))
+        elif isinstance(send_data, str):
+            session_id = send_data.strip()
+
+        command_status = "submitted"
+        cmd_ok = True
+        msg = (
+            f"预约充电已{'启用' if enabled else '关闭'}（{s_hm}–{e_hm}）"
+        )
+        sleeper = sleep_fn if sleep_fn is not None else time.sleep
+        if poll_result and session_id and poll_attempts > 0:
+            command_status = "processing"
+            for idx in range(1, int(poll_attempts) + 1):
+                if idx > 1 and poll_interval_sec > 0:
+                    sleeper(float(poll_interval_sec))
+                poll_resp = veh_client.query_remote_control_result(session_id)
+                polled_status, _, polled_desc = _normalize_command_status(poll_resp)
+                command_status = polled_status
+                if polled_status == "success":
+                    cmd_ok = True
+                    msg = polled_desc or msg
+                    break
+                if polled_status in ("failed", "timeout"):
+                    cmd_ok = False
+                    msg = polled_desc or "预约充电执行失败或超时"
+                    break
+
+        return {
+            "ok": cmd_ok,
+            "protocol_version": protocol_ver,
+            "endpoint": endpoint_used,
+            "session_id": session_id,
+            "command_status": command_status,
+            "enabled": bool(enabled),
+            "start_time": s_hm,
+            "end_time": e_hm,
+            "priority_to_soc": bool(priority_to_soc),
+            "repeat": bool(repeat),
+            "message": redact_text(msg)[:180],
+            "vin": car_vin,
+            "executed_at": executed_at,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": redact_text(str(exc))[:180],
+            "vin": car_vin,
+            "protocol_version": "",
+            "executed_at": executed_at,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
 
 
 def main(argv: list[str] | None = None) -> int:

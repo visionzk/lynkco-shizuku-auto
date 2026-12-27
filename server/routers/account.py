@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 
 from server.config import now_shanghai, today_shanghai_str
 from server.legal import REMOTE_CONTROL_DISCLAIMER_VERSION
 from server.models import (
+    AccountMobilePairCreateRequest,
     AccountSettingsUpdateRequest,
     ChangePasswordRequest,
     DeparturePlanRunNowRequest,
@@ -25,9 +26,12 @@ from server.models import (
     RemoteControlExecuteRequest,
     RemoteControlPollRequest,
     SmsSendRequest,
+    VehicleBookingChargeRequest,
     VehicleChargingRecordsRequest,
+    VehicleSnapshotRequest,
     VehicleTrackpointsRequest,
     VehicleTripsRequest,
+    VehicleValleyChargeRequest,
     WebAuthnRegisterOptionsRequest,
     WebAuthnRegisterVerifyRequest,
 )
@@ -55,6 +59,12 @@ router = APIRouter(prefix="/api/account", tags=["account"])
 
 _REMOTE_CONTROL_COOLDOWN_SEC = 10
 _REMOTE_CONTROL_DAILY_LIMIT = 30
+_RC_RISKY_ACTIONS = frozenset({"unlock_doors", "unlock_trunk", "open_windows", "vent_windows"})
+_RC_RISKY_COOLDOWN_SEC = 3
+_RC_NORMAL_COOLDOWN_SEC = 1
+_VEHICLE_REFRESH_BURST_LIMIT = 3
+_VEHICLE_REFRESH_BURST_WINDOW_SEC = 15
+_VEHICLE_REFRESH_COOLDOWN_SEC = 5
 
 
 def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = None) -> dict[str, Any]:
@@ -70,6 +80,24 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
     rc_daily_used = app_state.limiter.get_hit_count(
         f"manual_daily:remote_control:{today_cst}:{account_id}",
         window_sec=86400,
+        now_ts=ts,
+    )
+    veh_cd_rem, veh_burst_used = app_state.limiter.get_burst_cooldown_state(
+        f"veh_refresh_burst:{account_id}",
+        burst_limit=_VEHICLE_REFRESH_BURST_LIMIT,
+        burst_window_sec=_VEHICLE_REFRESH_BURST_WINDOW_SEC,
+        now_ts=ts,
+    )
+    rc_risky_rem = app_state.limiter.get_retry_after(
+        f"manual_cd:rc_risky:{account_id}",
+        limit=1,
+        window_sec=_RC_RISKY_COOLDOWN_SEC,
+        now_ts=ts,
+    )
+    rc_normal_rem = app_state.limiter.get_retry_after(
+        f"manual_cd:rc_normal:{account_id}",
+        limit=1,
+        window_sec=_RC_NORMAL_COOLDOWN_SEC,
         now_ts=ts,
     )
     return {
@@ -103,12 +131,10 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
             window_sec=cooldown_sec,
             now_ts=ts,
         ),
-        "vehicle_check_retry_after": app_state.limiter.get_retry_after(
-            f"manual_cd:vehicle_check:{account_id}",
-            limit=1,
-            window_sec=cooldown_sec,
-            now_ts=ts,
-        ),
+        "vehicle_check_retry_after": veh_cd_rem,
+        "vehicle_check_burst_used": veh_burst_used,
+        "vehicle_check_burst_limit": _VEHICLE_REFRESH_BURST_LIMIT,
+        "vehicle_check_cooldown_sec": _VEHICLE_REFRESH_COOLDOWN_SEC,
         "vehicle_trips_retry_after": app_state.limiter.get_retry_after(
             f"manual_cd:vehicle_trips:{account_id}",
             limit=1,
@@ -127,13 +153,12 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
             window_sec=cooldown_sec,
             now_ts=ts,
         ),
-        "remote_control_retry_after": app_state.limiter.get_retry_after(
-            f"manual_cd:remote_control:{account_id}",
-            limit=1,
-            window_sec=_REMOTE_CONTROL_COOLDOWN_SEC,
-            now_ts=ts,
-        ),
-        "remote_control_cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
+        "remote_control_retry_after": max(rc_risky_rem, rc_normal_rem),
+        "remote_control_risky_retry_after": rc_risky_rem,
+        "remote_control_normal_retry_after": rc_normal_rem,
+        "remote_control_risky_cooldown_sec": _RC_RISKY_COOLDOWN_SEC,
+        "remote_control_normal_cooldown_sec": _RC_NORMAL_COOLDOWN_SEC,
+        "remote_control_cooldown_sec": _RC_RISKY_COOLDOWN_SEC,
         "remote_control_daily_used": rc_daily_used,
         "remote_control_daily_limit": _REMOTE_CONTROL_DAILY_LIMIT,
         "manual_cooldown_sec": cooldown_sec,
@@ -739,24 +764,49 @@ async def claim_aftersale_coupons(
 @router.post("/vehicle/snapshot")
 async def fetch_vehicle_snapshot(
     request: Request,
+    req: VehicleSnapshotRequest | None = Body(default=None),
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
-    """只读抓取领克车辆档案、账户扩展参数与可选 GRIC 完整实时车况（用户 X25519 公钥封存，管理员不可见）。"""
+    """只读抓取领克车辆档案与 GRIC 实时车况；支持 mode='fast'|'full'，采用连续 3 次刷新触发 5s 冷却策略。"""
     st = request.app.state
     account_id = str(account["id"])
     _ensure_active_lynkco_account(account, action_label="抓取车辆参数")
-    _enforce_manual_cooldown(
-        st,
-        action="vehicle_check",
-        account_id=account_id,
-        message="车辆参数查询冷却中",
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed, retry_after, burst_used = st.limiter.check_burst_cooldown(
+        f"veh_refresh_burst:{account_id}",
+        burst_limit=_VEHICLE_REFRESH_BURST_LIMIT,
+        burst_window_sec=_VEHICLE_REFRESH_BURST_WINDOW_SEC,
+        cooldown_sec=_VEHICLE_REFRESH_COOLDOWN_SEC,
+        now_ts=now_ts,
     )
-    res = await st.executor.run_vehicle_snapshot(account_id)
+    if not allowed:
+        raise ServiceError(
+            429,
+            "manual_cooldown",
+            f"连续刷新次数已达 {_VEHICLE_REFRESH_BURST_LIMIT} 次，请在 {retry_after} 秒后再试",
+            detail={
+                "retry_after": retry_after,
+                "action": "vehicle_check",
+                "burst_used": burst_used,
+                "burst_limit": _VEHICLE_REFRESH_BURST_LIMIT,
+                "cooldown_sec": _VEHICLE_REFRESH_COOLDOWN_SEC,
+                "server_now_ts": int(now_ts),
+            },
+        )
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    req_mode = req.mode if req is not None else "full"
+    res = await st.executor.run_vehicle_snapshot(
+        account_id,
+        mode=req_mode,
+        vault_priv_raw=vault_priv_raw,
+    )
     cds = _build_cooldowns(st, account_id)
     res["cooldown"] = {
         "action": "vehicle_check",
-        "cooldown_sec": cds["manual_cooldown_sec"],
+        "cooldown_sec": _VEHICLE_REFRESH_COOLDOWN_SEC,
         "retry_after_sec": cds["vehicle_check_retry_after"],
+        "burst_used": cds["vehicle_check_burst_used"],
+        "burst_limit": _VEHICLE_REFRESH_BURST_LIMIT,
         "server_now_ts": cds["server_now_ts"],
     }
     return res
@@ -954,10 +1004,17 @@ async def execute_remote_control(
         )
 
     now_ts = float(now_shanghai(st.clock).timestamp())
+    is_risky_action = req.action in _RC_RISKY_ACTIONS
+    action_cd_sec = _RC_RISKY_COOLDOWN_SEC if is_risky_action else _RC_NORMAL_COOLDOWN_SEC
+    cd_bucket = (
+        f"manual_cd:rc_risky:{account_id}"
+        if is_risky_action
+        else f"manual_cd:rc_normal:{account_id}"
+    )
     allowed_cd, cd_retry = st.limiter.check_and_hit(
-        f"manual_cd:remote_control:{account_id}",
+        cd_bucket,
         limit=1,
-        window_sec=_REMOTE_CONTROL_COOLDOWN_SEC,
+        window_sec=action_cd_sec,
         now_ts=now_ts,
     )
     if not allowed_cd:
@@ -968,7 +1025,8 @@ async def execute_remote_control(
             detail={
                 "retry_after": cd_retry,
                 "action": "remote_control",
-                "cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
+                "risk_tier": "risky" if is_risky_action else "normal",
+                "cooldown_sec": action_cd_sec,
                 "server_now_ts": int(now_ts),
             },
         )
@@ -1003,8 +1061,13 @@ async def execute_remote_control(
     cds = _build_cooldowns(st, account_id)
     res["cooldown"] = {
         "action": "remote_control",
-        "cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
-        "retry_after_sec": cds["remote_control_retry_after"],
+        "risk_tier": "risky" if is_risky_action else "normal",
+        "cooldown_sec": action_cd_sec,
+        "retry_after_sec": (
+            cds["remote_control_risky_retry_after"]
+            if is_risky_action
+            else cds["remote_control_normal_retry_after"]
+        ),
         "daily_used": cds["remote_control_daily_used"],
         "daily_limit": _REMOTE_CONTROL_DAILY_LIMIT,
         "server_now_ts": cds["server_now_ts"],
@@ -1346,3 +1409,109 @@ def user_webauthn_delete_credential(
     if not deleted:
         raise ServiceError(404, "webauthn_credential_not_found", "通行密钥不存在或已移除")
     return {"ok": True, "id": credential_id}
+
+
+@router.post("/vehicle/charge/valley")
+async def query_vehicle_valley_charge(
+    request: Request,
+    req: VehicleValleyChargeRequest | None = Body(default=None),
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """查询车辆所在地峰谷电价最优波谷充电时段（一键峰谷）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _ensure_active_lynkco_account(account, action_label="查询一键峰谷电价")
+    if not st.secrets_svc.get_status().get("has_gric_secret"):
+        raise ServiceError(
+            503,
+            "gric_not_configured",
+            "服务端尚未配置 gricSecret，无法查询波谷充电时段",
+        )
+    body = req if req is not None else VehicleValleyChargeRequest()
+    return await st.executor.run_vehicle_valley_charge(
+        account_id,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        month=body.month,
+        coord_type=body.coord_type,
+    )
+
+
+@router.post("/vehicle/charge/booking")
+async def save_vehicle_booking_charge(
+    req: VehicleBookingChargeRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """设置原车预约充电（v2 ZAZ 优先，自动降级 v1 setChargingPlan；复用车控门禁与 1s 非风险冷却）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _require_remote_control_gates(
+        st,
+        account,
+        action_label="设置预约充电",
+        confirm_ack=req.confirm_ack,
+    )
+    _ensure_active_lynkco_account(account, action_label="设置预约充电")
+    if not st.secrets_svc.get_status().get("has_gric_secret"):
+        raise ServiceError(
+            503,
+            "gric_not_configured",
+            "服务端尚未配置 gricSecret，无法设置预约充电",
+        )
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed_cd, cd_retry = st.limiter.check_and_hit(
+        f"manual_cd:rc_normal:{account_id}",
+        limit=1,
+        window_sec=_RC_NORMAL_COOLDOWN_SEC,
+        now_ts=now_ts,
+    )
+    if not allowed_cd:
+        raise ServiceError(
+            429,
+            "remote_control_rate_limited",
+            f"操作过于频繁，请在 {cd_retry} 秒后再试",
+            detail={"retry_after": cd_retry, "cooldown_sec": _RC_NORMAL_COOLDOWN_SEC, "server_now_ts": int(now_ts)},
+        )
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    return await st.executor.run_vehicle_booking_charge(
+        account_id,
+        enabled=req.enabled,
+        start_time=req.start_time,
+        end_time=req.end_time,
+        priority_to_soc=req.priority_to_soc,
+        repeat=req.repeat,
+        group_id=req.group_id,
+        vault_priv_raw=vault_priv_raw,
+    )
+
+
+@router.post("/mobile-pair/create")
+def create_user_mobile_pair(
+    req: AccountMobilePairCreateRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """
+    用户前端生成「仅同步密钥（单机版使用 · CCPAIR1. / ccpair://v1）」二维码：
+    - 公开模式（public）严禁携带站方 system_secrets（use_server_secrets=True 返回 403），仅允许用户自填；
+    - 自部署模式（self_hosted）允许一键带入服务端已配置密钥并支持用户字段覆盖。
+    """
+    st = request.app.state
+    allow_server_secrets = st.config.run_mode == "self_hosted"
+    base_url = req.server_base_url or resolve_suggested_mobile_link_base_url(request, st)
+    try:
+        return st.mobile_pair_svc.create_user_pairing(
+            req.mode,
+            custom_secrets=req.secrets,
+            raw_json=req.raw_json,
+            use_server_secrets=req.use_server_secrets,
+            allow_server_secrets=allow_server_secrets,
+            include_gric_secret=req.include_gric_secret,
+            include_app_secrets=req.include_app_secrets,
+            server_base_url=base_url,
+        )
+    except PermissionError as exc:
+        raise ServiceError(403, "server_secrets_export_forbidden", redact_text(str(exc))) from None
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_mobile_pair_request", redact_text(str(exc))) from None

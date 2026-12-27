@@ -25,6 +25,19 @@ enum class ExecutionMode {
 }
 
 @Serializable
+enum class ScheduleWindowMode(
+    val label: String,
+    val rangeText: String,
+    val startMinute: Int,
+    val endMinute: Int
+) {
+    FIXED("固定精确时刻", "每日准点", -1, -1),
+    EARLY_MORNING("早间错峰", "06:30–08:30", 390, 510),
+    MORNING("上午错峰", "08:30–10:30", 510, 630),
+    NOON("午间错峰", "11:30–13:30", 690, 810)
+}
+
+@Serializable
 enum class UnlockMode {
     ABORT,
     SWIPE,
@@ -81,6 +94,8 @@ data class AppConfig(
     val scheduleEnabled: Boolean = true,
     val scheduleHour: Int = 6,
     val scheduleMinute: Int = 30,
+    val scheduleWindowMode: ScheduleWindowMode = ScheduleWindowMode.FIXED,
+    val nextDynamicTriggerMinuteOfDay: Int? = null,
     val keepAliveEnabled: Boolean = false,
     val retryOnceOnTransientError: Boolean = true,
     val retryDelayMinutes: Int = 30,

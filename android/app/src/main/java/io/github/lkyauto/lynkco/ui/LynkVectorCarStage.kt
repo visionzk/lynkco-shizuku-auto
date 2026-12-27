@@ -156,21 +156,10 @@ fun LynkVectorCarStage(
     } == true
     val isCharging = vehicleStatus?.charging?.isCharging == true && !isDriving
 
-    // Local interactive door preview overrides, reset whenever telemetry snapshot refreshes or car drives/locks
-    val doorOverrides = remember(vehicleStatus?.updatedAt, isDriving, security?.centralLocked) {
-        mutableStateMapOf<LynkDoorPosition, Boolean>()
-    }
-
+    // Doors and mirrors STRICTLY reflect real vehicle telemetry state (no local tap-to-toggle overrides)
     fun isDoorOpen(pos: LynkDoorPosition): Boolean {
         if (isDriving) return false
-        return doorOverrides[pos] ?: isVehicleDoorOpen(security, pos)
-    }
-
-    fun handleDoorTap(pos: LynkDoorPosition) {
-        if (isDriving) return
-        val next = !isDoorOpen(pos)
-        doorOverrides[pos] = next
-        onDoorToggle(pos)
+        return isVehicleDoorOpen(security, pos)
     }
 
     val doorAnimSpec = tween<Float>(
@@ -619,8 +608,8 @@ fun LynkVectorCarStage(
                             isCharging = isCharging,
                             chargeShimmerPhase = if (isCharging && !reducedMotion) chargeShimmerPhase else 0f,
                             chargePulseCycle = if (isCharging && !reducedMotion) chargePulseCycle else 0.5f,
-                            interactiveEnabled = sideInteractive && !isDriving,
-                            onDoorTap = { pos -> handleDoorTap(pos) }
+                            interactiveEnabled = false,
+                            onDoorTap = {}
                         )
                     }
                 }
@@ -659,18 +648,18 @@ fun LynkVectorCarStage(
                         frProgress = frProgress,
                         rlProgress = rlProgress,
                         rrProgress = rrProgress,
-                        interactiveEnabled = overheadInteractive && !isDriving,
-                        onDoorTap = { pos -> handleDoorTap(pos) }
+                        interactiveEnabled = false,
+                        onDoorTap = {}
                     )
 
-                    if (!isDriving && overheadInteractive) {
+                    if (!isDriving && overheadInteractive && anyDoorOpen) {
                         OverheadDoorQuickBar(
                             flOpen = flProgress > 0.5f,
                             frOpen = frProgress > 0.5f,
                             rlOpen = rlProgress > 0.5f,
                             rrOpen = rrProgress > 0.5f,
                             colors = colors,
-                            onDoorTap = { pos -> handleDoorTap(pos) }
+                            onDoorTap = {}
                         )
                     }
 
@@ -1423,7 +1412,6 @@ private fun OverheadDoorQuickBar(
                     .clip(CircleShape)
                     .background(bg)
                     .border(0.75.dp, border, CircleShape)
-                    .clickable(role = Role.Button) { onDoorTap(pos) }
                     .padding(horizontal = 9.dp, vertical = 3.dp)
             ) {
                 Text(

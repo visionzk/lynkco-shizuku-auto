@@ -93,6 +93,10 @@ class RemoteControlController(
 
     @Volatile
     private var lastManualControlAtMs: Long = 0L
+    @Volatile
+    private var lastRiskyControlAtMs: Long = 0L
+    @Volatile
+    private var lastNormalControlAtMs: Long = 0L
     private val dailyManualCounts = linkedMapOf<String, Int>()
 
     fun resetCloudDisclaimerState() {
@@ -328,7 +332,7 @@ class RemoteControlController(
             return failLocal(e.message ?: "参数校验失败")
         }
 
-        val cooldownRem = computeCooldownRemainingSec(nowMs)
+        val cooldownRem = computeCooldownRemainingSec(nowMs, action)
         if (cooldownRem > 0) {
             return failLocal("操作过于频繁，请在 ${cooldownRem} 秒后再试")
         }
@@ -351,11 +355,17 @@ class RemoteControlController(
             lynkcoAppsecret = config.lynkcoAppsecret,
             vehicle = selectedVehicle,
             pollResult = true,
-            pollAttempts = 3,
-            pollIntervalMs = 2_000L
+            pollAttempts = 5,
+            pollIntervalMs = 800L
         )
 
-        lastManualControlAtMs = clock.instant().toEpochMilli()
+        val doneMs = clock.instant().toEpochMilli()
+        lastManualControlAtMs = doneMs
+        if (isRiskyAction(action)) {
+            lastRiskyControlAtMs = doneMs
+        } else {
+            lastNormalControlAtMs = doneMs
+        }
         val nextUsed = currentUsed + 1
         dailyManualCounts[todayStr] = nextUsed
 
@@ -808,10 +818,71 @@ class RemoteControlController(
         return runResult
     }
 
+    suspend fun queryValleyCharge(
+        latitude: Double,
+        longitude: Double,
+        month: Int,
+        coordType: Int = 1
+    ): ValleyChargeResult {
+        val config = configStore.load()
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            return ValleyChargeResult(ok = false, message = "当前处于云端联动模式，请经云端代理查询峰谷时段")
+        }
+        if (config.gricSecret.isBlank()) {
+            return ValleyChargeResult(ok = false, message = "未配置 GRIC 车联密钥（gricSecret）")
+        }
+        val selectedVehicle = currentCachedVehicle(vehicleCacheStore.load())
+        return gricApiClient.queryValleyCharge(
+            gricSecret = config.gricSecret,
+            lynkcoAppsecret = config.lynkcoAppsecret,
+            vehicle = selectedVehicle,
+            latitude = latitude,
+            longitude = longitude,
+            month = month,
+            coordType = coordType
+        )
+    }
+
+    suspend fun setBookingCharge(bookingConfig: BookingChargeConfig): BookingChargeResult {
+        val config = configStore.load()
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            return BookingChargeResult(ok = false, message = "当前处于云端联动模式，请经云端代理设置预约充电")
+        }
+        if (config.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION) {
+            return BookingChargeResult(ok = false, message = "请先完成远程车控免责条款确认")
+        }
+        if (!config.remoteControlEnabledByUser) {
+            return BookingChargeResult(ok = false, message = "远程车控开关已关闭，请先开启")
+        }
+        if (config.gricSecret.isBlank()) {
+            return BookingChargeResult(ok = false, message = "未配置 GRIC 车联密钥（gricSecret）")
+        }
+        val selectedVehicle = currentCachedVehicle(vehicleCacheStore.load())
+        val res = gricApiClient.setBookingCharge(
+            gricSecret = config.gricSecret,
+            lynkcoAppsecret = config.lynkcoAppsecret,
+            vehicle = selectedVehicle,
+            config = bookingConfig
+        )
+        lastNormalControlAtMs = clock.instant().toEpochMilli()
+        return res
+    }
+
     companion object {
-        const val MANUAL_COOLDOWN_MS = 10_000L
+        const val RISKY_COOLDOWN_MS = 3_000L
+        const val NORMAL_COOLDOWN_MS = 1_000L
+        const val MANUAL_COOLDOWN_MS = RISKY_COOLDOWN_MS
         const val MAX_DAILY_MANUAL_CONTROLS = 30
         const val CLOUD_DISCLAIMER_WAIT_SEC = 50
+
+        val RISKY_ACTIONS: Set<String> = setOf(
+            "unlock_doors",
+            "unlock_trunk",
+            "open_windows",
+            "vent_windows"
+        )
+
+        fun isRiskyAction(action: String): Boolean = action.trim().lowercase() in RISKY_ACTIONS
 
         fun buildDepartureComfortActions(plan: DeparturePlanConfig): List<PlannedComfortAction> {
             val dur = plan.durationMin.coerceIn(5, 30)
@@ -1088,12 +1159,22 @@ class RemoteControlController(
         }
     }
 
-    private fun computeCooldownRemainingSec(nowMs: Long = clock.instant().toEpochMilli()): Int {
-        val last = lastManualControlAtMs
-        if (last <= 0L) return 0
-        val elapsed = nowMs - last
-        if (elapsed >= MANUAL_COOLDOWN_MS || elapsed < 0L) return 0
-        return ((MANUAL_COOLDOWN_MS - elapsed + 999L) / 1_000L).toInt()
+    private fun computeCooldownRemainingSec(
+        nowMs: Long = clock.instant().toEpochMilli(),
+        action: String? = null
+    ): Int {
+        if (action != null) {
+            val risky = isRiskyAction(action)
+            val cdMs = if (risky) RISKY_COOLDOWN_MS else NORMAL_COOLDOWN_MS
+            val last = if (risky) lastRiskyControlAtMs else lastNormalControlAtMs
+            if (last <= 0L) return 0
+            val elapsed = nowMs - last
+            if (elapsed >= cdMs || elapsed < 0L) return 0
+            return ((cdMs - elapsed + 999L) / 1_000L).toInt()
+        }
+        val riskyRem = computeCooldownRemainingSec(nowMs, "unlock_doors")
+        val normalRem = computeCooldownRemainingSec(nowMs, "lock_doors")
+        return maxOf(riskyRem, normalRem)
     }
 
     private fun currentCachedVehicle(cache: VehicleCacheData): GricVehicleSummary? {

@@ -74,7 +74,9 @@ class LynkCoApp : Application() {
         AutomationServiceHooks.onAlarmStartedReschedule = {
             val cfg = c.configStore.load()
             if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg) && cfg.scheduleEnabled) {
-                c.alarmScheduler.scheduleNextDaily(cfg)
+                c.alarmScheduler.scheduleNextDaily(cfg) { assignedMin ->
+                    c.configStore.update { it.copy(nextDynamicTriggerMinuteOfDay = assignedMin) }
+                }
             }
         }
         AutomationServiceHooks.onTransientFailureRetry = { _, _, _ ->
@@ -87,13 +89,15 @@ class LynkCoApp : Application() {
             val cfg = c.configStore.load()
             val allowed = LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)
             val summary = if (allowed && cfg.scheduleEnabled) {
+                val (effH, effM) = DailyAlarmScheduler.resolveEffectiveHourMinute(cfg)
                 val triggerAt = DailyAlarmScheduler.computeNextTriggerMillis(
-                    cfg.scheduleHour,
-                    cfg.scheduleMinute,
+                    effH,
+                    effM,
                     ZonedDateTime.now()
                 )
                 val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
-                "下次定时：${dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))}（防杀后台已开启）"
+                val modeTag = if (DailyAlarmScheduler.isDynamicScheduleEffective(cfg)) "动态错峰" else "防杀后台已开启"
+                "下次定时：${dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))}（$modeTag）"
             } else {
                 "每日定时未开启（仅保持后台常驻）"
             }
@@ -104,7 +108,9 @@ class LynkCoApp : Application() {
             val st = c.protocolStateStore.load()
             if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
                 if (cfg.scheduleEnabled) {
-                    c.alarmScheduler.scheduleNextDaily(cfg)
+                    c.alarmScheduler.scheduleNextDaily(cfg) { assignedMin ->
+                        c.configStore.update { it.copy(nextDynamicTriggerMinuteOfDay = assignedMin) }
+                    }
                 }
                 c.couponAlarmScheduler.scheduleNext(cfg, st)
                 c.departureAlarmScheduler.scheduleNext(cfg.departurePlan)
@@ -134,7 +140,9 @@ class LynkCoApp : Application() {
                 AutomationForegroundService.syncKeepAlive(this@LynkCoApp, false)
             } else if (LegalConsentCoordinator.shouldAutoArmOnAppLaunch(cfg)) {
                 if (cfg.scheduleEnabled) {
-                    c.alarmScheduler.scheduleNextDaily(cfg)
+                    c.alarmScheduler.scheduleNextDaily(cfg) { assignedMin ->
+                        c.configStore.update { it.copy(nextDynamicTriggerMinuteOfDay = assignedMin) }
+                    }
                 }
                 c.couponAlarmScheduler.scheduleNext(cfg, st)
                 c.departureAlarmScheduler.scheduleNext(cfg.departurePlan)

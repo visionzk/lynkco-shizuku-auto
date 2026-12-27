@@ -71,6 +71,7 @@ import io.github.lkyauto.lynkco.state.BarkMethod
 import io.github.lkyauto.lynkco.state.BouncerTrigger
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.ExecutionMode
+import io.github.lkyauto.lynkco.state.ScheduleWindowMode
 import io.github.lkyauto.lynkco.state.ShareMode
 import io.github.lkyauto.lynkco.state.UnlockMode
 import io.github.lkyauto.lynkco.state.resolveEffectiveFeatures
@@ -1890,6 +1891,59 @@ private fun StandaloneScheduleSection(
             checked = cfg.scheduleEnabled,
             onCheckedChange = { v -> viewModel.updateConfig { it.copy(scheduleEnabled = v) } }
         )
+        if (cfg.executionMode == ExecutionMode.PROTOCOL_API) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "签到时间模式（仅 Token 协议模式支持动态错峰）",
+                    color = colors.ink,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                ScheduleWindowMode.entries.forEach { mode ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.applyScheduleWindowMode(mode) }
+                    ) {
+                        RadioButton(
+                            selected = cfg.scheduleWindowMode == mode,
+                            onClick = { viewModel.applyScheduleWindowMode(mode) }
+                        )
+                        Text(
+                            text = if (mode == ScheduleWindowMode.FIXED) {
+                                "${mode.label}（${mode.rangeText}）"
+                            } else {
+                                "${mode.label}（${mode.rangeText} 每日随机）"
+                            },
+                            color = colors.text,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                if (cfg.scheduleWindowMode != ScheduleWindowMode.FIXED) {
+                    val effMin = cfg.nextDynamicTriggerMinuteOfDay
+                    val effStr = if (effMin != null && effMin in 0..1439) {
+                        "${(effMin / 60).toString().padStart(2, '0')}:${(effMin % 60).toString().padStart(2, '0')}"
+                    } else {
+                        "待分配"
+                    }
+                    Text(
+                        text = "动态错峰（窗内每日随机）· 下次预计 $effStr",
+                        color = colors.muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+            HorizontalDivider(thickness = 1.dp, color = colors.line)
+        } else {
+            Text(
+                text = "动态随机时间仅支持 Token 协议模式",
+                color = colors.subtle,
+                fontSize = 11.sp
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = draft.hourStr,

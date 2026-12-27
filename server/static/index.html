@@ -620,9 +620,10 @@
 
         <div class="action-deck" style="margin-block-end: 0.85rem;">
           <button type="button" id="btn-vehicle-refresh" class="btn-cooldown">
-            <span class="btn-label">抓取完整车辆与账户参数</span>
+            <span class="btn-label">极速刷新实时车况</span>
             <span id="cd-badge-vehicle-check" class="cd-badge" hidden>00:00</span>
           </button>
+          <button type="button" id="btn-vehicle-refresh-full" class="btn-sm btn-ghost">完整档案体检</button>
         </div>
 
         <!-- 车辆模块子标签页 -->
@@ -708,19 +709,90 @@
         <div id="panel-veh-charge" role="tabpanel" aria-labelledby="tab-veh-charge" hidden>
           <div class="veh-panel-inner">
             <div id="vehicle-charge-ext-wrap" class="vehicle-content-wrap" style="margin-block-start: 0;"></div>
-            <hr class="veh-divider">
-            <div class="card-head" style="margin-block-end: 0.65rem;">
-              <div class="btn-row">
-                <button type="button" id="btn-load-charging-records" class="btn-primary btn-sm">查询历史充电记录</button>
-                <span id="charge-page-info" class="hint mono tnum">第 1 页</span>
+
+            <!-- 充电管理控制面板（启停充电 / 健康充电 / 目标 SOC / 预约充电 / 一键峰谷） -->
+            <section id="charge-manage-card" class="card-elevated" style="margin-block-start: 0.85rem;" aria-label="充电管理">
+              <div class="card-head" style="margin-block-end: 0.55rem;">
+                <h4 style="margin: 0; font-size: 0.96rem;">充电管理</h4>
+                <span id="chg-mgr-status-pill" class="pill">--</span>
+              </div>
+              <p id="chg-mgr-summary" class="hint" style="margin: 0 0 0.7rem;">请先刷新车况以读取插枪状态、预约时段与目标电量上限。执行控制需先在「远程车控」完成免责同意并开启车控开关。</p>
+
+              <div class="btn-row" style="margin-block-end: 0.8rem; flex-wrap: wrap;">
+                <button type="button" id="btn-chg-start" class="btn-primary btn-sm">立即开始充电</button>
+                <button type="button" id="btn-chg-stop" class="btn-sm">停止充电</button>
+                <button type="button" id="btn-chg-health-on" class="btn-sm btn-ghost">开启健康充电</button>
+                <button type="button" id="btn-chg-health-off" class="btn-sm btn-ghost">关闭健康充电</button>
+              </div>
+
+              <div class="field" style="margin-block-end: 0.85rem;">
+                <div class="card-head" style="margin-block-end: 0.25rem;">
+                  <label for="chg-target-soc-range" style="margin: 0;">目标充电电量上限（SOC）</label>
+                  <strong id="chg-target-soc-label" class="mono tnum">90%</strong>
+                </div>
+                <input type="range" id="chg-target-soc-range" min="50" max="100" step="5" value="90" style="width: 100%;">
+                <div class="btn-row" style="margin-block-start: 0.4rem; flex-wrap: wrap;">
+                  <button type="button" class="filter-pill chg-soc-preset" data-soc="80">80%</button>
+                  <button type="button" class="filter-pill chg-soc-preset" data-soc="90">90%</button>
+                  <button type="button" class="filter-pill chg-soc-preset" data-soc="100">100%</button>
+                  <button type="button" id="btn-chg-set-soc" class="btn-sm btn-primary">下发目标上限</button>
+                </div>
+              </div>
+
+              <hr class="veh-divider">
+
+              <div class="card-head" style="margin-block-end: 0.5rem;">
+                <strong style="font-size: 0.92rem;">预约充电与一键峰谷</strong>
+                <button type="button" id="btn-chg-query-valley" class="btn-sm">一键查询当地峰谷时段</button>
+              </div>
+              <p id="chg-valley-hint" class="hint" style="margin: 0 0 0.55rem;" hidden></p>
+
+              <div class="grid-2" style="margin-block-end: 0.6rem;">
+                <div class="field" style="margin-block-end: 0;">
+                  <label for="chg-book-start">开始时间（HH:MM）</label>
+                  <input type="text" id="chg-book-start" maxlength="5" pattern="([01]\d|2[0-3]):[0-5]\d" value="22:00" placeholder="22:00">
+                </div>
+                <div class="field" style="margin-block-end: 0;">
+                  <label for="chg-book-end">结束时间（HH:MM）</label>
+                  <input type="text" id="chg-book-end" maxlength="5" pattern="([01]\d|2[0-3]):[0-5]\d" value="08:00" placeholder="08:00">
+                </div>
+              </div>
+              <div class="btn-row" style="gap: 1rem; margin-block-end: 0.65rem; flex-wrap: wrap;">
+                <label class="check-row" style="margin: 0;">
+                  <input type="checkbox" id="chg-book-enabled" checked>
+                  <span>启用预约充电</span>
+                </label>
+                <label class="check-row" style="margin: 0;">
+                  <input type="checkbox" id="chg-book-repeat" checked>
+                  <span>每日重复</span>
+                </label>
+                <label class="check-row" style="margin: 0;">
+                  <input type="checkbox" id="chg-book-priority-soc">
+                  <span>优先充至目标电量</span>
+                </label>
               </div>
               <div class="btn-row">
-                <button type="button" id="btn-charge-prev" class="btn-sm btn-ghost" disabled>上一页</button>
-                <button type="button" id="btn-charge-next" class="btn-sm btn-ghost" disabled>下一页</button>
+                <button type="button" id="btn-chg-book-save" class="btn-primary btn-sm">保存并下发预约充电</button>
+                <button type="button" id="btn-chg-valley-apply" class="btn-sm btn-ghost" hidden>一键填入并启用峰谷时段</button>
               </div>
+            </section>
+
+            <!-- 历史充电记录暂时隐藏（底层 API 与解析代码保留） -->
+            <div id="chg-records-hidden-section" hidden>
+              <hr class="veh-divider">
+              <div class="card-head" style="margin-block-end: 0.65rem;">
+                <div class="btn-row">
+                  <button type="button" id="btn-load-charging-records" class="btn-primary btn-sm">查询历史充电记录</button>
+                  <span id="charge-page-info" class="hint mono tnum">第 1 页</span>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="btn-charge-prev" class="btn-sm btn-ghost" disabled>上一页</button>
+                  <button type="button" id="btn-charge-next" class="btn-sm btn-ghost" disabled>下一页</button>
+                </div>
+              </div>
+              <p id="charge-status-hint" class="hint" style="margin: 0 0 0.65rem;">点击「查询历史充电记录」拉取过往充电账单与电量明细。</p>
+              <div id="charge-records-wrap" class="ext-list"></div>
             </div>
-            <p id="charge-status-hint" class="hint" style="margin: 0 0 0.65rem;">点击「查询历史充电记录」拉取过往充电账单与电量明细。</p>
-            <div id="charge-records-wrap" class="ext-list"></div>
           </div>
         </div>
 
@@ -1464,6 +1536,87 @@
             </div>
             <div id="user-passkeys-list" class="passkey-list">
               <p class="hint" style="margin: 0;">尚未绑定通行密钥。</p>
+            </div>
+          </div>
+
+          <!-- 仅同步密钥（单机版使用 · CCPAIR1.） -->
+          <div id="user-mobile-pair-card" class="card-elevated" style="margin-block-end: 1rem;">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
+              <h3 style="font-size: 1rem; margin: 0;">仅同步密钥（单机版使用 · CCPAIR1.）</h3>
+              <span class="pill">仅同步密钥</span>
+            </div>
+            <p id="user-pair-desc" class="hint" style="margin: 0 0 0.65rem;">
+              供 Android <strong>单机离线模式</strong> 扫码同步您自己的 GRIC / 应用签名密钥（与上方「扫码绑定手机 cclink://v1 零顶号联动」彼此独立，不包含账号 Token）。
+            </p>
+            <div id="user-pair-server-wrap" class="btn-row" style="gap: 1rem; margin-block-end: 0.6rem; flex-wrap: wrap;" hidden>
+              <label class="check-row" style="margin: 0;">
+                <input type="checkbox" id="user-pair-use-server">
+                <span>一键带入服务端已配置密钥（仅自部署模式可用）</span>
+              </label>
+              <label class="check-row" style="margin: 0;">
+                <input type="checkbox" id="user-pair-inc-gric" checked>
+                <span>包含 GRIC 密钥</span>
+              </label>
+              <label class="check-row" style="margin: 0;">
+                <input type="checkbox" id="user-pair-inc-app" checked>
+                <span>包含应用签名密钥</span>
+              </label>
+            </div>
+            <details class="panel-details" style="margin-block-end: 0.65rem;" open>
+              <summary><span>填写 / 粘贴单机版密钥（覆盖服务端同名字段）</span></summary>
+              <div class="field" style="margin-block-start: 0.5rem;">
+                <label for="user-pair-raw-json">完整密钥 JSON（可选）</label>
+                <textarea id="user-pair-raw-json" rows="2" placeholder='{"gricSecret": "...", "lynkcoAppsecret": "...", "nativeAppKey": "..."}' autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="user-pair-gric-secret">gricSecret</label>
+                  <input type="password" id="user-pair-gric-secret" autocomplete="off" placeholder="留空不修改">
+                </div>
+                <div class="field">
+                  <label for="user-pair-lynkco-appsecret">lynkcoAppsecret</label>
+                  <input type="password" id="user-pair-lynkco-appsecret" autocomplete="off" placeholder="留空不修改">
+                </div>
+                <div class="field">
+                  <label for="user-pair-native-key">nativeAppKey</label>
+                  <input type="text" id="user-pair-native-key" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空不修改">
+                </div>
+                <div class="field">
+                  <label for="user-pair-native-secret">nativeAppSecret</label>
+                  <input type="password" id="user-pair-native-secret" autocomplete="off" placeholder="留空不修改">
+                </div>
+                <div class="field">
+                  <label for="user-pair-native-code">nativeAppCode</label>
+                  <input type="password" id="user-pair-native-code" autocomplete="off" placeholder="留空不修改">
+                </div>
+                <div class="field">
+                  <label for="user-pair-login-code">loginAppCode</label>
+                  <input type="password" id="user-pair-login-code" autocomplete="off" placeholder="留空不修改">
+                </div>
+              </div>
+            </details>
+            <div class="btn-row" style="margin-block-end: 0.6rem; flex-wrap: wrap;">
+              <button type="button" id="btn-user-pair-offline" class="btn-primary btn-sm">生成离线加密二维码（CCPAIR1.）</button>
+              <button type="button" id="btn-user-pair-online" class="btn-sm">生成在线免输码二维码（HTTPS）</button>
+            </div>
+            <p id="user-pair-hint" class="hint" style="margin: 0 0 0.55rem;" hidden></p>
+            <div id="user-pair-result" class="qr-link-grid" style="margin-block-start: 0.5rem;" hidden>
+              <img id="user-pair-qr" class="qr-link-img" alt="单机版密钥同步二维码" width="196" height="196">
+              <div class="qr-link-meta">
+                <div id="user-pair-pin-wrap" style="margin-block-end: 0.55rem;" hidden>
+                  <div class="hint" style="margin-block-end: 0.2rem;">6 位独立解锁配对码（请勿与二维码同截图外传）</div>
+                  <strong id="user-pair-pin" class="mono" style="font-size: 1.5rem; letter-spacing: 0.18em;"></strong>
+                </div>
+                <p id="user-pair-meta" class="hint" style="margin: 0 0 0.45rem;"></p>
+                <div class="field" style="margin-block-end: 0.45rem;">
+                  <label for="user-pair-token-out">配对令牌（CCPAIR1. / ccpair://v1）</label>
+                  <div class="copy-inline-row">
+                    <input type="text" id="user-pair-token-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                    <button type="button" id="btn-copy-user-pair" class="btn-sm btn-ghost">复制</button>
+                  </div>
+                </div>
+                <button type="button" id="btn-user-pair-clear" class="btn-sm btn-ghost">清除显示</button>
+              </div>
             </div>
           </div>
 

@@ -363,12 +363,16 @@ class TestVehicleServerIntegration(unittest.TestCase):
         for leak in (fake_jwt, "AC_SECRET_001", gric_val):
             self.assertNotIn(leak, me_dumped)
 
-        # 冷却期内二次调用返回 429
+        # 连续 3 次刷新免单次间隔；第 4 次在冷却期内返回 429
+        r_b2 = client.post("/api/account/vehicle/snapshot", cookies=cookies, headers=csrf_hdr)
+        self.assertEqual(r_b2.status_code, 200, r_b2.text)
+        r_b3 = client.post("/api/account/vehicle/snapshot", cookies=cookies, headers=csrf_hdr)
+        self.assertEqual(r_b3.status_code, 200, r_b3.text)
         r_cd = client.post("/api/account/vehicle/snapshot", cookies=cookies, headers=csrf_hdr)
         self.assertEqual(r_cd.status_code, 429)
 
         # 冷却过期后再次调用复用数据库加密缓存的 JWT（不再 post get/token）
-        self.clock.advance(65)
+        self.clock.advance(6)
         r2 = client.post("/api/account/vehicle/snapshot", cookies=cookies, headers=csrf_hdr)
         self.assertEqual(r2.status_code, 200, r2.text)
         gric_token_calls2 = [c for c in http_sess.post.call_args_list if "/user/auth/get/token" in str(c.args[0])]

@@ -295,8 +295,55 @@ data class VehicleEnergyStatus(
 data class VehicleChargingStatus(
     val status: String? = null,
     val isCharging: Boolean? = null,
+    val isPluggedIn: Boolean? = null,
+    val isScheduledCharging: Boolean? = null,
+    val chargePhaseCode: String = "",
+    val chargeStatusLabel: String = "",
+    val chargerConnectionStatus: String? = null,
+    val dcConnectStatus: String? = null,
+    val chargeSts: String? = null,
+    val healthChargingActive: Boolean? = null,
+    val healthChargingSupported: Boolean? = null,
+    val targetSoc: Int? = null,
+    val scheduledStart: String = "",
+    val scheduledEnd: String = "",
     val powerKw: Double? = null,
     val timeToFullMin: Int? = null
+)
+
+@Serializable
+data class ValleyChargeResult(
+    val ok: Boolean = false,
+    val message: String = "",
+    val province: String = "",
+    val city: String = "",
+    val adcode: String = "",
+    val month: String = "",
+    val optimalTime: String = "",
+    val startTime: String = "",
+    val endTime: String = ""
+)
+
+@Serializable
+data class BookingChargeConfig(
+    val enabled: Boolean = true,
+    val startTime: String = "22:00",
+    val endTime: String = "08:00",
+    val priorityToSoc: Boolean = false,
+    val repeat: Boolean = true,
+    val groupId: Int = 1
+)
+
+@Serializable
+data class BookingChargeResult(
+    val ok: Boolean = false,
+    val message: String = "",
+    val protocolVersion: String = "",
+    val commandStatus: String = "",
+    val sessionId: String = "",
+    val enabled: Boolean = false,
+    val startTime: String = "",
+    val endTime: String = ""
 )
 
 @Serializable
@@ -385,6 +432,7 @@ data class VehiclePositionStatus(
     val longitude: Double? = null,
     val altitude: Double? = null,
     val direction: Double? = null,
+    val marsCoordinates: Boolean? = null,
     val updatedAt: String? = null
 )
 

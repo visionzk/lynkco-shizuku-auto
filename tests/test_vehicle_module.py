@@ -828,8 +828,11 @@ class TestVehicleModule(unittest.TestCase):
             "rapid_cool",
             "charge_start",
             "charge_stop",
+            "health_charge_start",
+            "health_charge_stop",
+            "charge_target_soc",
         }
-        self.assertEqual(len(actions), 20)
+        self.assertEqual(len(actions), 23)
         self.assertEqual({a["action"] for a in actions}, expected_names)
         for item in actions:
             for key in ("action", "label", "category", "risk_level", "confirm_warning", "params_schema"):
@@ -862,6 +865,9 @@ class TestVehicleModule(unittest.TestCase):
             "rapid_cool": (("ZAF", "S0"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "charge_start": (("RCS", "start"), ("RCS", "start"), vehicle.EP_GRIC_CHARGE_CONTROL),
             "charge_stop": (("RCS", "stop"), ("RCS", "stop"), vehicle.EP_GRIC_CHARGE_CONTROL),
+            "health_charge_start": (("RSM", "start"), ("RSM", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "health_charge_stop": (("RSM", "stop"), ("RSM", "stop"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "charge_target_soc": (("RCS", "start"), ("RCS", "start"), vehicle.EP_GRIC_CHARGE_CONTROL),
         }
 
         raw_vin = "L6T79999X9P777888"
@@ -3042,6 +3048,236 @@ class TestVehicleModule(unittest.TestCase):
         )
         self.assertFalse(res_auth["ok"])
         self.assertEqual(res_auth["error_kind"], "auth_invalid")
+
+    def test_charging_state_machine_fast_refresh_valley_booking_and_health_soc(self) -> None:
+        # 1. APK ElectricUtil charging / plug / scheduled / super / heating / completed / fault / discharging enums
+        plugged_idle = vehicle.parse_gric_vehicle_status(
+            {"vehicleStatus": {"electricVehicleStatus": {"statusOfChargerConnection": "2", "chargerState": "0", "isPluggedIn": True}}}
+        )
+        self.assertTrue(plugged_idle["charging"]["is_plugged_in"])
+        self.assertFalse(plugged_idle["charging"]["is_charging"])
+        self.assertEqual(plugged_idle["charging"]["charge_phase_code"], "plugged_idle")
+
+        sched_sts = vehicle.parse_gric_vehicle_status(
+            {"vehicleStatus": {"electricVehicleStatus": {"statusOfChargerConnection": "2", "chargeSts": "1", "chargerState": "0"}}}
+        )
+        self.assertTrue(sched_sts["charging"]["is_scheduled_charging"])
+        self.assertEqual(sched_sts["charging"]["charge_phase_code"], "scheduled")
+
+        sched_6 = vehicle.parse_gric_vehicle_status(
+            {"vehicleStatus": {"electricVehicleStatus": {"chargerState": "6"}}}
+        )
+        self.assertTrue(sched_6["charging"]["is_scheduled_charging"])
+        self.assertEqual(sched_6["charging"]["charge_phase_code"], "scheduled")
+
+        super_chg = vehicle.parse_gric_vehicle_status(
+            {"vehicleStatus": {"electricVehicleStatus": {"chargerState": "31", "chargePower": 72.5}}}
+        )
+        self.assertTrue(super_chg["charging"]["is_charging"])
+        self.assertEqual(super_chg["charging"]["charge_phase_code"], "super_charging")
+
+        self.assertEqual(
+            vehicle.parse_gric_vehicle_status({"vehicleStatus": {"electricVehicleStatus": {"chargerState": "5"}}})["charging"]["charge_phase_code"],
+            "heating",
+        )
+        self.assertEqual(
+            vehicle.parse_gric_vehicle_status({"vehicleStatus": {"electricVehicleStatus": {"chargerState": "3"}}})["charging"]["charge_phase_code"],
+            "completed",
+        )
+        self.assertEqual(
+            vehicle.parse_gric_vehicle_status({"vehicleStatus": {"electricVehicleStatus": {"chargerState": "14"}}})["charging"]["charge_phase_code"],
+            "fault",
+        )
+        self.assertEqual(
+            vehicle.parse_gric_vehicle_status({"vehicleStatus": {"electricVehicleStatus": {"chargerState": "8"}}})["charging"]["charge_phase_code"],
+            "discharging",
+        )
+
+        # mars_coordinates parsed on position when GPS not stripped
+        pos_parsed = vehicle.parse_gric_vehicle_status(
+            {"vehicleStatus": {"position": {"latitude": 30250000, "longitude": 120150000, "marsCoordinates": True}}}
+        )
+        self.assertIs(pos_parsed["position"]["mars_coordinates"], True)
+
+        # 2. enrich_charging_status_with_meta (soc/10 scaling + booking merge)
+        merged_vs = vehicle.enrich_charging_status_with_meta(
+            plugged_idle,
+            latest_soc_data={"data": {"soc": 850}},
+            booking_charge_data={
+                "data": {
+                    "bookingDetailSetting": {
+                        "settings": [{"id": 1, "startTime": "22:00", "endTime": "06:00", "sts": 1}]
+                    }
+                }
+            },
+        )
+        merged_meta = merged_vs["charging"]
+        self.assertEqual(merged_meta["target_soc"], 85)
+        self.assertEqual(merged_meta["scheduled_start"], "22:00")
+        self.assertEqual(merged_meta["scheduled_end"], "06:00")
+        self.assertTrue(merged_meta["is_scheduled_charging"])
+        self.assertEqual(merged_meta["charge_phase_code"], "scheduled")
+
+        # 3. health_charge_start/stop (RSM rsm=44) and charge_target_soc (RCS soc*10 + v1 fallback)
+        raw_vin = "L6T79999X9P777888"
+        future_exp = int(time.time()) + 86400 * 3
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        for action, exp_sid, exp_cmd, exp_ep, exp_kv, params in (
+            ("health_charge_start", "RSM", "start", vehicle.EP_GRIC_REMOTE_CONTROL, {"rsm": "44"}, {}),
+            ("health_charge_stop", "RSM", "stop", vehicle.EP_GRIC_REMOTE_CONTROL, {"rsm": "44"}, {}),
+            ("charge_target_soc", "RCS", "start", vehicle.EP_GRIC_CHARGE_CONTROL, {"soc": "800", "rcs.setting": "1", "altCurrent": "1"}, {"soc": 80}),
+        ):
+            captured = []
+            sess = MagicMock()
+
+            def _req(method, url, _ep=exp_ep, _cap=captured, **kwargs):
+                if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                    return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "tspPlatform": "2", "defaultCarFlag": True}]})
+                if url.endswith(_ep):
+                    _cap.append(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                    return _mock_resp({"code": "0", "data": {"sessionId": "SID_OK"}})
+                raise AssertionError(f"Unexpected: {method} {url}")
+
+            sess.request.side_effect = _req
+            res = vehicle.execute_gric_remote_control(
+                token=self.token,
+                device_id=self.device_id,
+                secrets=self.secrets,
+                gric_secret=self.gric_secret,
+                action=action,
+                params=params,
+                cached_gric_jwt=cached_jwt,
+                cached_gric_jwt_exp=future_exp,
+                poll_result=False,
+                session=sess,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(captured[0]["serviceId"], exp_sid)
+            self.assertEqual(captured[0]["command"], exp_cmd)
+            kv = {p["key"]: p["value"] for p in captured[0]["setting"]["serviceParameters"]}
+            for k, v in exp_kv.items():
+                self.assertEqual(kv.get(k), v)
+
+        # charge_target_soc v1 fallback
+        sess_fb = MagicMock()
+        fb_urls = []
+
+        def _req_fb(method, url, **kwargs):
+            fb_urls.append(url)
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "tspPlatform": "2", "defaultCarFlag": True}]})
+            if url.endswith(vehicle.EP_GRIC_CHARGE_CONTROL):
+                return _mock_resp({"code": "1000N001", "message": "not supported"})
+            if url.endswith(vehicle.EP_GRIC_CHARGE_SET_PLAN_V1):
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                self.assertEqual(body.get("bizType"), "1")
+                self.assertEqual(body.get("soc"), "850")
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_PLAN"}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_fb.request.side_effect = _req_fb
+        res_fb = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="charge_target_soc",
+            params={"soc": 85},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=sess_fb,
+        )
+        self.assertTrue(res_fb["ok"], res_fb)
+        self.assertTrue(any(vehicle.EP_GRIC_CHARGE_SET_PLAN_V1 in u for u in fb_urls))
+
+        # 4. fetch_vehicle_fast_status + merge_fast_status_into_snapshot
+        sess_fast = MagicMock()
+
+        def _req_fast(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "tspPlatform": "2", "defaultCarFlag": True}]})
+            if url.endswith(vehicle.EP_GRIC_VEHICLE_STATUS_LATEST):
+                return _mock_resp({"code": "0", "data": {"vehicleStatus": {"basicVehicleStatus": {"centralLockingStatus": "0"}, "electricVehicleStatus": {"chargerState": "31", "chargePower": 55.0}}}})
+            if url.endswith(vehicle.EP_GRIC_VEHICLE_STATUS_QRVS):
+                return _mock_resp({"code": "0", "data": {"chargerState": "31", "chargePower": 60.0}})
+            return _mock_resp({"code": "0", "data": {}})
+
+        sess_fast.request.side_effect = _req_fast
+        fast = vehicle.fetch_vehicle_fast_status(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess_fast,
+        )
+        self.assertTrue(fast["ok"], fast)
+        base_snap = {"vehicles": [{"vin": raw_vin}], "gric": {"status": "ok", "vehicle_status": {"security": {"central_locked": True}}, "extended": {}}}
+        merged_snap = vehicle.merge_fast_status_into_snapshot(base_snap, fast)
+        self.assertFalse(merged_snap["gric"]["vehicle_status"]["security"]["central_locked"])
+        self.assertEqual(merged_snap["gric"]["vehicle_status"]["charging"]["charge_phase_code"], "super_charging")
+
+        # 5. query_gric_valley_charge & set_gric_booking_charge (v2 + v1 fallback)
+        sess_vc = MagicMock()
+
+        def _req_vc(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "tspPlatform": "2", "defaultCarFlag": True}]})
+            if url.endswith(vehicle.EP_GRIC_VALLEY_CHARGE):
+                return _mock_resp({"code": "0", "data": {"province": "浙江省", "city": "杭州市", "adcode": "330100", "month": "12", "optimalTime": "22:00-08:00"}})
+            return _mock_resp({"code": "0", "data": {}})
+
+        sess_vc.request.side_effect = _req_vc
+        vc_res = vehicle.query_gric_valley_charge(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            latitude=30.25,
+            longitude=120.15,
+            month=12,
+            coord_type=1,
+            session=sess_vc,
+        )
+        self.assertTrue(vc_res["ok"], vc_res)
+        self.assertEqual(vc_res["start_time"], "22:00")
+        self.assertEqual(vc_res["end_time"], "08:00")
+
+        for fail_v2, expected_ver in ((False, "v2"), (True, "v1")):
+            sess_bk = MagicMock()
+
+            def _req_bk(method, url, _fail=fail_v2, **kwargs):
+                if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                    return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "tspPlatform": "2", "defaultCarFlag": True}]})
+                if url.endswith(vehicle.EP_GRIC_CHARGE_SET_BOOKING_V2):
+                    if _fail:
+                        return _mock_resp({"code": "500", "message": "unsupported"})
+                    return _mock_resp({"code": "0", "data": {"sessionId": "BK2"}})
+                if url.endswith(vehicle.EP_GRIC_CHARGE_SET_PLAN_V1):
+                    return _mock_resp({"code": "0", "data": {"sessionId": "BK1"}})
+                raise AssertionError(f"Unexpected: {method} {url}")
+
+            sess_bk.request.side_effect = _req_bk
+            bk_res = vehicle.set_gric_booking_charge(
+                token=self.token,
+                device_id=self.device_id,
+                secrets=self.secrets,
+                gric_secret=self.gric_secret,
+                cached_gric_jwt=cached_jwt,
+                cached_gric_jwt_exp=future_exp,
+                enabled=True,
+                start_time="22:00",
+                end_time="08:00",
+                poll_result=False,
+                session=sess_bk,
+            )
+            self.assertTrue(bk_res["ok"], bk_res)
+            self.assertEqual(bk_res["protocol_version"], expected_ver)
 
 
 if __name__ == "__main__":

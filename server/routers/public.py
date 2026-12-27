@@ -66,6 +66,10 @@ def get_public_info(request: Request) -> dict[str, Any]:
         "announcement": announcement,
         "legal": get_legal_document(),
         "allow_custom_time": st.config.run_mode == "self_hosted",
+        "allow_user_server_pair_secrets": (
+            st.config.run_mode == "self_hosted"
+            and (bool(secrets_status.get("configured")) or bool(secrets_status.get("has_gric_secret")))
+        ),
         "manual_cooldown_sec": st.config.manual_cooldown_sec,
         "manual_daily_limit": st.config.manual_daily_limit,
         "remote_control_enabled": remote_control_enabled,

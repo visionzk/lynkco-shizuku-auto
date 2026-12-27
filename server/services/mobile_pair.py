@@ -321,6 +321,123 @@ class MobilePairService:
             "included_keys": included_keys,
         }
 
+    def create_user_pairing(
+        self,
+        mode: str = "offline",
+        *,
+        custom_secrets: Mapping[str, Any] | None = None,
+        raw_json: str = "",
+        use_server_secrets: bool = False,
+        allow_server_secrets: bool = False,
+        include_gric_secret: bool = True,
+        include_app_secrets: bool = True,
+        server_base_url: str = "",
+    ) -> dict[str, Any]:
+        """
+        用户前端自助生成 `CCPAIR1.` / `ccpair://v1` 密钥同步二维码：
+        - 公开模式（`allow_server_secrets=False`）严禁读取 `AppSecretsService`，若请求 `use_server_secrets=True` 直接抛 `PermissionError`；
+        - 自部署模式（`allow_server_secrets=True`）允许一键带入后台已配置密钥，并支持用户手填/JSON 覆盖；
+        - 全部敏感值立即登记至全局脱敏表。
+        """
+        cleaned_mode = str(mode or "offline").strip().lower()
+        if cleaned_mode not in ("offline", "online"):
+            raise ValueError("mode 仅支持 offline 或 online")
+
+        if use_server_secrets and not allow_server_secrets:
+            raise PermissionError("当前公开部署模式不允许导出站方系统密钥，请自行填写您的单机版密钥")
+
+        payload: dict[str, str] = {}
+        if use_server_secrets and allow_server_secrets:
+            raw_srv = self.secrets_svc.get_secrets() or {}
+            if include_gric_secret:
+                for k in _GRIC_SECRET_KEYS:
+                    v = str(raw_srv.get(k) or "").strip()
+                    if v:
+                        payload[k] = v
+                        register_secret_value(v)
+            if include_app_secrets:
+                for k in _APP_SECRET_KEYS:
+                    v = str(raw_srv.get(k) or "").strip()
+                    if v:
+                        payload[k] = v
+                        if k in _SENSITIVE_PAIR_KEYS:
+                            register_secret_value(v)
+
+        # 解析用户粘贴的 JSON 密钥包（优先级高于服务端默认，低于单字段覆盖）
+        cleaned_json = str(raw_json or "").strip()
+        if cleaned_json:
+            try:
+                parsed_json = json.loads(cleaned_json)
+            except Exception as exc:
+                raise ValueError("粘贴的密钥 JSON 格式无效") from exc
+            if not isinstance(parsed_json, dict):
+                raise ValueError("粘贴的密钥 JSON 必须为对象")
+            for k in _ALL_PAIR_KEYS:
+                v = str(parsed_json.get(k) or "").strip()
+                if v:
+                    payload[k] = v
+                    if k in _SENSITIVE_PAIR_KEYS:
+                        register_secret_value(v)
+
+        # 合并用户分字段手填值（最高优先级）
+        if isinstance(custom_secrets, Mapping):
+            for k in _ALL_PAIR_KEYS:
+                v = str(custom_secrets.get(k) or "").strip()
+                if v:
+                    payload[k] = v
+                    if k in _SENSITIVE_PAIR_KEYS:
+                        register_secret_value(v)
+
+        if not payload:
+            raise ValueError("未填写任何可同步的密钥字段（请填写 GRIC 密钥或应用签名密钥）")
+
+        included_keys = sorted(payload.keys())
+        if cleaned_mode == "offline":
+            token, pin = create_offline_pair_envelope(payload, created_at_iso=self._now_iso())
+            qr_data_uri = render_qr_data_uri(token, scale=4)
+            return {
+                "ok": True,
+                "mode": "offline",
+                "pair_token": token,
+                "pin": pin,
+                "qr_data_uri": qr_data_uri,
+                "included_keys": included_keys,
+                "source": "server_and_user" if (use_server_secrets and (custom_secrets or cleaned_json)) else ("server" if use_server_secrets else "user"),
+            }
+
+        base_url = _validate_https_server_base_url(server_base_url)
+        pair_id = std_secrets.token_hex(8)
+        pair_secret_b64 = _b64u_encode(os.urandom(32))
+        register_secret_value(pair_secret_b64)
+        now_ts = self._now_ts()
+
+        with self._lock:
+            self._purge_expired_locked(now_ts)
+            if len(self._sessions) >= PAIR_ONLINE_MAX_ACTIVE_SESSIONS:
+                oldest_pid = min(self._sessions, key=lambda k: float(self._sessions[k]["created_at"]))
+                self._sessions.pop(oldest_pid, None)
+            self._sessions[pair_id] = {
+                "pair_id": pair_id,
+                "pair_secret_b64": pair_secret_b64,
+                "payload": dict(payload),
+                "included_keys": included_keys,
+                "created_at": now_ts,
+                "expires_at": now_ts + PAIR_ONLINE_TTL_SEC,
+                "attempts": 0,
+            }
+
+        pair_uri = f"{PAIR_ONLINE_SCHEME}?u={quote(base_url, safe='')}&id={pair_id}&k={pair_secret_b64}"
+        qr_data_uri = render_qr_data_uri(pair_uri, scale=4)
+        return {
+            "ok": True,
+            "mode": "online",
+            "pair_id": pair_id,
+            "pair_uri": pair_uri,
+            "qr_data_uri": qr_data_uri,
+            "expires_in_sec": PAIR_ONLINE_TTL_SEC,
+            "included_keys": included_keys,
+        }
+
     def claim_online_pairing(
         self,
         *,

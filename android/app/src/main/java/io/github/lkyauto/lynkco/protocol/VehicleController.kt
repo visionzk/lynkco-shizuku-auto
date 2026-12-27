@@ -10,8 +10,68 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
 import java.time.Clock
 import java.time.format.DateTimeFormatter
+import java.util.ArrayDeque
+
+/**
+ * 统一手动刷新连刷限流器（对齐服务端 SlidingWindowLimiter.check_burst_cooldown）：
+ * - 单次刷新 0 秒限制；
+ * - 15 秒滑动窗口内连续 3 次手动刷新后触发 5 秒冷却限制；
+ * - 冷却结束后计数自动清零，控车后自动回刷可绕过此计数。
+ */
+class ManualRefreshBurstLimiter(
+    private val burstLimit: Int = 3,
+    private val burstWindowMs: Long = 15_000L,
+    private val cooldownMs: Long = 5_000L,
+    private val clockMs: () -> Long = System::currentTimeMillis
+) {
+    private val lock = Any()
+    private val hits = ArrayDeque<Long>()
+    private var lockUntilMs: Long = 0L
+
+    data class BurstDecision(
+        val allowed: Boolean,
+        val retryAfterSec: Int,
+        val burstUsed: Int
+    )
+
+    fun checkAndHit(nowMs: Long = clockMs()): BurstDecision = synchronized(lock) {
+        if (lockUntilMs > nowMs) {
+            val remSec = ((lockUntilMs - nowMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+            return BurstDecision(allowed = false, retryAfterSec = remSec, burstUsed = burstLimit)
+        }
+        if (lockUntilMs > 0L) {
+            lockUntilMs = 0L
+            hits.clear()
+        }
+        val cutoff = nowMs - burstWindowMs
+        while (hits.isNotEmpty() && hits.first() <= cutoff) {
+            hits.removeFirst()
+        }
+        hits.addLast(nowMs)
+        val used = hits.size
+        if (used >= burstLimit) {
+            lockUntilMs = nowMs + cooldownMs
+            hits.clear()
+            val cdSec = ((cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+            return BurstDecision(allowed = true, retryAfterSec = cdSec, burstUsed = burstLimit)
+        }
+        return BurstDecision(allowed = true, retryAfterSec = 0, burstUsed = used)
+    }
+
+    fun getRetryAfterSec(nowMs: Long = clockMs()): Int = synchronized(lock) {
+        if (lockUntilMs <= nowMs) {
+            if (lockUntilMs > 0L) {
+                lockUntilMs = 0L
+                hits.clear()
+            }
+            return 0
+        }
+        return ((lockUntilMs - nowMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+    }
+}
 
 data class VehicleUiState(
     val isLoading: Boolean = false,
@@ -63,7 +123,129 @@ class VehicleController(
         }
     }
 
+    fun applyOptimisticActionOverlay(action: String, params: Map<String, Any?> = emptyMap()) {
+        val curSnap = _uiState.value.snapshot ?: return
+        val curStatus = curSnap.gricVehicleStatus ?: VehicleGricStatus()
+        var nextSec = curStatus.security
+        var nextClimate = curStatus.climate
+        var nextCharging = curStatus.charging
+        var touched = true
+        when (action.trim().lowercase()) {
+            "lock_doors", "door_lock", "lock" -> nextSec = nextSec.copy(centralLocked = true)
+            "unlock_doors", "door_unlock", "unlock" -> nextSec = nextSec.copy(centralLocked = false)
+            "unlock_trunk" -> nextSec = nextSec.copy(trunkOpen = true, trunkLocked = false)
+            "lock_trunk" -> nextSec = nextSec.copy(trunkOpen = false, trunkLocked = true)
+            "climate_start" -> nextClimate = nextClimate.copy(acOn = true, preClimateActive = true)
+            "climate_stop" -> nextClimate = nextClimate.copy(acOn = false, preClimateActive = false)
+            "charge_start" -> nextCharging = nextCharging.copy(
+                isCharging = true,
+                chargePhaseCode = "charging",
+                chargeStatusLabel = "充电中"
+            )
+            "charge_stop" -> nextCharging = nextCharging.copy(
+                isCharging = false,
+                chargePhaseCode = if (nextCharging.isPluggedIn == true) "plugged_idle" else "unplugged",
+                chargeStatusLabel = if (nextCharging.isPluggedIn == true) "已插枪未充电" else "未充电"
+            )
+            "health_charge_start" -> nextCharging = nextCharging.copy(healthChargingActive = true)
+            "health_charge_stop" -> nextCharging = nextCharging.copy(healthChargingActive = false)
+            "charge_target_soc" -> {
+                val s = (params["soc"] as? Number)?.toInt()
+                if (s != null && s in 50..100) {
+                    nextCharging = nextCharging.copy(targetSoc = s)
+                } else {
+                    touched = false
+                }
+            }
+            else -> touched = false
+        }
+        if (!touched) return
+        val updated = curSnap.copy(
+            gricVehicleStatus = curStatus.copy(
+                security = nextSec,
+                climate = nextClimate,
+                charging = nextCharging
+            )
+        )
+        _uiState.update { it.copy(snapshot = updated) }
+    }
+
+    suspend fun refreshFastStatus(): VehicleSnapshot = refreshMutex.withLock {
+        val baseSnap = _uiState.value.snapshot ?: vehicleCacheStore.load().lastVehicleSnapshot
+        val config = configStore.load()
+        val nowIso = DateTimeFormatter.ISO_OFFSET_DATE_TIME
+            .withZone(LynkCoClock.CHINA_ZONE)
+            .format(clock.instant())
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            return VehicleSnapshot(
+                ok = false,
+                checkedAtIso = nowIso,
+                errorKind = "cloud_linked_blocked",
+                errorMessage = "当前处于云端联动模式，已禁止本机协议刷新车况防顶号"
+            )
+        }
+        if (config.gricSecret.isBlank() || baseSnap == null) {
+            // 无缓存或未配置 GRIC 密钥时自动退回完整刷新
+            return@withLock refreshSnapshotInternal(forceRefresh = true)
+        }
+        _uiState.update { it.copy(isLoading = true, errorMessage = "") }
+        return try {
+            val selected = currentSelectedVehicle()
+            val fast = gricApiClient.fetchFastVehicleStatus(
+                gricSecret = config.gricSecret,
+                lynkcoAppsecret = config.lynkcoAppsecret,
+                vehicle = selected,
+                includeChargingMeta = true
+            )
+            if (!fast.ok || fast.vehicleStatus == null) {
+                val safeErr = SecretMasker.redact(fast.message.ifEmpty { "极速车况刷新失败" })
+                _uiState.update { it.copy(isLoading = false, errorMessage = safeErr) }
+                return baseSnap.copy(ok = false, errorKind = "failed", errorMessage = safeErr)
+            }
+            val mergedExt = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(baseSnap.extendedGric)
+            val newChg = fast.extendedGric["charging"] as? JsonObject
+            if (newChg != null) {
+                val oldChg = baseSnap.extendedGric["charging"] as? JsonObject
+                val combined = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>()
+                if (oldChg != null) combined.putAll(oldChg)
+                combined.putAll(newChg)
+                mergedExt["charging"] = JsonObject(combined)
+            }
+            val merged = baseSnap.copy(
+                ok = true,
+                checkedAtIso = nowIso,
+                gricStatus = "ok",
+                gricMessage = "极速实时车况已同步",
+                gricVehicleStatus = fast.vehicleStatus,
+                extendedGric = mergedExt,
+                endpointStatuses = baseSnap.endpointStatuses + fast.endpointStatuses
+            )
+            vehicleCacheStore.saveSnapshot(merged)
+            stateStore.update { st ->
+                st.copy(lastVehicleCheckAtIso = nowIso, lastVehicleCheckStatus = "ok")
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    isLoading = false,
+                    snapshot = merged,
+                    errorMessage = "",
+                    lastCheckStatus = "ok",
+                    lastRefreshedAtIso = nowIso
+                )
+            }
+            merged
+        } catch (exc: Exception) {
+            val safeErr = SecretMasker.redact(exc.message ?: exc.toString()).take(180)
+            _uiState.update { it.copy(isLoading = false, errorMessage = safeErr) }
+            baseSnap.copy(ok = false, errorKind = "failed", errorMessage = safeErr)
+        }
+    }
+
     suspend fun refreshSnapshot(forceRefresh: Boolean = false): VehicleSnapshot = refreshMutex.withLock {
+        refreshSnapshotInternal(forceRefresh)
+    }
+
+    private suspend fun refreshSnapshotInternal(forceRefresh: Boolean = false): VehicleSnapshot {
         if (!forceRefresh && _uiState.value.snapshot == null) {
             loadCached()
         }

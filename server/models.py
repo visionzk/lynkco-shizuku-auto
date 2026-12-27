@@ -1692,3 +1692,51 @@ class AdminDesktopNetworkPatchRequest(BaseModel):
         if v is None:
             return None
         return validate_desktop_external_url(v, env_name="DESKTOP_EXTERNAL_URL")
+
+
+class VehicleSnapshotRequest(BaseModel):
+    mode: Literal["fast", "full"] = "full"
+
+
+class VehicleBookingChargeRequest(BaseModel):
+    enabled: bool = True
+    start_time: str = Field(..., min_length=4, max_length=8)
+    end_time: str = Field(..., min_length=4, max_length=8)
+    priority_to_soc: bool = False
+    repeat: bool = True
+    group_id: int = Field(default=1, ge=1, le=10)
+    confirm_ack: bool = True
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _v_hhmm(cls, v: str) -> str:
+        h, m = validate_custom_hhmm(v)
+        return f"{h:02d}:{m:02d}"
+
+
+class VehicleValleyChargeRequest(BaseModel):
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
+    month: int | None = Field(default=None, ge=1, le=12)
+    coord_type: int | None = Field(default=None, ge=0, le=1)
+
+
+class AccountMobilePairCreateRequest(BaseModel):
+    mode: Literal["offline", "online"] = "offline"
+    use_server_secrets: bool = False
+    include_gric_secret: bool = True
+    include_app_secrets: bool = True
+    raw_json: str = Field(default="", max_length=8192)
+    secrets: dict[str, str] | None = None
+    server_base_url: str = Field(default="", max_length=256)
+
+    @field_validator("server_base_url")
+    @classmethod
+    def _v_srv_url(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="server_base_url")
+        return v.strip()
+
+    @field_validator("raw_json")
+    @classmethod
+    def _v_raw_json(cls, v: str) -> str:
+        return v.strip()

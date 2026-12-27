@@ -46,8 +46,8 @@ class RemoteControlEngine(
         lynkcoAppsecret: String = "",
         vehicle: GricVehicleSummary? = null,
         pollResult: Boolean = true,
-        pollAttempts: Int = 3,
-        pollIntervalMs: Long = 2_000L
+        pollAttempts: Int = 5,
+        pollIntervalMs: Long = 800L
     ): RemoteControlResult {
         val normalizedParams = validateParams(action, params)
         val meta = REMOTE_CONTROL_ACTIONS.getValue(action)
@@ -485,6 +485,30 @@ class RemoteControlEngine(
                 category = "charge",
                 risk = RemoteControlRisk.MEDIUM,
                 confirmWarning = "确认发送立即停止充电指令？"
+            ),
+            "health_charge_start" to RemoteControlActionSpec(
+                action = "health_charge_start",
+                label = "开启健康充电",
+                category = "charge",
+                risk = RemoteControlRisk.LOW,
+                confirmWarning = "确认开启健康充电模式以延长动力电池寿命？"
+            ),
+            "health_charge_stop" to RemoteControlActionSpec(
+                action = "health_charge_stop",
+                label = "关闭健康充电",
+                category = "charge",
+                risk = RemoteControlRisk.LOW,
+                confirmWarning = "确认关闭健康充电模式？"
+            ),
+            "charge_target_soc" to RemoteControlActionSpec(
+                action = "charge_target_soc",
+                label = "设置充电目标上限",
+                category = "charge",
+                risk = RemoteControlRisk.LOW,
+                confirmWarning = "确认修改车辆充电目标电量上限（SOC）？",
+                paramsSchema = listOf(
+                    RemoteControlParamSpec("soc", "integer", min = 50.0, max = 100.0, defaultValue = "90", unit = "%")
+                )
             )
         )
 
@@ -517,6 +541,12 @@ class RemoteControlEngine(
                     val durRaw = params["durationMin"] ?: params["duration_min"] ?: 15
                     out["enable"] = enableRaw
                     out["durationMin"] = parseStrictInt(durRaw, "durationMin", 5, 30)
+                }
+                "charge_target_soc" -> {
+                    val socRaw = params["soc"] ?: 90
+                    val parsed = parseStrictInt(socRaw, "soc", 50, 100)
+                    val snapped = ((parsed + 2) / 5) * 5
+                    out["soc"] = snapped.coerceIn(50, 100)
                 }
             }
             return out
@@ -1108,6 +1138,33 @@ class RemoteControlEngine(
                 "charge_stop" -> listOf(
                     pack(GricApiClient.EP_GRIC_CHARGE_CONTROL, "stop", "RCS", listOf("rcs.terminate" to "1"))
                 )
+                "health_charge_start" -> listOf(
+                    pack(GricApiClient.EP_GRIC_REMOTE_CONTROL, "start", "RSM", listOf("rsm" to "44"))
+                )
+                "health_charge_stop" -> listOf(
+                    pack(GricApiClient.EP_GRIC_REMOTE_CONTROL, "stop", "RSM", listOf("rsm" to "44"))
+                )
+                "charge_target_soc" -> {
+                    val socVal = normalizedParams["soc"] as Int
+                    val socX10 = (socVal * 10).toString()
+                    listOf(
+                        pack(
+                            GricApiClient.EP_GRIC_CHARGE_CONTROL,
+                            "start",
+                            "RCS",
+                            listOf("soc" to socX10, "rcs.setting" to "1", "altCurrent" to "1")
+                        ),
+                        RemoteControlCandidate(
+                            endpoint = GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1,
+                            serviceId = "CHARGE_PLAN_V1",
+                            body = buildJsonObject {
+                                put("bizType", "1")
+                                put("command", "start")
+                                put("soc", socX10)
+                            }
+                        )
+                    )
+                }
                 else -> throw IllegalArgumentException("不支持的远程车控动作: $action")
             }
         }

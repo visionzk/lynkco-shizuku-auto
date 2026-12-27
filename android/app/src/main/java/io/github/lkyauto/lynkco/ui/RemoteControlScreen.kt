@@ -57,12 +57,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
+import io.github.lkyauto.lynkco.protocol.BookingChargeConfig
 import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
 import io.github.lkyauto.lynkco.protocol.RemoteControlActionSpec
 import io.github.lkyauto.lynkco.protocol.RemoteControlAuditEntry
 import io.github.lkyauto.lynkco.protocol.RemoteControlEngine
 import io.github.lkyauto.lynkco.protocol.RemoteControlRisk
 import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
+import io.github.lkyauto.lynkco.protocol.ValleyChargeResult
+import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
@@ -284,7 +287,7 @@ fun RemoteControlScreen(
         )
     }
 
-    val subTabs = listOf("座舱与安防", "预约出行", "审计记录")
+    val subTabs = listOf("座舱与安防", "充电管理", "预约出行", "审计记录")
 
     Column(
         modifier = modifier
@@ -476,7 +479,27 @@ fun RemoteControlScreen(
                             dispatchOrGate(spec, params, summary)
                         }
                     )
-                    1 -> MistDeparturePlanSection(
+                    1 -> MistChargeManagementSection(
+                        charging = vs?.charging,
+                        socPct = vs?.energy?.socPct,
+                        actions = rcState.actions,
+                        busy = rcState.isExecuting,
+                        valleyResult = uiState.valleyChargeResult,
+                        valleyLoading = uiState.valleyChargeLoading,
+                        bookingSaving = uiState.bookingChargeSaving,
+                        onDispatchAction = { actionKey, params ->
+                            val spec = rcState.actions.firstOrNull { it.action == actionKey }
+                                ?: RemoteControlEngine.REMOTE_CONTROL_ACTIONS[actionKey]
+                            if (spec != null) {
+                                dispatchOrGate(spec, params, "")
+                            } else {
+                                viewModel.executeRemoteControl(actionKey, params)
+                            }
+                        },
+                        onQueryValley = { viewModel.queryValleyCharge() },
+                        onSaveBooking = { cfgBooking -> viewModel.saveBookingCharge(cfgBooking) }
+                    )
+                    2 -> MistDeparturePlanSection(
                         savedPlan = rcState.departurePlan,
                         rcState = rcState,
                         isCloudLinked = isCloudLinked,
@@ -777,27 +800,369 @@ private fun MistClimateAndBodyDeck(
             onClickSpec = { spec -> onDispatch(spec, emptyMap(), "") }
         )
     }
+}
 
-    // Section 3: Charging controls
-    val chargeSpecs = remember(actions) { actions.filter { it.category == "charge" } }
-    if (chargeSpecs.isNotEmpty()) {
-        HorizontalDivider(thickness = 1.dp, color = colors.line)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MistChargeManagementSection(
+    charging: VehicleChargingStatus?,
+    socPct: Double?,
+    actions: List<RemoteControlActionSpec>,
+    busy: Boolean,
+    valleyResult: ValleyChargeResult?,
+    valleyLoading: Boolean,
+    bookingSaving: Boolean,
+    onDispatchAction: (String, Map<String, Any?>) -> Unit,
+    onQueryValley: () -> Unit,
+    onSaveBooking: (BookingChargeConfig) -> Unit
+) {
+    val colors = MistTheme.colors
+    var targetSoc by remember(charging?.targetSoc) {
+        mutableIntStateOf((charging?.targetSoc ?: 90).coerceIn(50, 100))
+    }
+    var bookingEnabled by remember(charging?.isScheduledCharging) {
+        mutableStateOf(charging?.isScheduledCharging == true || charging?.scheduledStart?.isNotBlank() == true)
+    }
+    var bookingStart by remember(charging?.scheduledStart) {
+        mutableStateOf(charging?.scheduledStart?.takeIf { it.isNotBlank() } ?: "22:00")
+    }
+    var bookingEnd by remember(charging?.scheduledEnd) {
+        mutableStateOf(charging?.scheduledEnd?.takeIf { it.isNotBlank() } ?: "08:00")
+    }
+    var bookingRepeat by rememberSaveable { mutableStateOf(true) }
+    var bookingPrioritySoc by rememberSaveable { mutableStateOf(false) }
+
+    val timeRegex = remember { Regex("^([01]\\d|2[0-3]):[0-5]\\d$") }
+    val startValid = timeRegex.matches(bookingStart.trim())
+    val endValid = timeRegex.matches(bookingEnd.trim())
+    val hasHealthActions = remember(actions) {
+        actions.any { it.action == "health_charge_start" } ||
+            RemoteControlEngine.REMOTE_CONTROL_ACTIONS.containsKey("health_charge_start")
+    }
+
+    // 1. Live charging status summary
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        val statusLabel = charging?.chargeStatusLabel?.takeIf { it.isNotBlank() } ?: when {
+            charging?.chargePhaseCode == "super_charging" -> "超充中"
+            charging?.isCharging == true -> "充电中"
+            charging?.isScheduledCharging == true -> "预约充电中"
+            charging?.isPluggedIn == true -> "已插枪未充"
+            else -> "未插枪 / 待机"
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "充电控制",
+                text = "实时充电状态",
                 color = colors.ink,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            CapsuleActionGrid(
-                specs = chargeSpecs,
-                busy = busy,
-                onClickSpec = { spec -> onDispatch(spec, emptyMap(), "") }
+            Text(
+                text = statusLabel,
+                color = if (charging?.isCharging == true || charging?.isScheduledCharging == true) colors.activeInk else colors.muted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        val metaItems = buildList {
+            socPct?.let { add("当前电量 ${it.roundToInt()}%") }
+            charging?.powerKw?.takeIf { it > 0.0 }?.let { add("功率 ${fmtOne(it)} kW") }
+            charging?.timeToFullMin?.takeIf { it > 0 }?.let { add("剩余约 $it 分钟") }
+            if (charging?.isPluggedIn == true) add("已插枪")
+            if (charging?.healthChargingActive == true) add("健康充电已开")
+            charging?.targetSoc?.let { add("目标上限 ${it}%") }
+            if (charging?.scheduledStart?.isNotBlank() == true || charging?.scheduledEnd?.isNotBlank() == true) {
+                add("预约 ${charging.scheduledStart.ifBlank { "--:--" }}–${charging.scheduledEnd.ifBlank { "--:--" }}")
+            }
+        }
+        if (metaItems.isNotEmpty()) {
+            Text(
+                text = metaItems.joinToString(" · "),
+                color = colors.muted,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            WhisperPillButton(
+                text = "开始充电",
+                active = charging?.isCharging == true,
+                enabled = !busy,
+                onClick = { onDispatchAction("charge_start", emptyMap()) }
+            )
+            WhisperPillButton(
+                text = "停止充电",
+                enabled = !busy,
+                onClick = { onDispatchAction("charge_stop", emptyMap()) }
+            )
+        }
+    }
+
+    HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+    // 2. Health charging switch
+    if (hasHealthActions) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "健康充电",
+                    color = colors.ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "启用原车电池健康保护策略（RSM 44）",
+                    color = colors.muted,
+                    fontSize = 12.sp
+                )
+            }
+            Switch(
+                checked = charging?.healthChargingActive == true,
+                enabled = !busy,
+                onCheckedChange = { enable ->
+                    onDispatchAction(if (enable) "health_charge_start" else "health_charge_stop", emptyMap())
+                }
+            )
+        }
+        HorizontalDivider(thickness = 1.dp, color = colors.line)
+    }
+
+    // 3. Target SOC slider + presets
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "目标充电电量上限",
+                color = colors.ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "$targetSoc%",
+                color = colors.ink,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        Slider(
+            value = targetSoc.toFloat(),
+            onValueChange = { raw ->
+                targetSoc = ((raw / 5f).roundToInt() * 5).coerceIn(50, 100)
+            },
+            valueRange = 50f..100f,
+            steps = 9,
+            colors = SliderDefaults.colors(
+                thumbColor = colors.ink,
+                activeTrackColor = colors.ink,
+                inactiveTrackColor = colors.barTrack
+            )
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(80, 90, 100).forEach { preset ->
+                    WhisperPillButton(
+                        text = "$preset%",
+                        active = targetSoc == preset,
+                        onClick = { targetSoc = preset }
+                    )
+                }
+            }
+            WhisperPillButton(
+                text = "应用上限",
+                active = true,
+                enabled = !busy,
+                onClick = { onDispatchAction("charge_target_soc", mapOf("soc" to targetSoc)) }
+            )
+        }
+    }
+
+    HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+    // 4. One-click peak-valley query
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "一键峰谷",
+            color = colors.ink,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            text = "依据车辆所在城市自动查询当月最优低谷电价充电窗口",
+            color = colors.muted,
+            fontSize = 12.sp
+        )
+        WhisperPillButton(
+            text = if (valleyLoading) "查询中…" else "查询当地波谷时段",
+            enabled = !valleyLoading && !bookingSaving,
+            onClick = onQueryValley
+        )
+        valleyResult?.let { vr ->
+            if (vr.ok) {
+                val locTxt = listOf(vr.province, vr.city).filter { it.isNotBlank() }.joinToString(" ")
+                val monthTxt = vr.month.takeIf { it.isNotBlank() }?.let { "${it}月" }.orEmpty()
+                val winTxt = vr.optimalTime.ifBlank {
+                    listOf(vr.startTime, vr.endTime).filter { it.isNotBlank() }.joinToString("-")
+                }
+                Text(
+                    text = listOf(locTxt, monthTxt, winTxt).filter { it.isNotBlank() }.joinToString(" · "),
+                    color = colors.ink,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                if (vr.startTime.isNotBlank() && vr.endTime.isNotBlank()) {
+                    WhisperPillButton(
+                        text = "一键填入并启用",
+                        active = true,
+                        enabled = !bookingSaving,
+                        onClick = {
+                            bookingStart = vr.startTime
+                            bookingEnd = vr.endTime
+                            bookingEnabled = true
+                            onSaveBooking(
+                                BookingChargeConfig(
+                                    enabled = true,
+                                    startTime = vr.startTime,
+                                    endTime = vr.endTime,
+                                    priorityToSoc = bookingPrioritySoc,
+                                    repeat = bookingRepeat,
+                                    groupId = 1
+                                )
+                            )
+                        }
+                    )
+                }
+            } else if (vr.message.isNotBlank()) {
+                Text(text = vr.message, color = colors.tail, fontSize = 12.sp)
+            }
+        }
+    }
+
+    HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+    // 5. Booking charge form
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "预约充电",
+                color = colors.ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Switch(
+                checked = bookingEnabled,
+                onCheckedChange = { bookingEnabled = it }
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedTextField(
+                value = bookingStart,
+                onValueChange = { bookingStart = it.take(5) },
+                label = { Text("开始时间 (HH:MM)", fontSize = 12.sp) },
+                isError = !startValid,
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = bookingEnd,
+                onValueChange = { bookingEnd = it.take(5) },
+                label = { Text("结束时间 (HH:MM)", fontSize = 12.sp) },
+                isError = !endValid,
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            WhisperPillButton(
+                text = if (bookingRepeat) "每日重复: 开" else "每日重复: 关",
+                active = bookingRepeat,
+                onClick = { bookingRepeat = !bookingRepeat }
+            )
+            WhisperPillButton(
+                text = if (bookingPrioritySoc) "优先充至目标电量: 开" else "优先充至目标电量: 关",
+                active = bookingPrioritySoc,
+                onClick = { bookingPrioritySoc = !bookingPrioritySoc }
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(CircleShape)
+                .background(if (startValid && endValid && !bookingSaving) colors.ink else colors.barTrack)
+                .clickable(
+                    enabled = startValid && endValid && !bookingSaving,
+                    role = Role.Button,
+                    onClick = {
+                        onSaveBooking(
+                            BookingChargeConfig(
+                                enabled = bookingEnabled,
+                                startTime = bookingStart.trim(),
+                                endTime = bookingEnd.trim(),
+                                priorityToSoc = bookingPrioritySoc,
+                                repeat = bookingRepeat,
+                                groupId = 1
+                            )
+                        )
+                    }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = if (bookingSaving) "保存中…" else "保存预约充电",
+                color = if (startValid && endValid) colors.bgHi else colors.muted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
             )
         }
     }
@@ -1234,6 +1599,9 @@ private fun shortenActionLabel(spec: RemoteControlActionSpec): String = when (sp
     "rapid_cool" -> "极速降温"
     "charge_start" -> "开始充电"
     "charge_stop" -> "停止充电"
+    "health_charge_start" -> "开启健康充"
+    "health_charge_stop" -> "关闭健康充"
+    "charge_target_soc" -> "目标电量"
     else -> spec.label
 }
 

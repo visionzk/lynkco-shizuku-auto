@@ -6,9 +6,14 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import io.github.lkyauto.lynkco.state.AppConfig
+import io.github.lkyauto.lynkco.state.ConnectionMode
+import io.github.lkyauto.lynkco.state.ExecutionMode
+import io.github.lkyauto.lynkco.state.ScheduleWindowMode
+import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.Random
 
 class DailyAlarmScheduler(
     private val context: Context
@@ -25,14 +30,25 @@ class DailyAlarmScheduler(
         }
     }
 
-    fun scheduleNextDaily(config: AppConfig, nowMillis: Long = System.currentTimeMillis()): Long? {
-        if (!config.scheduleEnabled || config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+    fun scheduleNextDaily(
+        config: AppConfig,
+        nowMillis: Long = System.currentTimeMillis(),
+        onDynamicMinuteAssigned: ((Int?) -> Unit)? = null
+    ): Long? {
+        if (!config.scheduleEnabled || config.connectionMode == ConnectionMode.CLOUD_LINKED) {
             cancelAll()
             return null
         }
         val am = alarmManager ?: return null
         val nowZdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault())
-        val triggerAt = computeNextTriggerMillis(config.scheduleHour, config.scheduleMinute, nowZdt)
+        val (targetHour, targetMinute, assignedDyn) = if (isDynamicScheduleEffective(config)) {
+            val minuteOfDay = pickRandomMinuteInWindow(config.scheduleWindowMode)
+            Triple(minuteOfDay / 60, minuteOfDay % 60, minuteOfDay)
+        } else {
+            Triple(config.scheduleHour, config.scheduleMinute, null)
+        }
+        onDynamicMinuteAssigned?.invoke(assignedDyn)
+        val triggerAt = computeNextTriggerMillis(targetHour, targetMinute, nowZdt)
         val pi = createPendingIntent(REQ_DAILY, isRetry = false)
         setExactAlarmClock(am, triggerAt, pi)
         return triggerAt
@@ -96,6 +112,31 @@ class DailyAlarmScheduler(
         private const val REQ_DAILY = 7001
         private const val REQ_RETRY = 7002
         private const val REQ_SHOW = 7003
+
+        fun isDynamicScheduleEffective(config: AppConfig): Boolean =
+            config.executionMode == ExecutionMode.PROTOCOL_API &&
+                config.connectionMode == ConnectionMode.STANDALONE_LOCAL &&
+                config.scheduleWindowMode != ScheduleWindowMode.FIXED
+
+        fun pickRandomMinuteInWindow(
+            window: ScheduleWindowMode,
+            rng: Random = SecureRandom()
+        ): Int {
+            if (window == ScheduleWindowMode.FIXED || window.startMinute < 0 || window.endMinute < window.startMinute) {
+                return 6 * 60 + 30
+            }
+            val span = (window.endMinute - window.startMinute) + 1
+            return window.startMinute + rng.nextInt(span)
+        }
+
+        fun resolveEffectiveHourMinute(config: AppConfig): Pair<Int, Int> {
+            val dynMin = config.nextDynamicTriggerMinuteOfDay
+            return if (isDynamicScheduleEffective(config) && dynMin != null && dynMin in 0..1439) {
+                (dynMin / 60) to (dynMin % 60)
+            } else {
+                config.scheduleHour.coerceIn(0, 23) to config.scheduleMinute.coerceIn(0, 59)
+            }
+        }
 
         fun computeNextTriggerMillis(hour: Int, minute: Int, now: ZonedDateTime): Long {
             val safeHour = hour.coerceIn(0, 23)

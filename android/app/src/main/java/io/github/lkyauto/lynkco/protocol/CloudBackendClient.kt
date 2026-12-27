@@ -139,6 +139,21 @@ class CloudBackendClient(
     private var optimisticLockState: Boolean? = null
 
     @Volatile
+    private var optimisticTrunkOpen: Boolean? = null
+
+    @Volatile
+    private var optimisticAcOn: Boolean? = null
+
+    @Volatile
+    private var optimisticChargingState: Boolean? = null
+
+    @Volatile
+    private var optimisticHealthCharging: Boolean? = null
+
+    @Volatile
+    private var optimisticTargetSoc: Int? = null
+
+    @Volatile
     private var optimisticExpiresAtMs: Long = 0L
 
     private val client: OkHttpClient = httpClient.newBuilder()
@@ -303,17 +318,22 @@ class CloudBackendClient(
     suspend fun fetchMe(): CloudApiResult<JsonObject> =
         executeJsonRequest(method = "GET", fullUrl = "$validatedBaseUrl$PATH_ME", authenticated = true)
 
-    suspend fun refreshVehicleSnapshot(): CloudApiResult<VehicleSnapshot> =
-        when (val res = refreshVehicleSnapshotRaw()) {
+    suspend fun refreshVehicleSnapshot(mode: String = "full"): CloudApiResult<VehicleSnapshot> =
+        when (val res = refreshVehicleSnapshotRaw(mode = mode)) {
             is CloudApiResult.Success -> CloudApiResult.Success(applyOptimisticOverlay(res.data))
             else -> res
         }
 
-    internal suspend fun refreshVehicleSnapshotRaw(): CloudApiResult<VehicleSnapshot> {
+    internal suspend fun refreshVehicleSnapshotRaw(mode: String = "full"): CloudApiResult<VehicleSnapshot> {
+        val bodyObj = if (mode == "fast") {
+            buildJsonObject { put("mode", "fast") }
+        } else {
+            EMPTY_JSON_OBJECT
+        }
         val res = executeJsonRequest(
             method = "POST",
             fullUrl = "$validatedBaseUrl$PATH_VEHICLE_SNAPSHOT",
-            body = EMPTY_JSON_OBJECT,
+            body = bodyObj,
             authenticated = true
         )
         return when (res) {
@@ -325,6 +345,41 @@ class CloudBackendClient(
             is CloudApiResult.HttpError -> res
         }
     }
+
+    suspend fun queryValleyCharge(
+        latitude: Double? = null,
+        longitude: Double? = null,
+        month: Int? = null,
+        coordType: Int? = null
+    ): CloudApiResult<JsonObject> = executeJsonRequest(
+        method = "POST",
+        fullUrl = "$validatedBaseUrl$PATH_CHARGE_VALLEY",
+        body = buildJsonObject {
+            latitude?.let { put("latitude", it) }
+            longitude?.let { put("longitude", it) }
+            month?.let { put("month", it) }
+            coordType?.let { put("coord_type", it) }
+        },
+        authenticated = true
+    )
+
+    suspend fun saveBookingCharge(
+        config: BookingChargeConfig,
+        confirmAck: Boolean = true
+    ): CloudApiResult<JsonObject> = executeJsonRequest(
+        method = "POST",
+        fullUrl = "$validatedBaseUrl$PATH_CHARGE_BOOKING",
+        body = buildJsonObject {
+            put("enabled", config.enabled)
+            put("start_time", config.startTime)
+            put("end_time", config.endTime)
+            put("priority_to_soc", config.priorityToSoc)
+            put("repeat", config.repeat)
+            put("group_id", config.groupId)
+            put("confirm_ack", confirmAck)
+        },
+        authenticated = true
+    )
 
     suspend fun fetchTrips(pageNum: Int = 1, pageSize: Int = 20): CloudApiResult<JsonObject> =
         executeJsonRequest(
@@ -378,7 +433,7 @@ class CloudBackendClient(
             authenticated = true
         )
         if (res is CloudApiResult.Success && res.data["ok"]?.jsonPrimitive?.booleanOrNull != false) {
-            recordOptimisticStateForAction(action)
+            recordOptimisticStateForAction(action, params)
         }
         return res
     }
@@ -536,20 +591,51 @@ class CloudBackendClient(
     }
 
     /**
-     * Applies any active 15-second optimistic state overlay (e.g. door lock/unlock)
+     * Applies any active 15-second optimistic state overlay (lock/unlock, trunk, climate, charging, health charge)
      * so stale server snapshots do not cause UI flicker right after a command succeeds.
      */
     fun applyOptimisticOverlay(snapshot: VehicleSnapshot): VehicleSnapshot {
         val now = clockMs()
         if (now >= optimisticExpiresAtMs) {
             optimisticLockState = null
+            optimisticTrunkOpen = null
+            optimisticAcOn = null
+            optimisticChargingState = null
+            optimisticHealthCharging = null
+            optimisticTargetSoc = null
             return snapshot
         }
-        val lockOverride = optimisticLockState ?: return snapshot
+        if (
+            optimisticLockState == null &&
+            optimisticTrunkOpen == null &&
+            optimisticAcOn == null &&
+            optimisticChargingState == null &&
+            optimisticHealthCharging == null &&
+            optimisticTargetSoc == null
+        ) {
+            return snapshot
+        }
         val curStatus = snapshot.gricVehicleStatus ?: VehicleGricStatus()
+        var nextSec = curStatus.security
+        optimisticLockState?.let { nextSec = nextSec.copy(centralLocked = it) }
+        optimisticTrunkOpen?.let { nextSec = nextSec.copy(trunkOpen = it, trunkLocked = !it) }
+        var nextClimate = curStatus.climate
+        optimisticAcOn?.let { nextClimate = nextClimate.copy(acOn = it, preClimateActive = it) }
+        var nextCharging = curStatus.charging
+        optimisticChargingState?.let { isChg ->
+            nextCharging = nextCharging.copy(
+                isCharging = isChg,
+                chargePhaseCode = if (isChg) "charging" else (if (nextCharging.isPluggedIn == true) "plugged_idle" else "unplugged"),
+                chargeStatusLabel = if (isChg) "充电中" else (if (nextCharging.isPluggedIn == true) "已插枪未充电" else "未充电")
+            )
+        }
+        optimisticHealthCharging?.let { nextCharging = nextCharging.copy(healthChargingActive = it) }
+        optimisticTargetSoc?.let { nextCharging = nextCharging.copy(targetSoc = it) }
         return snapshot.copy(
             gricVehicleStatus = curStatus.copy(
-                security = curStatus.security.copy(centralLocked = lockOverride)
+                security = nextSec,
+                climate = nextClimate,
+                charging = nextCharging
             )
         )
     }
@@ -557,14 +643,29 @@ class CloudBackendClient(
     internal suspend fun executeOutboundGetForTest(fullUrl: String): CloudApiResult<JsonObject> =
         executeJsonRequest(method = "GET", fullUrl = fullUrl, authenticated = true)
 
-    private fun recordOptimisticStateForAction(action: String) {
-        val lockTarget = when (action.trim().lowercase()) {
-            "lock_doors", "door_lock", "lock" -> true
-            "unlock_doors", "door_unlock", "unlock" -> false
-            else -> return
+    private fun recordOptimisticStateForAction(action: String, params: Map<String, JsonElement> = emptyMap()) {
+        val norm = action.trim().lowercase()
+        var touched = true
+        when (norm) {
+            "lock_doors", "door_lock", "lock" -> optimisticLockState = true
+            "unlock_doors", "door_unlock", "unlock" -> optimisticLockState = false
+            "unlock_trunk" -> optimisticTrunkOpen = true
+            "lock_trunk" -> optimisticTrunkOpen = false
+            "climate_start" -> optimisticAcOn = true
+            "climate_stop" -> optimisticAcOn = false
+            "charge_start" -> optimisticChargingState = true
+            "charge_stop" -> optimisticChargingState = false
+            "health_charge_start" -> optimisticHealthCharging = true
+            "health_charge_stop" -> optimisticHealthCharging = false
+            "charge_target_soc" -> {
+                val s = (params["soc"] as? JsonPrimitive)?.intOrNull
+                if (s != null && s in 50..100) optimisticTargetSoc = s else touched = false
+            }
+            else -> touched = false
         }
-        optimisticLockState = lockTarget
-        optimisticExpiresAtMs = clockMs() + OPTIMISTIC_OVERLAY_TTL_MS
+        if (touched) {
+            optimisticExpiresAtMs = clockMs() + OPTIMISTIC_OVERLAY_TTL_MS
+        }
     }
 
     private fun buildOutboundUrlGuardInterceptor(): Interceptor = Interceptor { chain ->
@@ -722,6 +823,18 @@ class CloudBackendClient(
                 charging = VehicleChargingStatus(
                     status = chargingObj?.strOrNull("status"),
                     isCharging = chargingObj?.bool("is_charging", "isCharging"),
+                    isPluggedIn = chargingObj?.bool("is_plugged_in", "isPluggedIn"),
+                    isScheduledCharging = chargingObj?.bool("is_scheduled_charging", "isScheduledCharging"),
+                    chargePhaseCode = chargingObj?.str("charge_phase_code", "chargePhaseCode").orEmpty(),
+                    chargeStatusLabel = chargingObj?.str("charge_status_label", "chargeStatusLabel").orEmpty(),
+                    chargerConnectionStatus = chargingObj?.strOrNull("charger_connection_status", "chargerConnectionStatus"),
+                    dcConnectStatus = chargingObj?.strOrNull("dc_connect_status", "dcConnectStatus"),
+                    chargeSts = chargingObj?.strOrNull("charge_sts", "chargeSts"),
+                    healthChargingActive = chargingObj?.bool("health_charging_active", "healthChargingActive"),
+                    healthChargingSupported = chargingObj?.bool("health_charging_supported", "healthChargingSupported"),
+                    targetSoc = chargingObj?.int("target_soc", "targetSoc"),
+                    scheduledStart = chargingObj?.str("scheduled_start", "scheduledStart").orEmpty(),
+                    scheduledEnd = chargingObj?.str("scheduled_end", "scheduledEnd").orEmpty(),
                     powerKw = chargingObj?.dbl("power_kw", "powerKw"),
                     timeToFullMin = chargingObj?.int("time_to_full_min", "timeToFullMin")
                 ),
@@ -794,6 +907,7 @@ class CloudBackendClient(
                     longitude = posObj?.dbl("longitude"),
                     altitude = posObj?.dbl("altitude"),
                     direction = posObj?.dbl("direction"),
+                    marsCoordinates = posObj?.bool("mars_coordinates", "marsCoordinates"),
                     updatedAt = posObj?.strOrNull("updated_at", "updatedAt")
                 ),
                 updatedAt = s.strOrNull("updated_at", "updatedAt")
@@ -956,6 +1070,8 @@ class CloudBackendClient(
         const val PATH_VEHICLE_TRIPS: String = "/api/account/vehicle/trips"
         const val PATH_VEHICLE_TRACKPOINTS: String = "/api/account/vehicle/trips/trackpoints"
         const val PATH_VEHICLE_CHARGING: String = "/api/account/vehicle/charging-records"
+        const val PATH_CHARGE_VALLEY: String = "/api/account/vehicle/charge/valley"
+        const val PATH_CHARGE_BOOKING: String = "/api/account/vehicle/charge/booking"
         const val PATH_CONTROL_DISCLAIMER_START: String = "/api/account/vehicle/control/disclaimer/start"
         const val PATH_CONTROL_DISCLAIMER_ACCEPT: String = "/api/account/vehicle/control/disclaimer/accept"
         const val PATH_CONTROL_EXECUTE: String = "/api/account/vehicle/control/execute"

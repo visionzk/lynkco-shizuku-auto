@@ -1,0 +1,390 @@
+package io.github.lkyauto.lynkco.protocol
+
+import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
+import io.github.lkyauto.lynkco.state.AppConfig
+import io.github.lkyauto.lynkco.state.ConnectionMode
+import io.github.lkyauto.lynkco.state.EncryptedConfigStore
+import io.github.lkyauto.lynkco.state.ExecutionMode
+import io.github.lkyauto.lynkco.state.ScheduleWindowMode
+import io.github.lkyauto.lynkco.state.SecretCipher
+import io.github.lkyauto.lynkco.state.SecretMasker
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
+import java.util.Base64
+import java.util.Random
+
+class V2ImprovementsTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val fakeCipher = object : SecretCipher {
+        override fun encrypt(plain: String): String =
+            Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
+
+        override fun decrypt(cipherText: String): String =
+            String(Base64.getDecoder().decode(cipherText), Charsets.UTF_8)
+    }
+
+    @Before
+    fun setUp() {
+        SecretMasker.clear()
+    }
+
+    @After
+    fun tearDown() {
+        SecretMasker.clear()
+    }
+
+    @Test
+    fun chargingStatusStateMachineAndMetaEnrichmentMatchApkEnums() {
+        // Plugged idle
+        val pluggedIdle = GricStatusParser.parseGricVehicleStatus(
+            json.parseToJsonElement(
+                """{"vehicleStatus":{"electricVehicleStatus":{"statusOfChargerConnection":"2","chargerState":"0","isPluggedIn":true}}}"""
+            ).jsonObject
+        )
+        assertEquals(true, pluggedIdle.charging.isPluggedIn)
+        assertEquals(false, pluggedIdle.charging.isCharging)
+        assertEquals(false, pluggedIdle.charging.isScheduledCharging)
+        assertEquals("plugged_idle", pluggedIdle.charging.chargePhaseCode)
+
+        // Scheduled via chargeSts=1
+        val scheduled = GricStatusParser.parseGricVehicleStatus(
+            json.parseToJsonElement(
+                """{"vehicleStatus":{"electricVehicleStatus":{"statusOfChargerConnection":"2","chargeSts":"1","chargerState":"0"}}}"""
+            ).jsonObject
+        )
+        assertEquals(true, scheduled.charging.isScheduledCharging)
+        assertEquals("scheduled", scheduled.charging.chargePhaseCode)
+
+        // Scheduled via chargerState=6
+        val scheduledState6 = GricStatusParser.parseGricVehicleStatus(
+            json.parseToJsonElement(
+                """{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"6"}}}"""
+            ).jsonObject
+        )
+        assertEquals(true, scheduledState6.charging.isScheduledCharging)
+        assertEquals("scheduled", scheduledState6.charging.chargePhaseCode)
+
+        // Super charging (31)
+        val superChg = GricStatusParser.parseGricVehicleStatus(
+            json.parseToJsonElement(
+                """{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"31","chargePower":68.5}}}"""
+            ).jsonObject
+        )
+        assertEquals(true, superChg.charging.isCharging)
+        assertEquals("super_charging", superChg.charging.chargePhaseCode)
+        assertEquals(68.5, superChg.charging.powerKw!!, 0.01)
+
+        // Heating (5), Completed (3), Fault (14), Discharging (8)
+        assertEquals(
+            "heating",
+            GricStatusParser.parseGricVehicleStatus(
+                json.parseToJsonElement("""{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"5"}}}""").jsonObject
+            ).charging.chargePhaseCode
+        )
+        assertEquals(
+            "completed",
+            GricStatusParser.parseGricVehicleStatus(
+                json.parseToJsonElement("""{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"3"}}}""").jsonObject
+            ).charging.chargePhaseCode
+        )
+        assertEquals(
+            "fault",
+            GricStatusParser.parseGricVehicleStatus(
+                json.parseToJsonElement("""{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"14"}}}""").jsonObject
+            ).charging.chargePhaseCode
+        )
+        assertEquals(
+            "discharging",
+            GricStatusParser.parseGricVehicleStatus(
+                json.parseToJsonElement("""{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"8"}}}""").jsonObject
+            ).charging.chargePhaseCode
+        )
+
+        // Meta enrichment: targetSoc / 10 when > 100, booking window merge
+        val enrichedStatus = GricStatusParser.enrichChargingStatusWithMeta(
+            pluggedIdle,
+            latestSocData = json.parseToJsonElement("""{"data": {"soc": 850}}"""),
+            bookingChargeData = json.parseToJsonElement(
+                """{"data": {"bookingDetailSetting": {"settings": [{"id": 1, "startTime": "22:00", "endTime": "06:00", "sts": 1}]}}}"""
+            )
+        )
+        val enriched = enrichedStatus.charging
+        assertEquals(85, enriched.targetSoc)
+        assertEquals("22:00", enriched.scheduledStart)
+        assertEquals("06:00", enriched.scheduledEnd)
+        assertEquals(true, enriched.isScheduledCharging)
+        assertEquals("scheduled", enriched.chargePhaseCode)
+
+        // Mars coordinates parsing
+        val pos = GricStatusParser.parseGricVehicleStatus(
+            json.parseToJsonElement(
+                """{"vehicleStatus":{"position":{"latitude":30250000,"longitude":120150000,"marsCoordinates":true}}}"""
+            ).jsonObject
+        ).position
+        assertEquals(true, pos.marsCoordinates)
+    }
+
+    @Test
+    fun manualRefreshBurstLimiterAllowsThreeThenLocksFiveSeconds() {
+        var nowMs = 1_000_000L
+        val limiter = ManualRefreshBurstLimiter(
+            burstLimit = 3,
+            burstWindowMs = 15_000L,
+            cooldownMs = 5_000L,
+            clockMs = { nowMs }
+        )
+        val d1 = limiter.checkAndHit()
+        val d2 = limiter.checkAndHit()
+        val d3 = limiter.checkAndHit()
+        assertTrue(d1.allowed && d1.retryAfterSec == 0 && d1.burstUsed == 1)
+        assertTrue(d2.allowed && d2.retryAfterSec == 0 && d2.burstUsed == 2)
+        assertTrue(d3.allowed && d3.burstUsed == 3 && d3.retryAfterSec == 5)
+
+        val d4 = limiter.checkAndHit()
+        assertFalse(d4.allowed)
+        assertTrue(d4.retryAfterSec in 1..5)
+
+        nowMs += 5_001L
+        val d5 = limiter.checkAndHit()
+        assertTrue(d5.allowed && d5.retryAfterSec == 0 && d5.burstUsed == 1)
+    }
+
+    @Test
+    fun healthChargeAndTargetSocCandidatesMatchApkContracts() {
+        val healthOn = RemoteControlEngine.buildCandidates("health_charge_start", emptyMap())
+        assertEquals("RSM", healthOn[0].serviceId)
+        assertEquals("start", healthOn[0].body["command"]?.jsonPrimitive?.content)
+        val healthOff = RemoteControlEngine.buildCandidates("health_charge_stop", emptyMap())
+        assertEquals("RSM", healthOff[0].serviceId)
+        assertEquals("stop", healthOff[0].body["command"]?.jsonPrimitive?.content)
+
+        val socCands = RemoteControlEngine.buildCandidates(
+            "charge_target_soc",
+            RemoteControlEngine.validateParams("charge_target_soc", mapOf("soc" to 80))
+        )
+        assertEquals(GricApiClient.EP_GRIC_CHARGE_CONTROL, socCands[0].endpoint)
+        assertEquals("RCS", socCands[0].serviceId)
+        val socParams = socCands[0].body["setting"]!!.jsonObject["serviceParameters"]!!.jsonArray
+        assertTrue(socParams.any { it.jsonObject["key"]?.jsonPrimitive?.content == "soc" && it.jsonObject["value"]?.jsonPrimitive?.content == "800" })
+        assertTrue(socCands.size >= 2)
+        assertEquals(GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, socCands[1].endpoint)
+    }
+
+    @Test
+    fun vehicleControllerOptimisticOverlayUpdatesLockClimateChargeHealthAndTargetSoc() {
+        val configStore = EncryptedConfigStore(File(tempFolder.root, "cfg.json"), fakeCipher)
+        val stateStore = ProtocolStateStore(File(tempFolder.root, "state.json"), fakeCipher)
+        val cacheStore = VehicleCacheStore(File(tempFolder.root, "cache.json"), fakeCipher)
+        val client = GricApiClient(
+            httpClient = OkHttpClient(),
+            sessionProvider = object : LynkCoSessionProvider {
+                override suspend fun fetchGricAccessCode(lynkcoAppsecret: String) = ""
+                override fun currentDeviceId() = "dev1"
+            },
+            stateStore = stateStore,
+            useFixedBaseUrl = true
+        )
+        val vc = VehicleController(
+            fetchLayer1Snapshot = { VehicleSnapshot(ok = true) },
+            gricApiClient = client,
+            configStore = configStore,
+            stateStore = stateStore,
+            vehicleCacheStore = cacheStore
+        )
+        val base = VehicleSnapshot(
+            ok = true,
+            gricVehicleStatus = VehicleGricStatus(
+                security = VehicleSecurityStatus(centralLocked = true),
+                climate = VehicleClimateStatus(acOn = false),
+                charging = VehicleChargingStatus(isCharging = false, healthChargingActive = false, targetSoc = 90)
+            )
+        )
+        vc.applyExternalSnapshot(base)
+
+        vc.applyOptimisticActionOverlay("unlock_doors")
+        assertEquals(false, vc.uiState.value.snapshot?.gricVehicleStatus?.security?.centralLocked)
+
+        vc.applyOptimisticActionOverlay("lock_doors")
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.security?.centralLocked)
+
+        vc.applyOptimisticActionOverlay("climate_start")
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.climate?.acOn)
+
+        vc.applyOptimisticActionOverlay("charge_start")
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.charging?.isCharging)
+
+        vc.applyOptimisticActionOverlay("health_charge_start")
+        assertEquals(true, vc.uiState.value.snapshot?.gricVehicleStatus?.charging?.healthChargingActive)
+
+        vc.applyOptimisticActionOverlay("charge_target_soc", mapOf("soc" to 80))
+        assertEquals(80, vc.uiState.value.snapshot?.gricVehicleStatus?.charging?.targetSoc)
+    }
+
+    @Test
+    fun gricApiClientValleyChargeAndBookingV2WithV1Fallback() = runTest {
+        val stateStore = ProtocolStateStore(File(tempFolder.root, "state.json"), fakeCipher)
+        val jwt = buildFakeJwt(1_900_000_000L)
+        stateStore.save(ProtocolRuntimeState(gricJwt = jwt, gricJwtExpireAtSec = 1_900_000_000L))
+
+        val bookingCalls = mutableListOf<String>()
+        var failV2 = false
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    GricApiClient.EP_GRIC_VALLEY_CHARGE ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"code":"success","data":{"province":"浙江省","city":"杭州市","adcode":"330100","month":"12","optimalTime":"22:00-08:00"}}"""
+                        )
+                    GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2 -> {
+                        bookingCalls.add("v2:${request.body.readUtf8()}")
+                        if (failV2) {
+                            MockResponse().setResponseCode(200).setBody("""{"code":"500","message":"unsupported"}""")
+                        } else {
+                            MockResponse().setResponseCode(200).setBody("""{"code":"success","data":{"sessionId":"BK2"}}""")
+                        }
+                    }
+                    GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1 -> {
+                        bookingCalls.add("v1:${request.body.readUtf8()}")
+                        MockResponse().setResponseCode(200).setBody("""{"code":"success","data":{"sessionId":"BK1"}}""")
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody("""{"code":"success","data":{}}""")
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val client = GricApiClient(
+                httpClient = OkHttpClient(),
+                sessionProvider = object : LynkCoSessionProvider {
+                    override suspend fun fetchGricAccessCode(lynkcoAppsecret: String) = "CODE"
+                    override fun currentDeviceId() = "dev123"
+                },
+                stateStore = stateStore,
+                baseUrl = baseUrl,
+                apiBaseUrl = baseUrl,
+                retries = 0,
+                clock = Clock.fixed(Instant.ofEpochSecond(1_797_339_909L), ZoneOffset.UTC),
+                useFixedBaseUrl = true
+            )
+            val veh = GricVehicleSummary(vin = "L6T79999X9P000001")
+
+            val valley = client.queryValleyCharge(
+                gricSecret = "SyntheticGricSecret12345",
+                vehicle = veh,
+                latitude = 30.25,
+                longitude = 120.15,
+                month = 12,
+                coordType = 1
+            )
+            assertTrue(valley.ok)
+            assertEquals("22:00", valley.startTime)
+            assertEquals("08:00", valley.endTime)
+
+            val bkV2 = client.setBookingCharge(
+                gricSecret = "SyntheticGricSecret12345",
+                vehicle = veh,
+                config = BookingChargeConfig(enabled = true, startTime = "22:00", endTime = "08:00")
+            )
+            assertTrue(bkV2.ok)
+            assertEquals("v2", bkV2.protocolVersion)
+            assertTrue(bookingCalls.last().contains("ZAZ"))
+
+            failV2 = true
+            val bkV1 = client.setBookingCharge(
+                gricSecret = "SyntheticGricSecret12345",
+                vehicle = veh,
+                config = BookingChargeConfig(enabled = true, startTime = "23:00", endTime = "07:00", repeat = true)
+            )
+            assertTrue(bkV1.ok)
+            assertEquals("v1", bkV1.protocolVersion)
+            assertTrue(bookingCalls.last().startsWith("v1:"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun dailyAlarmDynamicWindowsAreStrictlyTokenOnlyAndBounded() {
+        val tokenCfg = AppConfig(
+            executionMode = ExecutionMode.PROTOCOL_API,
+            connectionMode = ConnectionMode.STANDALONE_LOCAL,
+            scheduleWindowMode = ScheduleWindowMode.EARLY_MORNING
+        )
+        val shizukuCfg = tokenCfg.copy(executionMode = ExecutionMode.SHIZUKU_UI)
+        val cloudCfg = tokenCfg.copy(connectionMode = ConnectionMode.CLOUD_LINKED)
+
+        assertTrue(DailyAlarmScheduler.isDynamicScheduleEffective(tokenCfg))
+        assertFalse(DailyAlarmScheduler.isDynamicScheduleEffective(shizukuCfg))
+        assertFalse(DailyAlarmScheduler.isDynamicScheduleEffective(cloudCfg))
+
+        val rng = Random(42L)
+        for (mode in listOf(ScheduleWindowMode.EARLY_MORNING, ScheduleWindowMode.MORNING, ScheduleWindowMode.NOON)) {
+            repeat(50) {
+                val m = DailyAlarmScheduler.pickRandomMinuteInWindow(mode, rng)
+                assertTrue("$mode minute $m out of range", m in mode.startMinute..mode.endMinute)
+            }
+        }
+        assertEquals(7 to 15, DailyAlarmScheduler.resolveEffectiveHourMinute(tokenCfg.copy(nextDynamicTriggerMinuteOfDay = 435)))
+        assertEquals(6 to 30, DailyAlarmScheduler.resolveEffectiveHourMinute(shizukuCfg.copy(scheduleHour = 6, scheduleMinute = 30, nextDynamicTriggerMinuteOfDay = 499)))
+    }
+
+    @Test
+    fun backwardCompatAndNoInteractiveDoorOverridesInCarStage() {
+        val oldAppCfg = json.decodeFromString<AppConfig>("""{"scheduleHour":7,"scheduleMinute":15}""")
+        assertEquals(ScheduleWindowMode.FIXED, oldAppCfg.scheduleWindowMode)
+        assertNull(oldAppCfg.nextDynamicTriggerMinuteOfDay)
+
+        val oldChg = json.decodeFromString<VehicleChargingStatus>("""{"isCharging":true}""")
+        assertEquals("", oldChg.chargePhaseCode)
+        assertNull(oldChg.isPluggedIn)
+        assertNull(oldChg.targetSoc)
+
+        val oldPos = json.decodeFromString<VehiclePositionStatus>("""{"located":true}""")
+        assertNull(oldPos.marsCoordinates)
+
+        val stageFile = File("src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
+            .takeIf { it.exists() }
+            ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
+        assertTrue(stageFile.exists())
+        val stageSource = stageFile.readText(Charsets.UTF_8)
+        assertFalse(stageSource.contains("doorOverrides"))
+        assertFalse(stageSource.contains("handleDoorTap"))
+    }
+
+    private fun buildFakeJwt(expSec: Long): String {
+        val header = Base64.getUrlEncoder().withoutPadding().encodeToString("""{"alg":"HS256","typ":"JWT"}""".toByteArray())
+        val payload = Base64.getUrlEncoder().withoutPadding().encodeToString("""{"sub":"u","exp":$expSec}""".toByteArray())
+        return "$header.$payload.sig"
+    }
+}

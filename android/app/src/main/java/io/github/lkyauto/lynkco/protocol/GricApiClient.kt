@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -627,6 +628,16 @@ class GricApiClient(
                 emptyMap()
             }
 
+            val enrichedStatus = if (includeExtended && vehicleStatus != null) {
+                GricStatusParser.enrichChargingStatusWithMeta(
+                    status = vehicleStatus,
+                    bookingChargeData = extResults["gric_charge_booking"],
+                    latestSocData = extResults["gric_charge_latest_soc"]
+                )
+            } else {
+                vehicleStatus
+            }
+
             val statusOk = epStatuses["gric_vehicle_status"]?.ok == true
             val gricStatus = if (statusOk) "ok" else "error"
             val gricMessage = if (statusOk) {
@@ -644,7 +655,7 @@ class GricApiClient(
                 message = gricMessage,
                 vehicles = session.favoriteVehicles,
                 vehicleDetail = detailSummary,
-                vehicleStatus = vehicleStatus,
+                vehicleStatus = enrichedStatus,
                 unreadCarMessages = unreadCount,
                 jwtExpiresInSec = jwtExpiresInSec,
                 extendedGric = extendedMap,
@@ -924,6 +935,319 @@ class GricApiClient(
                 total = null,
                 records = emptyList()
             )
+        }
+    }
+
+    suspend fun fetchFastVehicleStatus(
+        gricSecret: String,
+        lynkcoAppsecret: String = "",
+        vehicle: GricVehicleSummary? = null,
+        includeChargingMeta: Boolean = true
+    ): GricSnapshotData {
+        val cleanedSecret = gricSecret.trim()
+        val epStatuses = linkedMapOf<String, EndpointCallStatus>()
+        return try {
+            val (chosen, devId, jwt) = resolveVehicleAndJwt(cleanedSecret, lynkcoAppsecret, vehicle)
+                ?: return GricSnapshotData(
+                    ok = false,
+                    status = "error",
+                    message = "未查询到绑定车辆",
+                    vehicles = emptyList(),
+                    vehicleDetail = null,
+                    vehicleStatus = null,
+                    unreadCarMessages = null,
+                    jwtExpiresInSec = null,
+                    extendedGric = emptyMap(),
+                    endpointStatuses = emptyMap()
+                )
+            val vBase = resolveVehicleBaseUrl(chosen)
+            val t0 = System.nanoTime()
+            val statusResp = requestReadFlexibleWithReauth(
+                path = EP_GRIC_VEHICLE_STATUS_LATEST,
+                preferredMethod = "GET",
+                targetBaseUrl = vBase,
+                gricSecret = cleanedSecret,
+                lynkcoAppsecret = lynkcoAppsecret,
+                deviceId = devId,
+                vehicle = chosen,
+                initialJwt = jwt
+            )
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            if (!statusResp.isOk()) {
+                val err = formatRespError(statusResp).ifEmpty { "车况接口返回异常" }
+                epStatuses["gric_vehicle_status"] = EndpointCallStatus(ok = false, ms = ms, error = err)
+                return GricSnapshotData(
+                    ok = false,
+                    status = "error",
+                    message = err,
+                    vehicles = listOf(chosen),
+                    vehicleDetail = chosen,
+                    vehicleStatus = null,
+                    unreadCarMessages = null,
+                    jwtExpiresInSec = null,
+                    extendedGric = emptyMap(),
+                    endpointStatuses = epStatuses,
+                    selectedVehicle = chosen
+                )
+            }
+            epStatuses["gric_vehicle_status"] = EndpointCallStatus(ok = true, ms = ms)
+            var parsed = GricStatusParser.parseGricVehicleStatus(statusResp.json)
+            var bookingEl: JsonElement? = null
+            var socEl: JsonElement? = null
+            var qrvsEl: JsonElement? = null
+            if (includeChargingMeta || parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true) {
+                coroutineScope {
+                    val bookingDef = async {
+                        runCatching {
+                            val r = requestReadFlexibleWithReauth(
+                                path = EP_GRIC_CHARGE_BOOKING,
+                                preferredMethod = "GET",
+                                targetBaseUrl = vBase,
+                                gricSecret = cleanedSecret,
+                                lynkcoAppsecret = lynkcoAppsecret,
+                                deviceId = devId,
+                                vehicle = chosen,
+                                initialJwt = jwt
+                            )
+                            if (r.isOk()) r.dataElement else null
+                        }.getOrNull()
+                    }
+                    val socDef = async {
+                        runCatching {
+                            val r = requestReadFlexibleWithReauth(
+                                path = EP_GRIC_CHARGE_LATEST_SOC,
+                                preferredMethod = "GET",
+                                targetBaseUrl = vBase,
+                                gricSecret = cleanedSecret,
+                                lynkcoAppsecret = lynkcoAppsecret,
+                                deviceId = devId,
+                                vehicle = chosen,
+                                initialJwt = jwt
+                            )
+                            if (r.isOk()) r.dataElement else null
+                        }.getOrNull()
+                    }
+                    val qrvsDef = if (parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true) {
+                        async {
+                            runCatching {
+                                val r = requestReadFlexibleWithReauth(
+                                    path = EP_GRIC_VEHICLE_STATUS_QRVS,
+                                    preferredMethod = "GET",
+                                    targetBaseUrl = vBase,
+                                    gricSecret = cleanedSecret,
+                                    lynkcoAppsecret = lynkcoAppsecret,
+                                    deviceId = devId,
+                                    vehicle = chosen,
+                                    initialJwt = jwt
+                                )
+                                if (r.isOk()) r.dataElement else null
+                            }.getOrNull()
+                        }
+                    } else null
+                    bookingEl = bookingDef.await()
+                    socEl = socDef.await()
+                    qrvsEl = qrvsDef?.await()
+                }
+                parsed = GricStatusParser.enrichChargingStatusWithMeta(
+                    status = parsed,
+                    qrvsData = qrvsEl,
+                    bookingChargeData = bookingEl,
+                    latestSocData = socEl
+                )
+            }
+            val chgExt = buildJsonObject {
+                bookingEl?.let { put("booking_charge", it) }
+                socEl?.let { put("latest_soc", it) }
+            }
+            GricSnapshotData(
+                ok = true,
+                status = "ok",
+                message = "极速实时车况已同步",
+                vehicles = listOf(chosen),
+                vehicleDetail = chosen,
+                vehicleStatus = parsed,
+                unreadCarMessages = null,
+                jwtExpiresInSec = null,
+                extendedGric = if (chgExt.isNotEmpty()) mapOf("charging" to chgExt) else emptyMap(),
+                endpointStatuses = epStatuses,
+                selectedVehicle = chosen
+            )
+        } catch (exc: Exception) {
+            GricSnapshotData(
+                ok = false,
+                status = "error",
+                message = SecretMasker.redact(exc.message ?: exc.toString()).take(180),
+                vehicles = emptyList(),
+                vehicleDetail = null,
+                vehicleStatus = null,
+                unreadCarMessages = null,
+                jwtExpiresInSec = null,
+                extendedGric = emptyMap(),
+                endpointStatuses = epStatuses
+            )
+        }
+    }
+
+    suspend fun queryValleyCharge(
+        gricSecret: String,
+        lynkcoAppsecret: String = "",
+        vehicle: GricVehicleSummary? = null,
+        latitude: Double,
+        longitude: Double,
+        month: Int,
+        coordType: Int = 1
+    ): ValleyChargeResult {
+        val cleanedSecret = gricSecret.trim()
+        require(cleanedSecret.isNotEmpty()) { "未配置 GRIC_SECRET（gricSecret）" }
+        return try {
+            val (chosen, devId, jwt) = resolveVehicleAndJwt(cleanedSecret, lynkcoAppsecret, vehicle)
+                ?: return ValleyChargeResult(ok = false, message = "未查询到绑定车辆")
+            val bodyStr = buildJsonObject {
+                put("longitude", String.format(Locale.US, "%.6f", longitude))
+                put("latitude", String.format(Locale.US, "%.6f", latitude))
+                put("month", month.coerceIn(1, 12).toString())
+                put("coordType", if (coordType == 0) 0 else 1)
+            }.toString()
+            val resp = sendGricWithReauth(
+                method = "POST",
+                path = EP_GRIC_VALLEY_CHARGE,
+                targetBaseUrl = resolveVehicleBaseUrl(chosen),
+                body = bodyStr,
+                gricSecret = cleanedSecret,
+                lynkcoAppsecret = lynkcoAppsecret,
+                deviceId = devId,
+                vehicle = chosen,
+                initialJwt = jwt,
+                allow405NonJson = false
+            )
+            if (!resp.isOk()) {
+                return ValleyChargeResult(ok = false, message = formatRespError(resp).ifEmpty { "峰谷电价查询失败" })
+            }
+            val data = resp.dataElement as? JsonObject ?: JsonObject(emptyMap())
+            val optimal = strField(data, "optimalTime")
+            val parts = optimal.replace(Regex("\\s+"), "").split("-")
+            val sMatch = parts.getOrNull(0)?.let { Regex("([01]?\\d|2[0-3]):([0-5]\\d)").find(it) }
+            val eMatch = parts.getOrNull(1)?.let { Regex("([01]?\\d|2[0-3]):([0-5]\\d)").find(it) }
+            val st = sMatch?.let { "${it.groupValues[1].padStart(2, '0')}:${it.groupValues[2]}" }.orEmpty()
+            val et = eMatch?.let { "${it.groupValues[1].padStart(2, '0')}:${it.groupValues[2]}" }.orEmpty()
+            val prov = strField(data, "province")
+            val city = strField(data, "city")
+            ValleyChargeResult(
+                ok = st.isNotEmpty() && et.isNotEmpty(),
+                message = if (st.isNotEmpty() && et.isNotEmpty()) {
+                    "已获取 ${prov}${city} 波谷时段：$optimal"
+                } else {
+                    "上游未返回有效波谷时段"
+                },
+                province = prov,
+                city = city,
+                adcode = strField(data, "adcode"),
+                month = strField(data, "month").ifEmpty { month.toString() },
+                optimalTime = optimal,
+                startTime = st,
+                endTime = et
+            )
+        } catch (exc: Exception) {
+            ValleyChargeResult(ok = false, message = SecretMasker.redact(exc.message ?: exc.toString()).take(180))
+        }
+    }
+
+    suspend fun setBookingCharge(
+        gricSecret: String,
+        lynkcoAppsecret: String = "",
+        vehicle: GricVehicleSummary? = null,
+        config: BookingChargeConfig
+    ): BookingChargeResult {
+        val cleanedSecret = gricSecret.trim()
+        require(cleanedSecret.isNotEmpty()) { "未配置 GRIC_SECRET（gricSecret）" }
+        val sHm = validateHhmm(config.startTime)
+        val eHm = validateHhmm(config.endTime)
+        val v2Body = buildJsonObject {
+            put("serviceId", "ZAZ")
+            put("bookingDetailSetting", buildJsonObject {
+                put("priorityToSoc", config.priorityToSoc)
+                put("settings", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", config.groupId.coerceAtLeast(1))
+                        put("startTime", sHm)
+                        put("endTime", eHm)
+                        put("sts", if (config.enabled) 1 else 0)
+                    })
+                })
+            })
+        }.toString()
+        val v1Body = buildJsonObject {
+            put("bizType", "6")
+            put("command", if (config.enabled) "start" else "stop")
+            put("target", "100")
+            put("model", "1")
+            if (config.repeat) {
+                put("startTime", sHm)
+                put("endTime", eHm)
+                put("timerId", "2")
+            } else {
+                put("scheduledTime", sHm)
+                put("endTime", eHm)
+                put("timerId", "")
+            }
+        }.toString()
+
+        return try {
+            val (chosen, devId, jwt) = resolveVehicleAndJwt(cleanedSecret, lynkcoAppsecret, vehicle)
+                ?: return BookingChargeResult(ok = false, message = "未查询到绑定车辆")
+            val vBase = resolveVehicleBaseUrl(chosen)
+            var protocolVer = "v2"
+            var resp = sendGricWithReauth(
+                method = "POST",
+                path = EP_GRIC_CHARGE_SET_BOOKING_V2,
+                targetBaseUrl = vBase,
+                body = v2Body,
+                gricSecret = cleanedSecret,
+                lynkcoAppsecret = lynkcoAppsecret,
+                deviceId = devId,
+                vehicle = chosen,
+                initialJwt = jwt,
+                allow405NonJson = false
+            )
+            if (!resp.isOk() && RemoteControlEngine.isSyncDispatchRejection(resp)) {
+                protocolVer = "v1"
+                resp = sendGricWithReauth(
+                    method = "POST",
+                    path = EP_GRIC_CHARGE_SET_PLAN_V1,
+                    targetBaseUrl = vBase,
+                    body = v1Body,
+                    gricSecret = cleanedSecret,
+                    lynkcoAppsecret = lynkcoAppsecret,
+                    deviceId = devId,
+                    vehicle = chosen,
+                    initialJwt = jwt,
+                    allow405NonJson = false
+                )
+            }
+            if (!resp.isOk()) {
+                return BookingChargeResult(
+                    ok = false,
+                    protocolVersion = protocolVer,
+                    message = formatRespError(resp).ifEmpty { "预约充电设置失败" }
+                )
+            }
+            val dataObj = resp.dataElement as? JsonObject
+            val sessionId = dataObj?.let {
+                listOf("sessionId", "eventId", "commandId", "taskId")
+                    .firstNotNullOfOrNull { k -> strField(it, k).takeIf { s -> s.isNotEmpty() } }
+            }.orEmpty()
+            BookingChargeResult(
+                ok = true,
+                protocolVersion = protocolVer,
+                commandStatus = if (sessionId.isNotEmpty()) "processing" else "submitted",
+                sessionId = sessionId,
+                enabled = config.enabled,
+                startTime = sHm,
+                endTime = eHm,
+                message = "预约充电已${if (config.enabled) "启用" else "关闭"}（$sHm–$eHm）"
+            )
+        } catch (exc: Exception) {
+            BookingChargeResult(ok = false, message = SecretMasker.redact(exc.message ?: exc.toString()).take(180))
         }
     }
 
@@ -1601,6 +1925,7 @@ class GricApiClient(
         const val EP_GRIC_FAVORITE_VEHICLES = "/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"
         const val EP_GRIC_VEHICLE_DETAIL = "/ms-vehicle-account/api/v1.0/vehicle-detail"
         const val EP_GRIC_VEHICLE_STATUS_LATEST = "/ms-vehicle-status/api/v2.0/vehicle/status/latest"
+        const val EP_GRIC_VEHICLE_STATUS_QRVS = "/ms-vehicle-status/api/v1.0/vehicle/status/qrvs"
         const val EP_GRIC_MESSAGE_COUNT = "/ms-app-message-center/api/v1.0/car/message/messageCount"
         const val EP_GRIC_MESSAGE_COUNT_V2 = "/ms-app-message-center/api/v2.0/car/message/messageCount"
 
@@ -1622,6 +1947,9 @@ class GricApiClient(
         const val EP_GRIC_CHARGE_PLAN_NEW = "/ms-charge-manage/api/v1.0/charge/getChargingPlanNew"
         const val EP_GRIC_CHARGE_ONCE_PLAN = "/ms-charge-manage/api/v1.0/charge/getOnceChargingPlan"
         const val EP_GRIC_CHARGE_BOOKING = "/ms-charge-manage/api/v2.0/charge/getBookingCharge"
+        const val EP_GRIC_CHARGE_SET_BOOKING_V2 = "/ms-charge-manage/api/v2.0/charge/setBookingCharge"
+        const val EP_GRIC_CHARGE_SET_PLAN_V1 = "/ms-charge-manage/api/v1.0/charge/setChargingPlan"
+        const val EP_GRIC_VALLEY_CHARGE = "/ms-ai-cloud/api/v1.0/trough/charge"
         const val EP_GRIC_CHARGE_TRAVEL_PLAN_V2 = "/ms-charge-manage/api/v2.0/charge/getTravelPlan"
         const val EP_GRIC_CHARGE_TRAVEL_PLAN_NEW = "/ms-charge-manage/api/v1.0/charge/getLatestTravelPlanNew"
         const val EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2 = "/ms-charge-manage/api/v2.0/charge/setTravelPlan"

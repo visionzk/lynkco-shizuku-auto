@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -89,8 +90,6 @@ fun TripAndGuardScreen(
         if (!canQueryVehicle) return@LaunchedEffect
         if (subTab == 0 && vehicleState.trips.isEmpty() && !vehicleState.tripsLoading && vehicleState.tripsError.isEmpty()) {
             viewModel.loadTripsPage(1)
-        } else if (subTab == 1 && vehicleState.chargeRecords.isEmpty() && !vehicleState.chargeRecordsLoading && vehicleState.chargeRecordsError.isEmpty()) {
-            viewModel.loadChargeRecordsPage(1)
         }
     }
 
@@ -126,7 +125,7 @@ fun TripAndGuardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "离线 GPS 轨迹",
+                            text = "GPS 轨迹与位置",
                             color = colors.ink,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold
@@ -151,7 +150,8 @@ fun TripAndGuardScreen(
         }
     }
 
-    val subTabs = listOf("行程与轨迹", "充电记录", "车机与哨兵")
+    // 充电记录暂时隐藏（底层 API 与解析代码保留）
+    val subTabs = listOf("行程与轨迹", "车机与哨兵")
 
     Column(
         modifier = modifier
@@ -195,8 +195,7 @@ fun TripAndGuardScreen(
                         onClick = {
                             when (subTab) {
                                 0 -> viewModel.loadTripsPage(1)
-                                1 -> viewModel.loadChargeRecordsPage(1)
-                                else -> viewModel.refreshVehicleSnapshot(forceRefresh = true)
+                                else -> viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = false)
                             }
                         }
                     )
@@ -282,11 +281,6 @@ fun TripAndGuardScreen(
                         activeTrackTripTitle = title
                         viewModel.loadTrackPoints(trip)
                     }
-                )
-                1 -> ChargingRecordsSection(
-                    snapshot = snapshot,
-                    vehicleState = vehicleState,
-                    onLoadChargePage = { page -> viewModel.loadChargeRecordsPage(page) }
                 )
                 else -> VehicleGuardSection(
                     snapshot = snapshot,
@@ -382,7 +376,38 @@ private fun TripsLogsSection(
                     }
                 }
 
-                val routeLine = listOf(trip.startAddress, trip.endAddress)
+                val context = LocalContext.current
+                var resolvedStart by remember(trip.tripId, trip.startAddress, trip.startLatitude, trip.startLongitude) {
+                    mutableStateOf(trip.startAddress)
+                }
+                var resolvedEnd by remember(trip.tripId, trip.endAddress, trip.endLatitude, trip.endLongitude) {
+                    mutableStateOf(trip.endAddress)
+                }
+                LaunchedEffect(trip.tripId, trip.startAddress, trip.startLatitude, trip.startLongitude, trip.endAddress, trip.endLatitude, trip.endLongitude) {
+                    if (resolvedStart.isBlank() && trip.startLatitude != null && trip.startLongitude != null) {
+                        val addr = LocationGeocodeHelper.resolveAddress(context, trip.startLatitude, trip.startLongitude)
+                        if (addr.isNotBlank()) resolvedStart = addr
+                    }
+                    if (resolvedEnd.isBlank() && trip.endLatitude != null && trip.endLongitude != null) {
+                        val addr = LocationGeocodeHelper.resolveAddress(context, trip.endLatitude, trip.endLongitude)
+                        if (addr.isNotBlank()) resolvedEnd = addr
+                    }
+                }
+                val startDisplay = resolvedStart.ifBlank {
+                    if (trip.startLatitude != null && trip.startLongitude != null) {
+                        LocationGeocodeHelper.formatCoords(trip.startLatitude, trip.startLongitude)
+                    } else {
+                        ""
+                    }
+                }
+                val endDisplay = resolvedEnd.ifBlank {
+                    if (trip.endLatitude != null && trip.endLongitude != null) {
+                        LocationGeocodeHelper.formatCoords(trip.endLatitude, trip.endLongitude)
+                    } else {
+                        ""
+                    }
+                }
+                val routeLine = listOf(startDisplay, endDisplay)
                     .filter { it.isNotBlank() }
                     .joinToString(" → ")
                 if (routeLine.isNotBlank()) {

@@ -26,6 +26,7 @@ import io.github.lkyauto.lynkco.ota.OtaManifest
 import io.github.lkyauto.lynkco.ota.OtaUpdatePolicy
 import io.github.lkyauto.lynkco.protocol.AccountSessionController
 import io.github.lkyauto.lynkco.protocol.BackendResult
+import io.github.lkyauto.lynkco.protocol.BookingChargeConfig
 import io.github.lkyauto.lynkco.protocol.CloudAccountSummary
 import io.github.lkyauto.lynkco.protocol.CloudApiResult
 import io.github.lkyauto.lynkco.protocol.CloudRunLogItem
@@ -47,6 +48,7 @@ import io.github.lkyauto.lynkco.protocol.GricPagedChargeRecordsResult
 import io.github.lkyauto.lynkco.protocol.GricPagedTripsResult
 import io.github.lkyauto.lynkco.protocol.GricTrackPointsResult
 import io.github.lkyauto.lynkco.protocol.LocalCredentialPolicy
+import io.github.lkyauto.lynkco.protocol.ManualRefreshBurstLimiter
 import io.github.lkyauto.lynkco.protocol.MobileLinkCrypto
 import io.github.lkyauto.lynkco.protocol.MobilePairController
 import io.github.lkyauto.lynkco.protocol.MobilePairCrypto
@@ -61,6 +63,7 @@ import io.github.lkyauto.lynkco.protocol.RemoteControlEngine
 import io.github.lkyauto.lynkco.protocol.RemoteControlResult
 import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
 import io.github.lkyauto.lynkco.protocol.SessionProbeResult
+import io.github.lkyauto.lynkco.protocol.ValleyChargeResult
 import io.github.lkyauto.lynkco.protocol.VehicleController
 import io.github.lkyauto.lynkco.protocol.VehicleSnapshot
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
@@ -84,6 +87,7 @@ import io.github.lkyauto.lynkco.state.LegalConsentCoordinator
 import io.github.lkyauto.lynkco.state.LynkCoClock
 import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_VERSION
 import io.github.lkyauto.lynkco.state.RunRecord
+import io.github.lkyauto.lynkco.state.ScheduleWindowMode
 import io.github.lkyauto.lynkco.state.SecretMasker
 import io.github.lkyauto.lynkco.state.ShareMode
 import kotlinx.serialization.json.JsonArray
@@ -187,7 +191,10 @@ data class UiState(
     val pendingCloudBindDeviceName: String = "",
     val cloudBindSuccessSeq: Int = 0,
     val selectedVehicleVin: String = "",
-    val carFlashSeq: Int = 0
+    val carFlashSeq: Int = 0,
+    val valleyChargeResult: ValleyChargeResult? = null,
+    val valleyChargeLoading: Boolean = false,
+    val bookingChargeSaving: Boolean = false
 )
 
 class MainViewModel(
@@ -195,6 +202,7 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val configMutex = Mutex()
+    private val manualRefreshBurstLimiter = ManualRefreshBurstLimiter()
     private val autoOtaCheckTriggered = AtomicBoolean(false)
     private val autoVehicleRefreshTriggered = AtomicBoolean(false)
     private val otaCheckInFlight = AtomicBoolean(false)
@@ -283,13 +291,19 @@ class MainViewModel(
             val nextText = when {
                 isCloudLinked -> "云端零顶号托管"
                 cfg.scheduleEnabled -> {
+                    val (effH, effM) = DailyAlarmScheduler.resolveEffectiveHourMinute(cfg)
                     val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
-                        cfg.scheduleHour,
-                        cfg.scheduleMinute,
+                        effH,
+                        effM,
                         ZonedDateTime.now()
                     )
                     val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
-                    dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    val formatted = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    if (DailyAlarmScheduler.isDynamicScheduleEffective(cfg)) {
+                        "动态错峰 ${cfg.scheduleWindowMode.label} · $formatted"
+                    } else {
+                        formatted
+                    }
                 }
                 else -> "未开启定时"
             }
@@ -955,12 +969,39 @@ class MainViewModel(
         }
     }
 
-    fun refreshVehicleSnapshot(forceRefresh: Boolean = true) {
+    fun refreshVehicleSnapshot(
+        forceRefresh: Boolean = true,
+        fastOnly: Boolean = true,
+        bypassBurstLimit: Boolean = false
+    ) {
         if (container.vehicleController.uiState.value.isLoading) return
+        if (!bypassBurstLimit) {
+            val decision = manualRefreshBurstLimiter.checkAndHit()
+            if (!decision.allowed) {
+                setBanner("连续刷新次数已达 3 次，请在 ${decision.retryAfterSec} 秒后再试")
+                return
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = container.configStore.load()
             if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
-                refreshCloudVehicleSnapshotInternal(forceRefresh = forceRefresh, showToast = true)
+                refreshCloudVehicleSnapshotInternal(
+                    forceRefresh = forceRefresh,
+                    mode = if (fastOnly) "fast" else "full",
+                    showToast = true
+                )
+                return@launch
+            }
+            if (fastOnly) {
+                setBanner("正在极速同步实时车况...")
+                val snap = container.vehicleController.refreshFastStatus()
+                val msg = if (snap.ok) {
+                    "实时车况已极速同步"
+                } else {
+                    "刷新车况失败：${snap.errorMessage}"
+                }
+                setBanner(msg)
+                refreshAll()
                 return@launch
             }
             setBanner("正在刷新车辆档案与实时车况...")
@@ -1287,6 +1328,7 @@ class MainViewModel(
                     val el = anyToJsonElement(v) ?: return@mapNotNull null
                     k to el
                 }.toMap()
+                val prevUpdatedAt = container.vehicleController.uiState.value.snapshot?.gricVehicleStatus?.updatedAt
                 when (val res = repo.executeRemoteControl(action, jsonParams, confirmAck = true, pinCode = pinCode.trim())) {
                     is BackendResult.Fresh -> {
                         val mapped = parseCloudRemoteControlResult(action, res.data)
@@ -1299,9 +1341,38 @@ class MainViewModel(
                             dailyUsed = dailyUsed,
                             dailyLimit = dailyLimit
                         )
-                        // Apply 15s optimistic lock/unlock overlay immediately so CarHomeScreen updates without flicker
-                        container.vehicleController.uiState.value.snapshot?.let { curSnap ->
-                            container.vehicleController.applyExternalSnapshot(repo.client.applyOptimisticOverlay(curSnap))
+                        if (mapped.ok) {
+                            // Apply 15s optimistic overlay immediately so CarHomeScreen flips without flicker
+                            container.vehicleController.uiState.value.snapshot?.let { curSnap ->
+                                container.vehicleController.applyExternalSnapshot(repo.client.applyOptimisticOverlay(curSnap))
+                            }
+                            val snapObj = (res.data["refreshed_snapshot"] as? JsonObject)
+                                ?: (res.data["snapshot"] as? JsonObject)
+                            if (snapObj != null) {
+                                val parsedSnap = repo.client.parseVehicleSnapshot(snapObj)
+                                val nextUpdatedAt = parsedSnap.gricVehicleStatus?.updatedAt
+                                if (!nextUpdatedAt.isNullOrBlank() && nextUpdatedAt != prevUpdatedAt) {
+                                    container.vehicleController.applyExternalSnapshot(parsedSnap)
+                                } else {
+                                    container.vehicleController.applyExternalSnapshot(repo.client.applyOptimisticOverlay(parsedSnap))
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        delay(1_500L)
+                                        refreshCloudVehicleSnapshotInternal(forceRefresh = true, mode = "fast", showToast = false)
+                                    }
+                                }
+                            } else {
+                                viewModelScope.launch(Dispatchers.IO) {
+                                    refreshCloudVehicleSnapshotInternal(forceRefresh = true, mode = "fast", showToast = false)
+                                    val afterFirst = container.vehicleController.uiState.value.snapshot?.gricVehicleStatus?.updatedAt
+                                    if (afterFirst == prevUpdatedAt) {
+                                        container.vehicleController.uiState.value.snapshot?.let { cur ->
+                                            container.vehicleController.applyExternalSnapshot(repo.client.applyOptimisticOverlay(cur))
+                                        }
+                                        delay(1_500L)
+                                        refreshCloudVehicleSnapshotInternal(forceRefresh = true, mode = "fast", showToast = false)
+                                    }
+                                }
+                            }
                         }
                         setBanner(mapped.message.ifBlank { if (mapped.ok) "云端车控指令已发送" else "云端车控执行失败" })
                     }
@@ -1331,8 +1402,126 @@ class MainViewModel(
                 }
                 return@launch
             }
+            val prevUpdatedAt = container.vehicleController.uiState.value.snapshot?.gricVehicleStatus?.updatedAt
             val res = container.remoteControlController.executeAction(action, params, pinCode)
             setBanner(res.message.ifBlank { if (res.ok) "指令已发送" else "指令失败" })
+            if (res.ok) {
+                container.vehicleController.applyOptimisticActionOverlay(action, params)
+                viewModelScope.launch(Dispatchers.IO) {
+                    val fastSnap = container.vehicleController.refreshFastStatus()
+                    if (fastSnap.gricVehicleStatus?.updatedAt == prevUpdatedAt) {
+                        container.vehicleController.applyOptimisticActionOverlay(action, params)
+                        delay(1_500L)
+                        container.vehicleController.refreshFastStatus()
+                    }
+                }
+            }
+        }
+    }
+
+    fun queryValleyCharge() {
+        if (_state.value.valleyChargeLoading) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(valleyChargeLoading = true) }
+            try {
+                val cfg = container.configStore.load()
+                val pos = container.vehicleController.uiState.value.snapshot?.gricVehicleStatus?.position
+                val month = LynkCoClock.today().monthValue
+                if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                    val repo = container.getCloudBackendRepository(cfg) ?: run {
+                        setBanner("未配置云端联动地址，请先扫码绑定")
+                        return@launch
+                    }
+                    val coordType = if (pos?.marsCoordinates == false) 0 else 1
+                    when (val res = repo.queryValleyCharge(pos?.latitude, pos?.longitude, month, coordType)) {
+                        is BackendResult.Fresh -> {
+                            val d = res.data
+                            val result = ValleyChargeResult(
+                                ok = (d["ok"] as? JsonPrimitive)?.booleanOrNull == true,
+                                message = (d["message"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                province = (d["province"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                city = (d["city"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                adcode = (d["adcode"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                month = (d["month"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                optimalTime = (d["optimal_time"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                startTime = (d["start_time"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                endTime = (d["end_time"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                            )
+                            _state.update { it.copy(valleyChargeResult = result) }
+                            setBanner(result.message.ifBlank { if (result.ok) "已获取波谷充电时段" else "未获取到波谷时段" })
+                        }
+                        is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                        is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                        is BackendResult.Error -> {
+                            _state.update { it.copy(valleyChargeResult = ValleyChargeResult(ok = false, message = res.message)) }
+                            setBanner(res.message)
+                        }
+                        is BackendResult.CachedOffline -> Unit
+                    }
+                } else {
+                    val lat = pos?.latitude
+                    val lng = pos?.longitude
+                    if (lat == null || lng == null) {
+                        val err = ValleyChargeResult(ok = false, message = "暂无车辆 GPS 定位，无法查询当地波谷时段，请先刷新车况")
+                        _state.update { it.copy(valleyChargeResult = err) }
+                        setBanner(err.message)
+                        return@launch
+                    }
+                    val coordType = if (pos.marsCoordinates == false) 0 else 1
+                    val result = container.remoteControlController.queryValleyCharge(
+                        latitude = lat,
+                        longitude = lng,
+                        month = month,
+                        coordType = coordType
+                    )
+                    _state.update { it.copy(valleyChargeResult = result) }
+                    setBanner(result.message.ifBlank { if (result.ok) "已获取波谷充电时段" else "未获取到波谷时段" })
+                }
+            } finally {
+                _state.update { it.copy(valleyChargeLoading = false) }
+            }
+        }
+    }
+
+    fun saveBookingCharge(bookingConfig: BookingChargeConfig) {
+        if (_state.value.bookingChargeSaving) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(bookingChargeSaving = true) }
+            try {
+                val cfg = container.configStore.load()
+                if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                    val repo = container.getCloudBackendRepository(cfg) ?: run {
+                        setBanner("未配置云端联动地址，请先扫码绑定")
+                        return@launch
+                    }
+                    when (val res = repo.saveBookingCharge(bookingConfig, confirmAck = true)) {
+                        is BackendResult.Fresh -> {
+                            val ok = (res.data["ok"] as? JsonPrimitive)?.booleanOrNull == true
+                            val msg = (res.data["message"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                            val snapObj = (res.data["refreshed_snapshot"] as? JsonObject)
+                                ?: (res.data["snapshot"] as? JsonObject)
+                            if (snapObj != null) {
+                                container.vehicleController.applyExternalSnapshot(repo.client.parseVehicleSnapshot(snapObj))
+                            } else if (ok) {
+                                refreshCloudVehicleSnapshotInternal(forceRefresh = true, mode = "fast", showToast = false)
+                            }
+                            setBanner(msg.ifBlank { if (ok) "预约充电已保存" else "预约充电保存失败" })
+                        }
+                        is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                        is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                        is BackendResult.Error -> setBanner(res.message)
+                        is BackendResult.CachedOffline -> Unit
+                    }
+                } else {
+                    val result = container.remoteControlController.setBookingCharge(bookingConfig)
+                    setBanner(result.message.ifBlank { if (result.ok) "预约充电已保存" else "预约充电保存失败" })
+                    if (result.ok) {
+                        container.vehicleController.refreshFastStatus()
+                    }
+                }
+            } finally {
+                _state.update { it.copy(bookingChargeSaving = false) }
+            }
         }
     }
 
@@ -1858,6 +2047,52 @@ class MainViewModel(
         }
     }
 
+    fun applyScheduleWindowMode(mode: ScheduleWindowMode) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = container.configStore.load()
+            if (mode != ScheduleWindowMode.FIXED && cur.executionMode != ExecutionMode.PROTOCOL_API) {
+                setBanner("动态随机时间仅支持 Token 协议模式")
+                return@launch
+            }
+            var nextDesc = "未开启定时"
+            var blockedByGuard = false
+            var assignedDyn: Int? = null
+            configMutex.withLock {
+                var updated = container.configStore.update {
+                    it.copy(
+                        scheduleWindowMode = mode,
+                        nextDynamicTriggerMinuteOfDay = if (mode == ScheduleWindowMode.FIXED) null else it.nextDynamicTriggerMinuteOfDay
+                    )
+                }
+                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
+                    val triggerAt = container.alarmScheduler.scheduleNextDaily(
+                        updated,
+                        onDynamicMinuteAssigned = { dynMin -> assignedDyn = dynMin }
+                    )
+                    updated = container.configStore.update {
+                        it.copy(nextDynamicTriggerMinuteOfDay = assignedDyn)
+                    }
+                    if (triggerAt != null) {
+                        val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
+                        nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    }
+                } else {
+                    blockedByGuard = true
+                    container.alarmScheduler.cancelAll()
+                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
+                }
+            }
+            setBanner(
+                when {
+                    blockedByGuard -> "签到时间模式已保存，但当前模式或合规状态未满足本地闹钟条件"
+                    mode == ScheduleWindowMode.FIXED -> "已切回固定精确时刻 · 下次唤醒：$nextDesc"
+                    else -> "已启用动态错峰（${mode.label} ${mode.rangeText}）· 下次预计：$nextDesc"
+                }
+            )
+            refreshAll()
+        }
+    }
+
     fun applyScheduleTime(hour: Int, minute: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val safeH = hour.coerceIn(0, 23)
@@ -1866,7 +2101,13 @@ class MainViewModel(
             var blockedByGuard = false
             configMutex.withLock {
                 val updated = container.configStore.update {
-                    it.copy(scheduleEnabled = true, scheduleHour = safeH, scheduleMinute = safeM)
+                    it.copy(
+                        scheduleEnabled = true,
+                        scheduleHour = safeH,
+                        scheduleMinute = safeM,
+                        scheduleWindowMode = ScheduleWindowMode.FIXED,
+                        nextDynamicTriggerMinuteOfDay = null
+                    )
                 }
                 if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
                     val triggerAt = container.alarmScheduler.scheduleNextDaily(updated)
@@ -2500,14 +2741,18 @@ class MainViewModel(
         }
     }
 
-    private suspend fun refreshCloudVehicleSnapshotInternal(forceRefresh: Boolean, showToast: Boolean) {
+    private suspend fun refreshCloudVehicleSnapshotInternal(
+        forceRefresh: Boolean,
+        mode: String = "fast",
+        showToast: Boolean
+    ) {
         val cfg = container.configStore.load()
         val repo = container.getCloudBackendRepository(cfg) ?: run {
             if (showToast) setBanner("尚未配置云端联动服务器，请先扫码绑定")
             return
         }
         container.vehicleController.setExternalLoading(snapshotLoading = true)
-        when (val res = repo.fetchSnapshot(forceRefresh = forceRefresh)) {
+        when (val res = repo.fetchSnapshot(forceRefresh = forceRefresh, mode = mode)) {
             is BackendResult.Fresh -> {
                 container.vehicleController.applyExternalSnapshot(res.data)
                 _state.update {

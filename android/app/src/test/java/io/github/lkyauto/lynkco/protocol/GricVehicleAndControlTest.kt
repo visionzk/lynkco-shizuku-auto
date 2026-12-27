@@ -420,7 +420,7 @@ class GricVehicleAndControlTest {
 
     @Test
     fun remoteControlEngineCoversAll20ActionsRoutingFallbackAndStrictCmdTimeoutPrecedence() = runTest {
-        assertEquals(20, RemoteControlEngine.REMOTE_CONTROL_ACTIONS.size)
+        assertEquals(23, RemoteControlEngine.REMOTE_CONTROL_ACTIONS.size)
 
         // Parameter validation boundaries
         val invalidTemp = runCatching {
@@ -666,14 +666,26 @@ class GricVehicleAndControlTest {
             assertEquals(1, logs.size)
             assertFalse(logs[0].message.contains("654321"))
 
-            // 10s cooldown blocks immediate second manual control
+            // Normal action cooldown (1s) blocks immediate second normal control
             val cooldownBlocked = rcController.executeAction("find_car_flash")
             assertFalse(cooldownBlocked.ok)
             assertTrue(cooldownBlocked.message.contains("频繁"))
 
-            // Advance 11 seconds -> allowed
-            nowMs += 11_000L
+            // Advance 1.5s -> normal action allowed
+            nowMs += 1_500L
             assertTrue(rcController.executeAction("find_car_flash").ok)
+
+            // Risky action (unlock_doors) has independent 3s cooldown
+            assertTrue(rcController.executeAction("unlock_doors").ok)
+            nowMs += 1_500L
+            val riskyBlocked = rcController.executeAction("unlock_doors")
+            assertFalse(riskyBlocked.ok)
+            assertTrue(riskyBlocked.message.contains("频繁"))
+            // Normal action is unaffected after 1.5s
+            assertTrue(rcController.executeAction("lock_doors").ok)
+            nowMs += 2_000L
+            assertTrue(rcController.executeAction("unlock_doors").ok)
+            nowMs += 4_000L
 
             // Departure plan: native_fallback with ONLY batteryWarm & NO local comfort action -> localFallbackActive MUST be false!
             val bwOnlySave = rcController.saveDeparturePlan(

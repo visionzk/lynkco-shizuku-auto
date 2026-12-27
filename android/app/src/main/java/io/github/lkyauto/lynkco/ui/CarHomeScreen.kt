@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -41,6 +43,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -87,7 +90,13 @@ fun CarHomeScreen(
     val colors = MistTheme.colors
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val activity = LocalContext.current as? FragmentActivity
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+
+    var lowerPullPx by remember { mutableFloatStateOf(0f) }
+    val pullRefreshThresholdPx = with(density) { 64.dp.toPx() }
+    val pullRefreshMaxPx = with(density) { 96.dp.toPx() }
+    val scrollState = rememberScrollState()
 
     val cfg = uiState.config
     val features = remember(cfg) { resolveEffectiveFeatures(cfg) }
@@ -97,6 +106,18 @@ fun CarHomeScreen(
     val security = vs?.security
     val climate = vs?.climate
     val charging = vs?.charging
+
+    var resolvedVehicleAddress by remember { mutableStateOf("") }
+    val posLat = vs?.position?.latitude
+    val posLng = vs?.position?.longitude
+    val posMars = vs?.position?.marsCoordinates
+    LaunchedEffect(posLat, posLng) {
+        if (posLat != null && posLng != null) {
+            resolvedVehicleAddress = LocationGeocodeHelper.resolveAddress(context, posLat, posLng)
+        } else {
+            resolvedVehicleAddress = ""
+        }
+    }
 
     val boundVehicles = remember(snapshot) { extractBoundVehicleOptions(snapshot) }
     val activeBoundVehicle = remember(boundVehicles, uiState.selectedVehicleVin) {
@@ -327,7 +348,7 @@ fun CarHomeScreen(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = 24.dp)
             .padding(top = 12.dp, bottom = 108.dp)
     ) {
@@ -480,9 +501,25 @@ fun CarHomeScreen(
                     } else {
                         climate?.interiorTempC?.let { add("车内 ${formatWholeOrOne(it)}°C") }
                     }
-                    if (!isDriving && charging?.isCharging == true) {
-                        val kw = charging.powerKw?.let { " ${formatWholeOrOne(it)}kW" }.orEmpty()
-                        add("充电中$kw")
+                    if (!isDriving && charging != null) {
+                        val chgShort = when {
+                            charging.chargePhaseCode == "super_charging" -> {
+                                val kw = charging.powerKw?.let { " ${formatWholeOrOne(it)}kW" }.orEmpty()
+                                "超充中$kw"
+                            }
+                            charging.isCharging == true -> {
+                                val kw = charging.powerKw?.let { " ${formatWholeOrOne(it)}kW" }.orEmpty()
+                                "充电中$kw"
+                            }
+                            charging.isScheduledCharging == true || charging.chargePhaseCode == "scheduled" -> "预约充电中"
+                            charging.chargePhaseCode == "heating" -> "电池预热中"
+                            charging.chargePhaseCode == "completed" -> "充电完成"
+                            charging.chargePhaseCode == "fault" -> "充电故障"
+                            charging.chargePhaseCode == "discharging" -> "对外放电中"
+                            charging.isPluggedIn == true -> "已插枪未充"
+                            else -> ""
+                        }
+                        if (chgShort.isNotBlank()) add(chgShort)
                     }
                 }.joinToString(" · ")
             }
@@ -581,11 +618,20 @@ fun CarHomeScreen(
                 )
             }
 
-            // 4 Frameless Circular Quick-Control Buttons (strictly hidden when remote control disabled!)
+            // 4 Frameless Circular Quick-Control Buttons (divider zone: consumes vertical drag so neither tire-pressure nor pull-to-refresh triggers)
             if (features.remoteControl) {
                 Spacer(modifier = Modifier.height(18.dp))
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
-                Spacer(modifier = Modifier.height(14.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures { change, _ ->
+                                change.consume()
+                            }
+                        }
+                        .padding(top = 14.dp, bottom = 14.dp)
+                ) {
 
                 fun ensureDisclaimerOrDispatch(block: () -> Unit) {
                     when {
@@ -659,7 +705,13 @@ fun CarHomeScreen(
                             "lock_doors" -> if (security?.centralLocked == true) "已锁车" else "锁车"
                             "climate_toggle" -> if (isAcOn) "空调已开" else "空调"
                             "unlock_trunk" -> if (security?.trunkOpen == true) "尾门已开" else "开尾门"
-                            "charge_toggle" -> if (charging?.isCharging == true) "充电中" else "充电开关"
+                            "charge_toggle" -> when {
+                                charging?.chargePhaseCode == "super_charging" -> "超充中"
+                                charging?.isCharging == true -> "充电中"
+                                charging?.isScheduledCharging == true || charging?.chargePhaseCode == "scheduled" -> "预约中"
+                                charging?.isPluggedIn == true -> "开始充电"
+                                else -> "充电开关"
+                            }
                             else -> spec.label
                         }
                         val isActive = when (spec.id) {
@@ -690,11 +742,112 @@ fun CarHomeScreen(
                         )
                     }
                 }
+                }
+            }
+
+            // Lower Zone: Independent Pull-to-Refresh for Vehicle Status (only when in Side view)
+            val canPullLower = belowControlsInteractive && !vehicleState.isLoading
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(canPullLower) {
+                        if (!canPullLower) return@pointerInput
+                        detectVerticalDragGestures(
+                            onDragEnd = {
+                                if (lowerPullPx >= pullRefreshThresholdPx) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = true)
+                                }
+                                lowerPullPx = 0f
+                            },
+                            onDragCancel = { lowerPullPx = 0f },
+                            onVerticalDrag = { change, dragAmount ->
+                                if (scrollState.value == 0 && (dragAmount > 0f || lowerPullPx > 0f)) {
+                                    change.consume()
+                                    lowerPullPx = (lowerPullPx + dragAmount * 0.55f).coerceIn(0f, pullRefreshMaxPx)
+                                }
+                            }
+                        )
+                    }
+                    .graphicsLayer {
+                        translationY = lowerPullPx * 0.45f
+                    }
+            ) {
+            if (lowerPullPx > 8f || vehicleState.isLoading) {
+                val hintTxt = when {
+                    vehicleState.isLoading -> "正在极速同步实时车况…"
+                    lowerPullPx >= pullRefreshThresholdPx -> "松开立即刷新实时车况"
+                    else -> "继续下拉刷新车况"
+                }
+                Text(
+                    text = hintTxt,
+                    color = colors.muted,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 6.dp, bottom = 4.dp)
+                )
             }
 
             // Hairline Editorial Summary Rows
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+            // Current Vehicle Location Row (with Geocoder Chinese address + tap to open Map App)
+            val locDisplayValue = remember(posLat, posLng, resolvedVehicleAddress) {
+                when {
+                    posLat == null || posLng == null -> "暂无定位"
+                    resolvedVehicleAddress.isNotBlank() -> "${resolvedVehicleAddress.take(20)} ›"
+                    else -> "${LocationGeocodeHelper.formatCoords(posLat, posLng)} ›"
+                }
+            }
+            HairlineSummaryRow(
+                label = "车辆位置",
+                value = locDisplayValue,
+                isMonospace = resolvedVehicleAddress.isBlank(),
+                onClick = if (posLat != null && posLng != null && belowControlsInteractive) {
+                    {
+                        LocationGeocodeHelper.openInMapApp(
+                            context = context,
+                            lat = posLat,
+                            lng = posLng,
+                            label = resolvedVehicleAddress.ifBlank { "爱车位置" },
+                            marsCoordinates = posMars
+                        )
+                    }
+                } else {
+                    null
+                }
+            )
+            HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+            // Charging State Detail Row
+            if (charging != null) {
+                val chgDetailText = remember(charging) {
+                    val base = charging.chargeStatusLabel.ifBlank {
+                        when {
+                            charging.isCharging == true -> "充电中"
+                            charging.isPluggedIn == true -> "已插枪未充电"
+                            else -> "未插枪"
+                        }
+                    }
+                    val extras = buildList {
+                        charging.powerKw?.takeIf { it > 0.0 }?.let { add("${formatWholeOrOne(it)} kW") }
+                        charging.timeToFullMin?.takeIf { it > 0 }?.let { add("约 ${it} 分钟") }
+                        if (charging.scheduledStart.isNotBlank() && charging.scheduledEnd.isNotBlank()) {
+                            add("${charging.scheduledStart}–${charging.scheduledEnd}")
+                        }
+                        charging.targetSoc?.let { add("上限 ${it}%") }
+                    }
+                    if (extras.isNotEmpty()) "$base · ${extras.joinToString(" · ")}" else base
+                }
+                HairlineSummaryRow(
+                    label = "充电状态",
+                    value = chgDetailText,
+                    isMonospace = true
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+            }
 
             HairlineSummaryRow(
                 label = "总里程 ODO",
@@ -741,6 +894,7 @@ fun CarHomeScreen(
                     isMonospace = true
                 )
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
+            }
             }
         }
     }

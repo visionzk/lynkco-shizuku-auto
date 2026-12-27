@@ -1190,16 +1190,29 @@
         addKv(energyDl, "动力电池温度", `${energy.hv_battery_temp_c ?? energy.battery_temp_c ?? energy.battery_temp_smart_c}°C`, "tnum");
       }
       if (hasVal(energy.soh_pct)) addKv(energyDl, "电池健康度 SOH", `${energy.soh_pct}%`, "tnum");
-      let chgText = chg.status || "--";
-      if (chg.is_charging === true) {
+      let chgText = chg.charge_status_label || chg.status || "--";
+      if (chg.charge_phase_code === "super_charging" || chg.is_charging === true) {
         const extras = [];
         if (hasVal(chg.power_kw)) extras.push(`${chg.power_kw} kW`);
         if (hasVal(chg.time_to_full_min)) extras.push(`约 ${chg.time_to_full_min} 分钟充满`);
-        chgText = extras.length > 0 ? `充电中（${extras.join(" · ")}）` : "充电中";
-      } else if (chg.is_charging === false) {
-        chgText = "未充电";
+        const baseLbl = chg.charge_status_label || "充电中";
+        chgText = extras.length > 0 ? `${baseLbl}（${extras.join(" · ")}）` : baseLbl;
+      } else if (chg.charge_phase_code === "scheduled" || chg.is_scheduled_charging === true) {
+        const winTxt = (chg.scheduled_start && chg.scheduled_end) ? `（${chg.scheduled_start}–${chg.scheduled_end}）` : "";
+        chgText = `预约充电中${winTxt}`;
+      } else if (!chg.charge_status_label && chg.is_charging === false) {
+        chgText = chg.is_plugged_in === true ? "已插枪未充电" : "未充电";
       }
       addKv(energyDl, "充电状态", chgText);
+      if (chg.health_charging_active !== undefined && chg.health_charging_active !== null) {
+        addKv(energyDl, "健康充电", chg.health_charging_active ? "已开启" : "未开启");
+      }
+      if (hasVal(chg.target_soc)) {
+        addKv(energyDl, "充电目标上限", `${chg.target_soc}%`, "tnum");
+      }
+      if (typeof syncChargeManagerPanel === "function") {
+        syncChargeManagerPanel(chg);
+      }
       if (hasVal(energy.charge_mode || chg.charge_mode)) addKv(energyDl, "充电模式", energy.charge_mode || chg.charge_mode);
       if (hasVal(energy.charge_lid_status || chg.charge_lid_status)) addKv(energyDl, "充电口盖", energy.charge_lid_status || chg.charge_lid_status);
       if (energy.discharging === true || chg.discharging === true) addKv(energyDl, "对外放电", "放电中");
@@ -4510,6 +4523,14 @@
     document.getElementById("scheduler-paused-banner").hidden = !info.scheduler_paused;
 
     const allowCustom = Boolean(info.allow_custom_time);
+    const userPairSrvWrap = document.getElementById("user-pair-server-wrap");
+    if (userPairSrvWrap) {
+      userPairSrvWrap.hidden = !Boolean(info.allow_user_server_pair_secrets);
+    }
+    const userPairUseSrv = document.getElementById("user-pair-use-server");
+    if (userPairUseSrv && !info.allow_user_server_pair_secrets) {
+      userPairUseSrv.checked = false;
+    }
     for (const selId of ["sms-window", "json-window", "set-window"]) {
       const sel = document.getElementById(selId);
       const customOpt = sel ? sel.querySelector('option[value="custom"]') : null;
@@ -6688,6 +6709,12 @@
           state.rcPendingAction = null;
           await closeDialogSmooth(rcConfirmDialog);
           renderRcFeedback(res);
+          const refreshedSnap = res.refreshed_snapshot || res.snapshot;
+          if (refreshedSnap && typeof refreshedSnap === "object") {
+            if (state.account) state.account.vehicle_snapshot = refreshedSnap;
+            state.lastVehicleRenderKey = "";
+            renderVehicleCard(refreshedSnap, Boolean(state.account?.gric_configured ?? true));
+          }
           showToast(res.message || "车控指令已发送", res.ok ? "success" : "warning");
           await refreshAccountOnly();
         } catch (err) {
@@ -7229,42 +7256,322 @@
       }
     });
 
-    // 车辆档案与可选 GRIC 实时车联：只读抓取
+    // 车辆档案与可选 GRIC 实时车联：极速刷新（连续 3 次刷新触发 5s 冷却）与完整档案体检
+    async function triggerVehicleSnapshotRefresh(mode) {
+      const btn = document.getElementById("btn-vehicle-refresh");
+      const fullBtn = document.getElementById("btn-vehicle-refresh-full");
+      if (btn) {
+        btn.dataset.busy = "1";
+        btn.disabled = true;
+      }
+      if (fullBtn) fullBtn.disabled = true;
+      showToast(
+        mode === "fast" ? "正在极速刷新实时车况…" : "正在只读抓取完整车辆档案与扩展参数…",
+        "info"
+      );
+      try {
+        const res = await apiFetch("/api/account/vehicle/snapshot", {
+          method: "POST",
+          body: JSON.stringify({ mode }),
+        });
+        if (res.cooldown) {
+          if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
+          setActionCooldown("vehicle_check", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
+        }
+        if (state.account) state.account.vehicle_snapshot = res.snapshot || null;
+        state.lastVehicleRenderKey = "";
+        renderVehicleCard(res.snapshot || null, Boolean(res.gric_configured));
+        renderTelemetryConsole(res);
+        showToast(res.summary || "车辆参数采集完成", "success");
+      } catch (err) {
+        if (err.status === 429 && err.detail?.retry_after) {
+          if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
+          showLiveCooldownBanner("vehicle_check", "连续刷新达到 3 次，冷却中", err.detail.retry_after);
+        }
+        showToast(err.message, "danger");
+        if (err.code === "auth_invalid" || err.code === "lynkco_logged_out") {
+          openLynkcoAuthModal({
+            fromLogin: false,
+            title: err.code === "auth_invalid" ? "领克登录态已失效 · 请重新登录" : "登录领克 App",
+            reason: err.message,
+            level: err.code === "auth_invalid" ? "danger" : "warning",
+          });
+        }
+      } finally {
+        if (btn) delete btn.dataset.busy;
+        if (fullBtn) fullBtn.disabled = false;
+        renderLiveTimers();
+      }
+    }
+
     const vehBtn = document.getElementById("btn-vehicle-refresh");
     if (vehBtn) {
-      vehBtn.addEventListener("click", async () => {
-        vehBtn.dataset.busy = "1";
-        vehBtn.disabled = true;
-        showToast("正在只读抓取车辆档案、账户扩展与 GRIC 车联参数…", "info");
-        try {
-          const res = await apiFetch("/api/account/vehicle/snapshot", { method: "POST" });
-          if (res.cooldown) {
-            if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
-            setActionCooldown("vehicle_check", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
-          }
-          if (state.account) state.account.vehicle_snapshot = res.snapshot || null;
-          state.lastVehicleRenderKey = "";
-          renderVehicleCard(res.snapshot || null, Boolean(res.gric_configured));
-          renderTelemetryConsole(res);
-          showToast(res.summary || "车辆参数采集完成", "success");
-        } catch (err) {
-          if (err.status === 429 && err.detail?.retry_after) {
-            if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
-            showLiveCooldownBanner("vehicle_check", "车辆参数查询冷却中", err.detail.retry_after);
-          }
-          showToast(err.message, "danger");
-          if (err.code === "auth_invalid" || err.code === "lynkco_logged_out") {
-            openLynkcoAuthModal({
-              fromLogin: false,
-              title: err.code === "auth_invalid" ? "领克登录态已失效 · 请重新登录" : "登录领克 App",
-              reason: err.message,
-              level: err.code === "auth_invalid" ? "danger" : "warning",
-            });
-          }
-        } finally {
-          delete vehBtn.dataset.busy;
-          renderLiveTimers();
+      vehBtn.addEventListener("click", () => triggerVehicleSnapshotRefresh("fast"));
+    }
+    const vehFullBtn = document.getElementById("btn-vehicle-refresh-full");
+    if (vehFullBtn) {
+      vehFullBtn.addEventListener("click", () => triggerVehicleSnapshotRefresh("full"));
+    }
+
+    // 充电管理面板：状态同步 + 启停/健康充/目标SOC/一键峰谷/预约充电
+    let lastValleyResult = null;
+    window.syncChargeManagerPanel = function syncChargeManagerPanel(chg) {
+      const pill = document.getElementById("chg-mgr-status-pill");
+      const summary = document.getElementById("chg-mgr-summary");
+      const socRange = document.getElementById("chg-target-soc-range");
+      const socLabel = document.getElementById("chg-target-soc-label");
+      if (!chg || !pill || !summary) return;
+      pill.textContent = chg.charge_status_label || (chg.is_charging ? "充电中" : (chg.is_plugged_in ? "已插枪未充电" : "未插枪"));
+      const parts = [];
+      if (hasVal(chg.power_kw)) parts.push(`功率 ${chg.power_kw} kW`);
+      if (hasVal(chg.time_to_full_min)) parts.push(`剩余约 ${chg.time_to_full_min} 分钟`);
+      if (chg.scheduled_start && chg.scheduled_end) parts.push(`预约 ${chg.scheduled_start}–${chg.scheduled_end}`);
+      if (chg.health_charging_active === true) parts.push("健康充电已开");
+      if (hasVal(chg.target_soc)) {
+        parts.push(`目标上限 ${chg.target_soc}%`);
+        if (socRange && socLabel) {
+          socRange.value = String(chg.target_soc);
+          socLabel.textContent = `${chg.target_soc}%`;
         }
+      }
+      summary.textContent = parts.length > 0 ? parts.join(" · ") : "已同步最新充电状态。";
+      if (chg.scheduled_start && chg.scheduled_end) {
+        const sEl = document.getElementById("chg-book-start");
+        const eEl = document.getElementById("chg-book-end");
+        if (sEl && !sEl.dataset.userEdited) sEl.value = chg.scheduled_start;
+        if (eEl && !eEl.dataset.userEdited) eEl.value = chg.scheduled_end;
+      }
+    };
+
+    async function runDirectChargeAction(action, params, label) {
+      try {
+        const res = await apiFetch("/api/account/vehicle/control/execute", {
+          method: "POST",
+          body: JSON.stringify({ action, params: params || {}, confirm_ack: true }),
+        });
+        const snap = res.refreshed_snapshot || res.snapshot;
+        if (snap && typeof snap === "object") {
+          if (state.account) state.account.vehicle_snapshot = snap;
+          state.lastVehicleRenderKey = "";
+          renderVehicleCard(snap, true);
+        }
+        showToast(res.message || `${label}已下发`, res.ok === false ? "warning" : "success");
+        await refreshAccountOnly();
+      } catch (err) {
+        showToast(err.message, "danger");
+      }
+    }
+
+    const chgStartBtn = document.getElementById("btn-chg-start");
+    if (chgStartBtn) chgStartBtn.addEventListener("click", () => runDirectChargeAction("charge_start", {}, "开始充电"));
+    const chgStopBtn = document.getElementById("btn-chg-stop");
+    if (chgStopBtn) chgStopBtn.addEventListener("click", () => runDirectChargeAction("charge_stop", {}, "停止充电"));
+    const chgHealthOnBtn = document.getElementById("btn-chg-health-on");
+    if (chgHealthOnBtn) chgHealthOnBtn.addEventListener("click", () => runDirectChargeAction("health_charge_start", {}, "开启健康充电"));
+    const chgHealthOffBtn = document.getElementById("btn-chg-health-off");
+    if (chgHealthOffBtn) chgHealthOffBtn.addEventListener("click", () => runDirectChargeAction("health_charge_stop", {}, "关闭健康充电"));
+
+    const chgSocRange = document.getElementById("chg-target-soc-range");
+    const chgSocLabel = document.getElementById("chg-target-soc-label");
+    if (chgSocRange && chgSocLabel) {
+      chgSocRange.addEventListener("input", () => {
+        chgSocLabel.textContent = `${chgSocRange.value}%`;
+      });
+    }
+    document.querySelectorAll(".chg-soc-preset").forEach((el) => {
+      el.addEventListener("click", () => {
+        const val = el.getAttribute("data-soc");
+        if (val && chgSocRange && chgSocLabel) {
+          chgSocRange.value = val;
+          chgSocLabel.textContent = `${val}%`;
+        }
+      });
+    });
+    const chgSetSocBtn = document.getElementById("btn-chg-set-soc");
+    if (chgSetSocBtn && chgSocRange) {
+      chgSetSocBtn.addEventListener("click", () =>
+        runDirectChargeAction("charge_target_soc", { soc: Number(chgSocRange.value) }, `设置目标上限 ${chgSocRange.value}%`)
+      );
+    }
+
+    const chgBookStart = document.getElementById("chg-book-start");
+    const chgBookEnd = document.getElementById("chg-book-end");
+    if (chgBookStart) chgBookStart.addEventListener("input", () => { chgBookStart.dataset.userEdited = "1"; });
+    if (chgBookEnd) chgBookEnd.addEventListener("input", () => { chgBookEnd.dataset.userEdited = "1"; });
+
+    const chgValleyBtn = document.getElementById("btn-chg-query-valley");
+    const chgValleyHint = document.getElementById("chg-valley-hint");
+    const chgValleyApplyBtn = document.getElementById("btn-chg-valley-apply");
+    if (chgValleyBtn) {
+      chgValleyBtn.addEventListener("click", async () => {
+        chgValleyBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/account/vehicle/charge/valley", { method: "POST", body: JSON.stringify({}) });
+          lastValleyResult = res;
+          if (chgValleyHint) {
+            chgValleyHint.textContent = res.message || (res.ok ? `波谷时段：${res.start_time}–${res.end_time}` : "未能获取波谷时段");
+            chgValleyHint.hidden = false;
+          }
+          if (res.ok && res.start_time && res.end_time) {
+            if (chgBookStart) { chgBookStart.value = res.start_time; chgBookStart.dataset.userEdited = "1"; }
+            if (chgBookEnd) { chgBookEnd.value = res.end_time; chgBookEnd.dataset.userEdited = "1"; }
+            if (chgValleyApplyBtn) chgValleyApplyBtn.hidden = false;
+            showToast(res.message || "已填入当地峰谷时段", "success");
+          } else {
+            showToast(res.message || "未查询到波谷电价时段", "warning");
+          }
+        } catch (err) {
+          showToast(err.message, "danger");
+        } finally {
+          chgValleyBtn.disabled = false;
+        }
+      });
+    }
+
+    async function submitBookingCharge(enabled, startTime, endTime, repeat, priorityToSoc) {
+      const res = await apiFetch("/api/account/vehicle/charge/booking", {
+        method: "POST",
+        body: JSON.stringify({
+          enabled: Boolean(enabled),
+          start_time: startTime,
+          end_time: endTime,
+          repeat: Boolean(repeat),
+          priority_to_soc: Boolean(priorityToSoc),
+          confirm_ack: true,
+        }),
+      });
+      const snap = res.refreshed_snapshot || res.snapshot;
+      if (snap && typeof snap === "object") {
+        if (state.account) state.account.vehicle_snapshot = snap;
+        state.lastVehicleRenderKey = "";
+        renderVehicleCard(snap, true);
+      }
+      showToast(res.message || "预约充电已下发", res.ok === false ? "warning" : "success");
+    }
+
+    const chgBookSaveBtn = document.getElementById("btn-chg-book-save");
+    if (chgBookSaveBtn) {
+      chgBookSaveBtn.addEventListener("click", async () => {
+        chgBookSaveBtn.disabled = true;
+        try {
+          await submitBookingCharge(
+            document.getElementById("chg-book-enabled")?.checked ?? true,
+            (chgBookStart?.value || "22:00").trim(),
+            (chgBookEnd?.value || "08:00").trim(),
+            document.getElementById("chg-book-repeat")?.checked ?? true,
+            document.getElementById("chg-book-priority-soc")?.checked ?? false
+          );
+        } catch (err) {
+          showToast(err.message, "danger");
+        } finally {
+          chgBookSaveBtn.disabled = false;
+        }
+      });
+    }
+    if (chgValleyApplyBtn) {
+      chgValleyApplyBtn.addEventListener("click", async () => {
+        if (!lastValleyResult?.start_time || !lastValleyResult?.end_time) return;
+        chgValleyApplyBtn.disabled = true;
+        try {
+          await submitBookingCharge(
+            true,
+            lastValleyResult.start_time,
+            lastValleyResult.end_time,
+            document.getElementById("chg-book-repeat")?.checked ?? true,
+            document.getElementById("chg-book-priority-soc")?.checked ?? false
+          );
+        } catch (err) {
+          showToast(err.message, "danger");
+        } finally {
+          chgValleyApplyBtn.disabled = false;
+        }
+      });
+    }
+
+    // 用户前端「仅同步密钥（单机版使用 · CCPAIR1.）」二维码生成
+    async function createUserMobilePair(mode) {
+      const hint = document.getElementById("user-pair-hint");
+      const box = document.getElementById("user-pair-result");
+      const pinWrap = document.getElementById("user-pair-pin-wrap");
+      const pinEl = document.getElementById("user-pair-pin");
+      const qrImg = document.getElementById("user-pair-qr");
+      const tokenOut = document.getElementById("user-pair-token-out");
+      const metaEl = document.getElementById("user-pair-meta");
+
+      const secrets = {
+        gricSecret: (document.getElementById("user-pair-gric-secret")?.value || "").trim(),
+        lynkcoAppsecret: (document.getElementById("user-pair-lynkco-appsecret")?.value || "").trim(),
+        nativeAppKey: (document.getElementById("user-pair-native-key")?.value || "").trim(),
+        nativeAppSecret: (document.getElementById("user-pair-native-secret")?.value || "").trim(),
+        nativeAppCode: (document.getElementById("user-pair-native-code")?.value || "").trim(),
+        loginAppCode: (document.getElementById("user-pair-login-code")?.value || "").trim(),
+      };
+      const payload = {
+        mode,
+        use_server_secrets: Boolean(document.getElementById("user-pair-use-server")?.checked),
+        include_gric_secret: Boolean(document.getElementById("user-pair-inc-gric")?.checked),
+        include_app_secrets: Boolean(document.getElementById("user-pair-inc-app")?.checked),
+        raw_json: (document.getElementById("user-pair-raw-json")?.value || "").trim(),
+        secrets,
+      };
+      try {
+        const res = await apiFetch("/api/account/mobile-pair/create", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (qrImg) qrImg.src = res.qr_data_uri || "";
+        if (tokenOut) tokenOut.value = mode === "offline" ? (res.pair_token || "") : (res.pair_uri || "");
+        if (pinWrap && pinEl) {
+          if (mode === "offline" && res.pin) {
+            pinEl.textContent = res.pin;
+            pinWrap.hidden = false;
+          } else {
+            pinEl.textContent = "";
+            pinWrap.hidden = true;
+          }
+        }
+        if (metaEl) {
+          const keysText = Array.isArray(res.included_keys) ? res.included_keys.join("、") : "";
+          metaEl.textContent = mode === "offline"
+            ? `已包含字段：${keysText}`
+            : `HTTPS 单次有效（${res.expires_in_sec || 300} 秒）· 已包含：${keysText}`;
+        }
+        if (hint) { hint.textContent = ""; hint.hidden = true; }
+        if (box) box.hidden = false;
+        showToast(mode === "offline" ? "已生成 CCPAIR1. 离线加密二维码" : "已生成在线免输码二维码", "success");
+      } catch (err) {
+        if (hint) { hint.textContent = err.message; hint.hidden = false; }
+        showToast(err.message, "danger");
+      }
+    }
+    const upOffBtn = document.getElementById("btn-user-pair-offline");
+    const upOnBtn = document.getElementById("btn-user-pair-online");
+    const upCopyBtn = document.getElementById("btn-copy-user-pair");
+    const upClearBtn = document.getElementById("btn-user-pair-clear");
+    if (upOffBtn) upOffBtn.addEventListener("click", () => createUserMobilePair("offline"));
+    if (upOnBtn) upOnBtn.addEventListener("click", () => createUserMobilePair("online"));
+    if (upCopyBtn) {
+      upCopyBtn.addEventListener("click", async () => {
+        const val = document.getElementById("user-pair-token-out")?.value || "";
+        if (!val) return;
+        try {
+          await navigator.clipboard.writeText(val);
+          showToast("已复制配对令牌", "success");
+        } catch {
+          showToast("浏览器未授权剪贴板写入", "warning");
+        }
+      });
+    }
+    if (upClearBtn) {
+      upClearBtn.addEventListener("click", () => {
+        const box = document.getElementById("user-pair-result");
+        const qrImg = document.getElementById("user-pair-qr");
+        const pinEl = document.getElementById("user-pair-pin");
+        const tokenOut = document.getElementById("user-pair-token-out");
+        if (qrImg) qrImg.removeAttribute("src");
+        if (pinEl) pinEl.textContent = "";
+        if (tokenOut) tokenOut.value = "";
+        if (box) box.hidden = true;
       });
     }
 
