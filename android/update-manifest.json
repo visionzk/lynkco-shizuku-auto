@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 10,
-  "versionName": "2.0.0",
+  "versionCode": 11,
+  "versionName": "2.0.1",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-27T07:35:44Z",
-  "releaseNotes": "feat(v2.0.0): release CloudCheck 2.0 unified suite (Server, Windows, Android) with full connected-car docs",
-  "apkFile": "lynkco-shizuku-auto-v2.0.0-arm64.apk",
-  "sha256": "7503596a495fc00bf7f102173543f67b6e846aaaf7409b85d1e2ec86c64852d7",
-  "bytes": 19854762,
+  "publishedAtIso": "2026-12-27T11:38:10Z",
+  "releaseNotes": "feat(v2.0.1): sync Mist Studio 2.1 UI to Windows/Web & bump unified release to 2.0.1",
+  "apkFile": "lynkco-shizuku-auto-v2.0.1-arm64.apk",
+  "sha256": "855a773eead70e14c8da71f542dfb45036bd5fbfbfdb9d470ebf5faa36e0a02d",
+  "bytes": 20002218,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.0/lynkco-shizuku-auto-v2.0.0-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.1/lynkco-shizuku-auto-v2.0.1-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.0/lynkco-shizuku-auto-v2.0.0-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.1/lynkco-shizuku-auto-v2.0.1-arm64.apk"
     }
   ]
 }
