@@ -126,8 +126,9 @@ object GricStatusParser {
         val dischargeConnStatus = firstStr(ev, "disChargeConnectStatus")
         val bookChargeSts = firstStr(ev, "bookChargeSts")
         val rawIsPlugged = firstBool(ev, "isPluggedIn")
-        val healthChargingActive = firstBool(ev, "healthChargingActive", "isHealthChargeOpen")
-        val healthChargingSupported = firstBool(ev, "healthChargingSupported", "isHealthChargingEnabled")
+        val chargeSources = listOfNotNull(ev, firstObject(vs, "charging"), add, vs, data).distinct()
+        val healthChargingActive = chargeSources.firstNotNullOfOrNull { healthActive(it) }
+        val healthChargingSupported = chargeSources.firstNotNullOfOrNull { healthSupported(it) }
 
         var isPluggedIn: Boolean? = when {
             chargerConnStatus in setOf("1", "2", "3", "9") ||
@@ -897,29 +898,25 @@ object GricStatusParser {
         return if (iv in 1..100) iv else null
     }
 
+    private fun healthActive(source: JsonObject) =
+        firstBool(source, "healthChargingActive", "isHealthChargeOpen", "healthChargeActive", "isHealthChargingOpen")
+
+    private fun healthSupported(source: JsonObject) =
+        firstBool(source, "healthChargingSupported", "healthChargeSupported", "isHealthChargingEnabled")
+
     fun extractBookingWindow(rawData: JsonElement?): Pair<String, String>? {
-        val root = rawData as? JsonObject ?: return null
-        val inner = (root["data"] as? JsonObject) ?: root
-        val detail = (inner["bookingDetailSetting"] as? JsonObject) ?: inner
-        val settings = (detail["settings"] as? JsonArray) ?: (inner["settings"] as? JsonArray) ?: return null
-        for (el in settings) {
-            val obj = el as? JsonObject ?: continue
-            val sts = firstInt(obj, "sts")
-            val active = sts == 1 || firstBool(obj, "sts") == true
-            if (active) {
-                val st = firstStr(obj, "startTime")?.take(5).orEmpty()
-                val et = firstStr(obj, "endTime")?.take(5).orEmpty()
-                if (st.isNotEmpty() || et.isNotEmpty()) return st to et
-            }
-        }
-        return null
+        val slot = ChargeBookings.parse(rawData)?.primary ?: return null
+        if (slot.enabled != true || (slot.start == null && slot.end == null)) return null
+        return slot.start.orEmpty() to slot.end.orEmpty()
     }
 
     fun enrichChargingStatusWithMeta(
         status: VehicleGricStatus,
         qrvsData: JsonElement? = null,
         bookingChargeData: JsonElement? = null,
-        latestSocData: JsonElement? = null
+        latestSocData: JsonElement? = null,
+        chargingPlanData: JsonElement? = null,
+        oncePlanData: JsonElement? = null
     ): VehicleGricStatus {
         var chg = status.charging
         val qrObj = (qrvsData as? JsonObject)?.let { (it["data"] as? JsonObject) ?: it }
@@ -968,13 +965,32 @@ object GricStatusParser {
                 chg = chg.copy(targetSoc = target)
             }
         }
-        val win = extractBookingWindow(bookingChargeData)
-        if (win != null) {
+        val sources = listOfNotNull(qrObj, latestSocData as? JsonObject, bookingChargeData as? JsonObject)
+            .flatMap { root ->
+                val obj = root["data"] as? JsonObject ?: root
+                listOfNotNull(obj, firstObject(obj, "electricVehicleStatus"), firstObject(obj, "bookingDetailSetting"))
+            }
+        chg = chg.copy(
+            healthChargingActive = chg.healthChargingActive ?: sources.firstNotNullOfOrNull { healthActive(it) },
+            healthChargingSupported = chg.healthChargingSupported ?: sources.firstNotNullOfOrNull { healthSupported(it) }
+        )
+        val daily = ChargeBookings.parse(bookingChargeData)
+        val once = ChargeBookings.parse(oncePlanData, repeat = false)
+        val legacy = ChargeBookings.parse(chargingPlanData)
+        val choices = listOfNotNull(daily, once, legacy)
+        val booking = choices.firstOrNull { it.primary?.enabled == true }
+            ?: choices.firstOrNull { it.primary != null } ?: daily
+        if (booking != null) {
+            val slot = booking.primary
             chg = chg.copy(
-                scheduledStart = win.first,
-                scheduledEnd = win.second
+                bookingEnabled = if (slot == null) false else slot.enabled,
+                bookingGroupId = slot?.id,
+                bookingPriorityToSoc = booking.priority,
+                bookingRepeat = booking.repeat,
+                scheduledStart = slot?.start.orEmpty(),
+                scheduledEnd = slot?.end.orEmpty()
             )
-            if (chg.isCharging != true && chg.chargePhaseCode in setOf("plugged_idle", "scheduled")) {
+            if (slot?.enabled == true && chg.isCharging != true && chg.chargePhaseCode in setOf("plugged_idle", "scheduled")) {
                 chg = chg.copy(
                     isScheduledCharging = true,
                     chargePhaseCode = "scheduled",

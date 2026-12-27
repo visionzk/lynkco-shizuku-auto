@@ -170,7 +170,8 @@ data class AppConfig(
     val emailUsername: String = "",
     val emailPassword: String = "",
     val emailRecipients: String = "",
-    val homeQuickActions: List<String> = DEFAULT_HOME_QUICK_ACTIONS
+    val homeQuickActions: List<String> = DEFAULT_HOME_QUICK_ACTIONS,
+    val carDisplayNames: Map<String, String> = emptyMap()
 )
 
 fun resolveEffectiveFeatures(config: AppConfig): EffectiveFeatures {

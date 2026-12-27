@@ -1,0 +1,111 @@
+package io.github.lkyauto.lynkco.ui
+
+import io.github.lkyauto.lynkco.protocol.DrivingTrackPoint
+import io.github.lkyauto.lynkco.protocol.RemoteControlEngine
+import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.*
+import org.junit.Test
+
+class VehicleInteractionsTest {
+    @Test fun customNameIsPerCarAndSupportsResetAndEmoji() {
+        val a = carNameKey("fake-vehicle-A")
+        val b = carNameKey("fake-vehicle-B")
+        assertEquals(a, carNameKey(" FAKE-VEHICLE-a "))
+        assertNotEquals(a, b)
+        assertFalse(a.contains("fake-vehicle"))
+        val renamed = updatedCarNames(mapOf(b to "另一辆"), a, "  领克\n07🚙  ")
+        assertEquals("领克07🚙", renamed[a])
+        assertEquals(mapOf(b to "另一辆"), updatedCarNames(renamed, a, " "))
+        assertEquals("🚙".repeat(20), limitCarName("🚙".repeat(25)))
+    }
+
+    @Test fun longPressTogglesBothSeatsWhileShortTapCycles() {
+        assertEquals(listOf(1, 2, 3, 0), (0..3).map { nextSeatLevel(it, false) })
+        assertEquals(listOf(1, 0, 0, 0), (0..3).map { nextSeatLevel(it, true) })
+        for (action in listOf("seat_heat", "seat_ventilation")) {
+            for ((seat, key) in listOf("driver" to "11", "passenger" to "19")) {
+                for (active in listOf(true, false)) {
+                    val level = nextSeatLevel(if (active) 0 else 3, true)
+                    val params = RemoteControlEngine.validateParams(action, mapOf("level" to level, "seat" to seat))
+                    val options = RemoteControlEngine.buildCandidates(action, params, tspPlatform = "3")
+                    val zaf = options.first { it.serviceId == "ZAF" }.body.toString()
+                    assertTrue(zaf.contains(if (action == "seat_heat") "SH.$key" else "SV.$key"))
+                    assertTrue(zaf.contains("\"value\":$active"))
+                }
+            }
+        }
+    }
+
+    @Test fun healthFeedbackRequiresActualReadback() {
+        val off = VehicleChargingStatus(healthChargingActive = false)
+        assertTrue(healthChargeReceipt(true, null).contains("未返回"))
+        assertTrue(healthChargeReceipt(true, off).contains("仍为关闭"))
+        assertTrue(healthChargeReceipt(false, off).contains("已关闭"))
+        assertTrue(healthChargeReceipt(true, off.copy(healthChargingActive = true)).contains("已开启"))
+        assertTrue(healthChargeReceipt(true, off.copy(healthChargingSupported = false)).contains("不支持"))
+    }
+
+    @Test fun validTrackIsVisibleBeforeAnyTilesLoad() {
+        val route = projectTrack(listOf(
+            DrivingTrackPoint(0.0, 0.0), DrivingTrackPoint(null, 0.0),
+            DrivingTrackPoint(Double.NaN, 121.0),
+            DrivingTrackPoint(31.10, 121.30), DrivingTrackPoint(31.25, 121.52), DrivingTrackPoint(31.15, 121.42)
+        ))
+        assertEquals(3, route.size)
+        assertNull(TrackCamera.fit(route, 0, 0, 3.0))
+        for (density in listOf(1.0, 2.625, 4.0)) {
+            val camera = TrackCamera.fit(route, (280 * density).toInt(), (230 * density).toInt(), density)!!
+            assertTrue(route.all { camera.screenX(it.x) in 0.0..camera.width.toDouble() &&
+                camera.screenY(it.y) in 0.0..camera.height.toDouble() })
+            assertTrue(camera.tiles().size in 1..32)
+            assertTrue(camera.tiles().all { it.left < it.right && it.top < it.bottom })
+            assertTrue(camera.tiles().any { it.left <= 0 && it.top <= 0 })
+            assertTrue(camera.tiles().any { it.right >= camera.width && it.bottom >= camera.height })
+            val first = route.first()
+            val zoom = camera.move(2.0, 15.0, -7.0, camera.screenX(first.x), camera.screenY(first.y))
+            assertEquals(camera.screenX(first.x) + 15, zoom.screenX(first.x), 0.001)
+            assertEquals(camera.screenY(first.y) - 7, zoom.screenY(first.y), 0.001)
+        }
+    }
+
+    @Test fun singlePointPolesAndDateLineStayFinite() {
+        val points = projectTrack(listOf(DrivingTrackPoint(30.0, 120.0)))
+        val camera = TrackCamera.fit(points, 1080, 680, 3.0)!!
+        assertEquals(camera.originX, camera.screenX(points.first().x), 0.0001)
+        assertEquals(camera.originY, camera.screenY(points.first().y), 0.0001)
+        assertEquals(18.0, camera.move(32.0).zoom, 0.0)
+        val across = projectTrack(listOf(DrivingTrackPoint(90.0, 179.95), DrivingTrackPoint(90.0, -179.95)))
+        assertTrue(across.all { it.y.isFinite() })
+        val crossing = TrackCamera.fit(across, 1080, 680, 3.0)!!
+        assertTrue(crossing.zoom > 9.0)
+        assertTrue(crossing.tiles().all { it.tile.x in 0 until (1 shl it.tile.z) && it.tile.y >= 0 })
+    }
+
+    @Test fun tileRequestsAreIsolatedAndRejectErrorsOrUnboundedContent() {
+        val id = TileId(3, 6, 3)
+        fun read(code: Int, media: String, bytes: ByteArray): ByteArray? {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                assertEquals("https", req.url.scheme)
+                assertEquals("webrd02.is.autonavi.com", req.url.host)
+                assertNull(req.header("Authorization"))
+                assertNull(req.header("Cookie"))
+                assertNull(req.body)
+                assertEquals(setOf("lang", "size", "scale", "style", "x", "y", "z"), req.url.queryParameterNames)
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code).message("test")
+                    .body(bytes.toResponseBody(media.toMediaType())).build()
+            }.build()
+            return readMapTile(client, id)
+        }
+        val bytes = byteArrayOf(1, 2, 3)
+        assertArrayEquals(bytes, read(200, "image/png", bytes))
+        assertNull(read(502, "image/png", bytes))
+        assertNull(read(200, "text/html", bytes))
+        assertNull(read(200, "image/png", ByteArray(512 * 1024 + 1)))
+    }
+}

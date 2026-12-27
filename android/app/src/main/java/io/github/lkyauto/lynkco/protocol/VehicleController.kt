@@ -124,6 +124,8 @@ class VehicleController(
     }
 
     fun applyOptimisticActionOverlay(action: String, params: Map<String, Any?> = emptyMap()) {
+        // The generic climate fields are driver feedback. Never overwrite them for the passenger.
+        if (params["seat"] == "passenger" && action in setOf("seat_heat", "seat_ventilation")) return
         val curSnap = _uiState.value.snapshot ?: return
         val curStatus = curSnap.gricVehicleStatus ?: VehicleGricStatus()
         var nextSec = curStatus.security
@@ -221,7 +223,9 @@ class VehicleController(
         _uiState.update { it.copy(snapshot = updated) }
     }
 
-    suspend fun refreshFastStatus(): VehicleSnapshot = refreshMutex.withLock {
+    suspend fun refreshFastStatus(
+        chargeReadMode: ChargeReadMode = ChargeReadMode.DEFAULT
+    ): VehicleSnapshot = refreshMutex.withLock {
         val baseSnap = _uiState.value.snapshot ?: vehicleCacheStore.load().lastVehicleSnapshot
         val config = configStore.load()
         val nowIso = DateTimeFormatter.ISO_OFFSET_DATE_TIME
@@ -246,7 +250,11 @@ class VehicleController(
                 gricSecret = config.gricSecret,
                 lynkcoAppsecret = config.lynkcoAppsecret,
                 vehicle = selected,
-                includeChargingMeta = true
+                includeChargingMeta = true,
+                chargeReadMode = if (chargeReadMode == ChargeReadMode.DEFAULT &&
+                    baseSnap.gricVehicleStatus?.charging?.bookingRepeat == false &&
+                    baseSnap.gricVehicleStatus.charging.bookingEnabled == true
+                ) ChargeReadMode.ONCE_V1 else chargeReadMode
             )
             if (!fast.ok || fast.vehicleStatus == null) {
                 val safeErr = SecretMasker.redact(fast.message.ifEmpty { "极速车况刷新失败" })

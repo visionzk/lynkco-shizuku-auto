@@ -27,6 +27,8 @@ import io.github.lkyauto.lynkco.ota.OtaUpdatePolicy
 import io.github.lkyauto.lynkco.protocol.AccountSessionController
 import io.github.lkyauto.lynkco.protocol.BackendResult
 import io.github.lkyauto.lynkco.protocol.BookingChargeConfig
+import io.github.lkyauto.lynkco.protocol.ChargeReadMode
+import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
 import io.github.lkyauto.lynkco.protocol.CloudAccountSummary
 import io.github.lkyauto.lynkco.protocol.CloudApiResult
 import io.github.lkyauto.lynkco.protocol.CloudRunLogItem
@@ -194,7 +196,11 @@ data class UiState(
     val carFlashSeq: Int = 0,
     val valleyChargeResult: ValleyChargeResult? = null,
     val valleyChargeLoading: Boolean = false,
-    val bookingChargeSaving: Boolean = false
+    val controlInfoRefreshing: Boolean = false,
+    val bookingChargeSaving: Boolean = false,
+    val bookingChargeMessage: String = "",
+    val healthChargeBusy: Boolean = false,
+    val healthChargeMessage: String = ""
 )
 
 class MainViewModel(
@@ -972,6 +978,28 @@ class MainViewModel(
         }
     }
 
+    fun refreshControlSection(page: Int) {
+        if (_state.value.controlInfoRefreshing) return
+        if (page <= 1) {
+            refreshVehicleSnapshot(forceRefresh = true, fastOnly = page == 0)
+            return
+        }
+        _state.update { it.copy(controlInfoRefreshing = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cfg = container.configStore.load()
+                if (page == 2 && cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                    syncCloudAccountSummaryQuietly(cfg)
+                }
+                container.remoteControlController.loadState()
+                _state.update { it.copy(canScheduleExactAlarms = container.departureAlarmScheduler.canScheduleExactAlarms()) }
+                setBanner(if (page == 2) "已重新读取出行计划" else "已重新读取车控记录")
+            } finally {
+                _state.update { it.copy(controlInfoRefreshing = false) }
+            }
+        }
+    }
+
     fun refreshVehicleSnapshot(
         forceRefresh: Boolean = true,
         fastOnly: Boolean = true,
@@ -1311,7 +1339,8 @@ class MainViewModel(
     fun executeRemoteControl(
         action: String,
         params: Map<String, Any?> = emptyMap(),
-        pinCode: String = ""
+        pinCode: String = "",
+        onAccepted: (() -> Unit)? = null
     ) {
         if (pinCode.isNotBlank()) {
             SecretMasker.register(pinCode.trim())
@@ -1319,8 +1348,14 @@ class MainViewModel(
         if (action in setOf("lock_doors", "unlock_doors", "find_car_flash", "find_car_horn_flash")) {
             _state.update { it.copy(carFlashSeq = it.carFlashSeq + 1) }
         }
+        val health = action == "health_charge_start" || action == "health_charge_stop"
+        if (health && _state.value.healthChargeBusy) return
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = container.configStore.load()
+            if (health && cfg.connectionMode != ConnectionMode.CLOUD_LINKED) {
+                executeHealthCharge(action, params)
+                return@launch
+            }
             if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
                 val repo = container.getCloudBackendRepository(cfg) ?: run {
                     setBanner("未配置云端联动地址，请先扫码绑定")
@@ -1345,7 +1380,8 @@ class MainViewModel(
                             dailyLimit = dailyLimit
                         )
                         if (mapped.ok) {
-                            // Apply 15s optimistic overlay immediately so CarHomeScreen flips without flicker
+                            onAccepted?.let { withContext(Dispatchers.Main.immediate) { it() } }
+                            // Apply the cached overlay while waiting for the refreshed snapshot.
                             container.vehicleController.uiState.value.snapshot?.let { curSnap ->
                                 container.vehicleController.applyExternalSnapshot(repo.client.applyOptimisticOverlay(curSnap))
                             }
@@ -1409,6 +1445,7 @@ class MainViewModel(
             val res = container.remoteControlController.executeAction(action, params, pinCode)
             setBanner(res.message.ifBlank { if (res.ok) "指令已发送" else "指令失败" })
             if (res.ok) {
+                onAccepted?.let { withContext(Dispatchers.Main.immediate) { it() } }
                 container.vehicleController.applyOptimisticActionOverlay(action, params)
                 viewModelScope.launch(Dispatchers.IO) {
                     val fastSnap = container.vehicleController.refreshFastStatus()
@@ -1419,6 +1456,42 @@ class MainViewModel(
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun executeHealthCharge(action: String, params: Map<String, Any?>) {
+        if (_state.value.healthChargeBusy) return
+        val target = action == "health_charge_start"
+        _state.update { it.copy(healthChargeBusy = true, healthChargeMessage = "正在下发健康充电指令…") }
+        fun receipt(text: String) {
+            _state.update { it.copy(healthChargeMessage = text) }
+            setBanner(text)
+        }
+        try {
+            val result = container.remoteControlController.executeAction(action, params)
+            if (!result.ok) {
+                receipt(result.message.ifBlank { "原车拒绝了健康充电指令" })
+                return
+            }
+            // Do not apply the generic optimistic overlay. We need a fresh, independent observation.
+            _state.update { it.copy(healthChargeMessage = "指令已受理，正在核对原车开关…") }
+            var latest: VehicleChargingStatus? = null
+            for (attempt in 0..2) {
+                if (attempt > 0) delay(attempt * 1_500L)
+                val snap = container.vehicleController.refreshFastStatus(ChargeReadMode.HEALTH)
+                if (!snap.ok) break
+                val vin = snap.gricVehicleDetail?.vin.orEmpty()
+                if (vin.isNotBlank() && result.vin.isNotBlank() && !vin.equals(result.vin, true)) break
+                latest = snap.gricVehicleStatus?.charging
+                if (latest?.healthChargingActive == target) break
+            }
+            receipt(healthChargeReceipt(target, latest))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            receipt("健康充电未确认，" + SecretMasker.redact(e.message.orEmpty()).take(120))
+        } finally {
+            _state.update { it.copy(healthChargeBusy = false) }
         }
     }
 
@@ -1488,13 +1561,17 @@ class MainViewModel(
 
     fun saveBookingCharge(bookingConfig: BookingChargeConfig) {
         if (_state.value.bookingChargeSaving) return
+        _state.update { it.copy(bookingChargeSaving = true, bookingChargeMessage = "正在核对原车预约…") }
+        fun receipt(message: String) {
+            _state.update { it.copy(bookingChargeMessage = message) }
+            setBanner(message)
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(bookingChargeSaving = true) }
             try {
                 val cfg = container.configStore.load()
                 if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
                     val repo = container.getCloudBackendRepository(cfg) ?: run {
-                        setBanner("未配置云端联动地址，请先扫码绑定")
+                        receipt("未配置云端联动地址，请先扫码绑定")
                         return@launch
                     }
                     when (val res = repo.saveBookingCharge(bookingConfig, confirmAck = true)) {
@@ -1508,20 +1585,35 @@ class MainViewModel(
                             } else if (ok) {
                                 refreshCloudVehicleSnapshotInternal(forceRefresh = true, mode = "fast", showToast = false)
                             }
-                            setBanner(msg.ifBlank { if (ok) "预约充电已保存" else "预约充电保存失败" })
+                            receipt(if (ok) "云端已受理，请核对下方原车时段" else msg.ifBlank { "预约充电保存失败" })
                         }
-                        is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
-                        is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
-                        is BackendResult.Error -> setBanner(res.message)
-                        is BackendResult.CachedOffline -> Unit
+                        is BackendResult.SessionRevoked -> {
+                            receipt("登录已失效，未修改预约充电")
+                            onCloudSessionRevoked(res.message)
+                        }
+                        is BackendResult.VaultLocked -> {
+                            receipt("请先解锁云端保险库")
+                            onCloudVaultLocked(res.message)
+                        }
+                        is BackendResult.Error -> receipt(SecretMasker.redact(res.message))
+                        is BackendResult.CachedOffline -> receipt("当前离线，未修改预约充电")
                     }
                 } else {
                     val result = container.remoteControlController.setBookingCharge(bookingConfig)
-                    setBanner(result.message.ifBlank { if (result.ok) "预约充电已保存" else "预约充电保存失败" })
-                    if (result.ok) {
-                        container.vehicleController.refreshFastStatus()
+                    receipt(result.message.ifBlank { "预约充电未确认，请刷新核对" })
+                    if (result.ok || result.commandStatus == "unconfirmed") {
+                        val mode = when {
+                            result.protocolVersion != "v1" -> ChargeReadMode.DEFAULT
+                            bookingConfig.repeat -> ChargeReadMode.DAILY_V1
+                            else -> ChargeReadMode.ONCE_V1
+                        }
+                        container.vehicleController.refreshFastStatus(mode)
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                receipt("预约充电保存失败，" + SecretMasker.redact(e.message.orEmpty()).take(120))
             } finally {
                 _state.update { it.copy(bookingChargeSaving = false) }
             }
@@ -1565,7 +1657,14 @@ class MainViewModel(
     }
 
     fun saveDeparturePlan(plan: DeparturePlanConfig) {
+        if (container.remoteControlController.uiState.value.let { it.isSavingPlan || it.isRunningPlan }) return
         viewModelScope.launch(Dispatchers.IO) {
+            try {
+                RemoteControlController.validateAndNormalizePlan(plan)
+            } catch (e: IllegalArgumentException) {
+                setBanner(e.message ?: "出行计划设置无效")
+                return@launch
+            }
             val cfg = container.configStore.load()
             if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
                 val repo = container.getCloudBackendRepository(cfg) ?: run {
@@ -1605,9 +1704,14 @@ class MainViewModel(
                 }
                 return@launch
             }
-            val res = container.remoteControlController.saveDeparturePlan(plan)
-            setBanner(res.message)
-            refreshAll()
+            try {
+                val res = container.remoteControlController.saveDeparturePlan(plan)
+                setBanner(res.message)
+            } catch (e: Exception) {
+                setBanner("出行计划保存失败 · " + SecretMasker.redact(e.message ?: "请稍后重试").take(140))
+            } finally {
+                refreshAll()
+            }
         }
     }
 
@@ -2190,7 +2294,7 @@ class MainViewModel(
 
     fun selectBoundVehicle(vin: String) {
         val cleaned = vin.trim()
-        _state.update { it.copy(selectedVehicleVin = cleaned) }
+        _state.update { it.copy(selectedVehicleVin = cleaned, healthChargeMessage = "", bookingChargeMessage = "") }
         if (_state.value.config.selectedCarModelOverride.isNotBlank()) {
             updateLocalPrefFast { it.copy(selectedCarModelOverride = "") }
         }
@@ -2206,6 +2310,11 @@ class MainViewModel(
                     ?.forEach { runCatching { it.delete() } }
             }
         }
+    }
+
+    fun setCarDisplayName(key: String, input: String) {
+        updateLocalPrefFast { it.copy(carDisplayNames = updatedCarNames(it.carDisplayNames, key, input)) }
+        setBanner(if (input.isBlank()) "已恢复默认车型名称" else "已更新爱车名称")
     }
 
     fun setHomeQuickActions(actions: List<String>) {

@@ -61,14 +61,21 @@ class LynkCoApp : Application() {
                 c.couponAlarmScheduler.cancelAll()
             }
         }
-        AutomationServiceHooks.runDeparturePlan = { _ ->
+        AutomationServiceHooks.scheduleFollowingDeparture = {
             val cfg = c.configStore.load()
             if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
-                c.remoteControlController.runDeparturePlanActions(scheduled = true)
-                val freshCfg = c.configStore.load()
-                c.departureAlarmScheduler.scheduleNext(freshCfg.departurePlan)
+                c.departureAlarmScheduler.scheduleNext(cfg.departurePlan, catchUp = false)
             } else {
                 c.departureAlarmScheduler.cancelAll()
+            }
+        }
+        AutomationServiceHooks.runDeparturePlan = { _ ->
+            try {
+                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(c.configStore.load())) {
+                    c.remoteControlController.runScheduledDepartureIfDue()
+                }
+            } finally {
+                AutomationServiceHooks.scheduleFollowingDeparture?.invoke()
             }
         }
         AutomationServiceHooks.onAlarmStartedReschedule = {

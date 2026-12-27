@@ -49,6 +49,8 @@ import io.github.lkyauto.lynkco.protocol.SentinelMediaItem
 import io.github.lkyauto.lynkco.protocol.VehicleSnapshot
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
 import io.github.lkyauto.lynkco.state.ConnectionMode
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -56,8 +58,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import java.util.Locale
-import kotlin.math.roundToInt
 
 /**
  * Stage 2 Minimalist Mist Studio `TripAndGuardScreen`:
@@ -152,6 +152,16 @@ fun TripAndGuardScreen(
 
     // 充电记录暂时隐藏（底层 API 与解析代码保留）
     val subTabs = listOf("行程与轨迹", "车机与哨兵")
+    val refreshing = vehicleState.isLoading || vehicleState.tripsLoading || vehicleState.chargeRecordsLoading
+    val refresh = {
+        if (!canQueryVehicle) {
+            viewModel.setBanner("请先配置车联服务")
+        } else if (!refreshing) {
+            if (subTab == 0) viewModel.loadTripsPage(1)
+            else viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = false)
+        }
+        Unit
+    }
 
     Column(
         modifier = modifier
@@ -185,19 +195,13 @@ fun TripAndGuardScreen(
                 )
             }
 
-            val refreshing = vehicleState.isLoading || vehicleState.tripsLoading || vehicleState.chargeRecordsLoading
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
                     .clickable(
                         enabled = !refreshing,
                         role = Role.Button,
-                        onClick = {
-                            when (subTab) {
-                                0 -> viewModel.loadTripsPage(1)
-                                else -> viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = false)
-                            }
-                        }
+                        onClick = refresh
                     )
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
@@ -263,29 +267,31 @@ fun TripAndGuardScreen(
             HorizontalDivider(thickness = 1.dp, color = colors.line)
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 108.dp)
-        ) {
-            when (subTab) {
-                0 -> TripsLogsSection(
-                    vehicleState = vehicleState,
-                    onLoadTripsPage = { page -> viewModel.loadTripsPage(page) },
-                    onViewTrack = { trip ->
-                        val title = listOf(
-                            trip.startTime.take(16).replace('T', ' '),
-                            trip.endTime.take(16).replace('T', ' ')
-                        ).filter { it.isNotBlank() }.joinToString(" → ").ifBlank { "行程 ${trip.tripId}" }
-                        activeTrackTripTitle = title
-                        viewModel.loadTrackPoints(trip)
-                    }
-                )
-                else -> VehicleGuardSection(
-                    snapshot = snapshot,
-                    onOpenMedia = { item, openVideo -> activeSentinelDialog = item to openVideo }
-                )
+        RefreshPane(refreshing = refreshing, onRefresh = refresh) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(androidx.compose.runtime.key(subTab) { rememberScrollState() })
+                    .padding(bottom = 108.dp)
+            ) {
+                when (subTab) {
+                    0 -> TripsLogsSection(
+                        vehicleState = vehicleState,
+                        onLoadTripsPage = { page -> viewModel.loadTripsPage(page) },
+                        onViewTrack = { trip ->
+                            val title = listOf(
+                                trip.startTime.take(16).replace('T', ' '),
+                                trip.endTime.take(16).replace('T', ' ')
+                            ).filter { it.isNotBlank() }.joinToString(" → ").ifBlank { "行程 ${trip.tripId}" }
+                            activeTrackTripTitle = title
+                            viewModel.loadTrackPoints(trip)
+                        }
+                    )
+                    else -> VehicleGuardSection(
+                        snapshot = snapshot,
+                        onOpenMedia = { item, openVideo -> activeSentinelDialog = item to openVideo }
+                    )
+                }
             }
         }
     }

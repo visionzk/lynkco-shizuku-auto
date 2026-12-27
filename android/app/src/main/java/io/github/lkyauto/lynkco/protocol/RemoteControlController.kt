@@ -1,6 +1,9 @@
 package io.github.lkyauto.lynkco.protocol
 
 import io.github.lkyauto.lynkco.notify.NotificationDispatcher
+import io.github.lkyauto.lynkco.scheduler.DepartureTiming
+import java.time.ZonedDateTime
+import io.github.lkyauto.lynkco.state.AppConfig
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.EncryptedConfigStore
 import io.github.lkyauto.lynkco.state.LynkCoClock
@@ -272,6 +275,16 @@ class RemoteControlController(
         return true
     }
 
+    private fun stillAllowed(config: AppConfig, selected: GricVehicleSummary?): Boolean {
+        val live = configStore.load()
+        val session = stateStore.load()
+        return live.connectionMode != ConnectionMode.CLOUD_LINKED &&
+            live.remoteControlEnabledByUser && live.remoteControlDisclaimerVersion == REMOTE_CONTROL_DISCLAIMER_VERSION &&
+            live.gricSecret.isNotBlank() && live.gricSecret == config.gricSecret &&
+            !session.loggedOut && !session.authInvalid &&
+            currentCachedVehicle(vehicleCacheStore.load())?.vin == selected?.vin
+    }
+
     suspend fun executeAction(
         action: String,
         params: Map<String, Any?> = emptyMap(),
@@ -356,7 +369,10 @@ class RemoteControlController(
             vehicle = selectedVehicle,
             pollResult = true,
             pollAttempts = 5,
-            pollIntervalMs = 800L
+            pollIntervalMs = 800L,
+            allowBusyRetry = if (action == "health_charge_start" || action == "health_charge_stop") {
+                { stillAllowed(config, selectedVehicle) }
+            } else null
         )
 
         val doneMs = clock.instant().toEpochMilli()
@@ -456,6 +472,14 @@ class RemoteControlController(
     }
 
     suspend fun saveDeparturePlan(rawPlan: DeparturePlanConfig): DeparturePlanSaveResult = planMutex.withLock {
+        try {
+            savePlanLocked(rawPlan)
+        } finally {
+            _uiState.update { it.copy(isSavingPlan = false) }
+        }
+    }
+
+    private suspend fun savePlanLocked(rawPlan: DeparturePlanConfig): DeparturePlanSaveResult {
         val normalized = validateAndNormalizePlan(rawPlan)
         val config = configStore.load()
         if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
@@ -469,6 +493,20 @@ class RemoteControlController(
         }
         val prevPlan = config.departurePlan
         val nowIsoStr = nowIso()
+        if (normalized.enabled) {
+            val session = stateStore.load()
+            val error = when {
+                config.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION -> "请先完成车控风险确认"
+                !config.remoteControlEnabledByUser -> "远程车控已暂停，请先开启"
+                config.gricSecret.isBlank() -> "请先配置车联服务"
+                session.loggedOut || session.authInvalid -> "领克登录已失效，请先在服务页登录"
+                else -> null
+            }
+            if (error != null) {
+                _uiState.update { it.copy(errorMessage = error) }
+                return DeparturePlanSaveResult(false, prevPlan, false, prevPlan.localFallbackActive, error)
+            }
+        }
 
         var plan = prevPlan.copy(
             enabled = normalized.enabled,
@@ -496,7 +534,7 @@ class RemoteControlController(
         _uiState.update { it.copy(isSavingPlan = true, errorMessage = "") }
 
         var nativeSynced = false
-        val summaryMsg: String
+        var summaryMsg: String
         val tryNativeWrite = (plan.enabled && plan.mode in setOf("native_fallback", "native_only")) ||
             (!plan.enabled && (prevPlan.nativeStatus == "synced" || plan.mode in setOf("native_fallback", "native_only")))
 
@@ -531,7 +569,7 @@ class RemoteControlController(
                     nativeMessage = "已关闭预约出行"
                 )
             }
-            summaryMsg = "预约出行已关闭"
+            summaryMsg = if (plan.nativeStatus == "failed") "本机定时已关闭，原车计划关闭失败，请在领克 App 确认" else "预约出行已关闭"
         } else if (plan.mode == "cloud_only") {
             val hasComfort = plan.hasAnyLocalComfortAction()
             plan = plan.copy(
@@ -540,7 +578,7 @@ class RemoteControlController(
                 nativeSyncedAtIso = "",
                 localFallbackActive = hasComfort
             )
-            summaryMsg = "已启用本地定时出发准备（${plan.time}），不调用原车预约接口"
+            summaryMsg = "已保存本机定时出行计划"
         } else {
             val res = if (config.gricSecret.isNotBlank()) {
                 runCatching {
@@ -563,9 +601,9 @@ class RemoteControlController(
                     nativeSyncedAtIso = nowIsoStr,
                     nativeStatus = "synced",
                     nativeMessage = SecretMasker.redact(res.message.ifEmpty { "原车预约出行已同步" }).take(180),
-                    localFallbackActive = false
+                    localFallbackActive = plan.mode == "native_fallback" && plan.hasAnyLocalComfortAction()
                 )
-                summaryMsg = "原车预约出行已同步（${plan.time}），无需本地兜底"
+                summaryMsg = "原车预约出行已同步（${plan.time}）"
             } else {
                 val errTxt = SecretMasker.redact(res.message.ifEmpty { "原车预约出行接口不可用" }).take(180)
                 if (plan.mode == "native_fallback") {
@@ -599,9 +637,29 @@ class RemoteControlController(
         }
 
         configStore.update { it.copy(departurePlan = plan) }
-        onDepartureScheduleChanged(plan)
-
-        val saveOk = !plan.enabled || nativeSynced || plan.localFallbackActive
+        var saveOk = if (!plan.enabled) plan.nativeStatus != "failed" else nativeSynced || plan.localFallbackActive
+        if (DepartureTiming.usesPhone(plan)) {
+            val start = DepartureTiming.triggerTime(plan)
+            summaryMsg = when (plan.nativeStatus) {
+                "failed" -> "原车同步失败，改由本机定时"
+                "synced" -> "已同步原车并启用本机预调"
+                else -> "已启用本机预调"
+            } + " · $start 启动，${plan.time} 出发"
+            val now = ZonedDateTime.ofInstant(clock.instant(), localDateZone)
+            if (DepartureTiming.due(plan, now) != null) {
+                // Use the same serialized execution and persisted occurrence claim as the receiver.
+                val result = executePlanActions(scheduled = true)
+                plan = configStore.load().departurePlan
+                summaryMsg = "已保存，当前在预调时段内 · ${result.summary}"
+                saveOk = saveOk && result.ok
+            }
+        }
+        try {
+            onDepartureScheduleChanged(plan)
+        } catch (e: Exception) {
+            summaryMsg += " · 本机闹钟登记失败，请检查权限并重新保存"
+            saveOk = false
+        }
         _uiState.update { cur ->
             cur.copy(
                 isSavingPlan = false,
@@ -619,13 +677,23 @@ class RemoteControlController(
         )
     }
 
-    suspend fun runDeparturePlanActions(
+    suspend fun runScheduledDepartureIfDue(): DepartureRunResult = runDeparturePlanActions(scheduled = true)
+
+    internal suspend fun runDeparturePlanActions(
+        scheduled: Boolean,
+        ignoreManualCooldownForSequence: Boolean = true,
+        interActionDelayMs: Long = 1_500L
+    ): DepartureRunResult = planMutex.withLock {
+        executePlanActions(scheduled, ignoreManualCooldownForSequence, interActionDelayMs)
+    }
+
+    private suspend fun executePlanActions(
         scheduled: Boolean,
         ignoreManualCooldownForSequence: Boolean = true,
         interActionDelayMs: Long = 1_500L
     ): DepartureRunResult = execMutex.withLock {
         val nowIsoStr = nowIso()
-        val todayStr = LocalDate.now(clock.withZone(localDateZone)).toString()
+        val nowLocal = ZonedDateTime.ofInstant(clock.instant(), localDateZone)
 
         fun skip(msg: String): DepartureRunResult {
             val res = DepartureRunResult(
@@ -658,13 +726,12 @@ class RemoteControlController(
         }
 
         var plan = initialConfig.departurePlan
+        val window = if (scheduled) DepartureTiming.due(plan, nowLocal) else null
+        val todayStr = window?.occurrenceDate ?: nowLocal.toLocalDate().toString()
         if (scheduled) {
-            if (!plan.enabled || !plan.localFallbackActive) {
-                return skip("未启用本地预约出行兜底，跳过执行")
-            }
-            if (plan.lastLocalRunDate == todayStr) {
-                return skip("今日预约出行已执行，幂等跳过")
-            }
+            if (!DepartureTiming.usesPhone(plan)) return skip("未启用本机预约出行，跳过执行")
+            if (plan.lastLocalRunDate == todayStr) return skip("今日预约出行已执行，幂等跳过")
+            if (window == null) return skip("不在预调时段内或本次已执行")
         } else if (!ignoreManualCooldownForSequence) {
             val rem = computeCooldownRemainingSec()
             if (rem > 0) {
@@ -703,42 +770,37 @@ class RemoteControlController(
         val results = mutableListOf<RemoteControlResult>()
         var okCount = 0
         var failCount = 0
-
         for ((idx, item) in actions.withIndex()) {
-            if (idx > 0) {
-                val liveConfig = configStore.load()
-                val liveState = stateStore.load()
-                if (!liveConfig.remoteControlEnabledByUser ||
-                    liveConfig.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION ||
-                    liveState.loggedOut ||
-                    liveState.authInvalid
-                ) {
-                    failCount += 1
-                    results.add(
-                        RemoteControlResult(
-                            ok = false,
-                            action = item.action,
-                            actionLabel = item.label,
-                            commandStatus = "failed",
-                            message = "安全开关已关闭或鉴权失效，中止后续动作",
-                            executedAtIso = nowIso()
-                        )
-                    )
-                    break
-                }
-                if (interActionDelayMs > 0L) {
-                    sleepFn(interActionDelayMs)
-                }
+            if (idx > 0 && interActionDelayMs > 0L) sleepFn(interActionDelayMs)
+            val liveConfig = configStore.load()
+            val outsideWindow = scheduled &&
+                window?.contains(ZonedDateTime.ofInstant(clock.instant(), localDateZone)) != true
+            if (outsideWindow || !stillAllowed(initialConfig, selectedVehicle) ||
+                (scheduled && liveConfig.departurePlan != plan)
+            ) {
+                failCount++
+                results.add(RemoteControlResult(
+                    ok = false, action = item.action, actionLabel = item.label, commandStatus = "failed",
+                    message = if (outsideWindow) "已到出发时间，停止后续动作" else "车控权限、账号或计划已变化，停止后续动作",
+                    executedAtIso = nowIso()
+                ))
+                break
             }
 
-            val cfg = configStore.load()
+            val cfg = liveConfig
             val res = remoteControlEngine.execute(
                 gricSecret = cfg.gricSecret,
                 action = item.action,
                 params = item.params,
                 lynkcoAppsecret = cfg.lynkcoAppsecret,
                 vehicle = selectedVehicle,
-                pollResult = false
+                pollResult = true,
+                pollAttempts = 3,
+                pollIntervalMs = 800L,
+                allowBusyRetry = {
+                    stillAllowed(initialConfig, selectedVehicle) && configStore.load().departurePlan == plan &&
+                        (!scheduled || window?.contains(ZonedDateTime.ofInstant(clock.instant(), localDateZone)) == true)
+                }
             )
             val tagged = res.copy(actionLabel = item.label)
             results.add(tagged)
@@ -765,12 +827,17 @@ class RemoteControlController(
             else -> "failed"
         }
         val detailStr = results.joinToString("；") { r ->
-            if (r.ok) "${r.actionLabel}: ✓" else "${r.actionLabel}: ✗(${r.message})"
+            when {
+                !r.ok -> "${r.actionLabel}失败（${r.message}）"
+                r.commandStatus == "success" -> "${r.actionLabel}已完成"
+                else -> "${r.actionLabel}已下发"
+            }
         }
-        val summaryText = SecretMasker.redact("预约出行准备（$okCount/${actions.size} 成功）：$detailStr").take(280)
+        val summaryText = SecretMasker.redact("预约出行准备（已受理 $okCount/${actions.size}） $detailStr").take(280)
 
         val latestCfg = configStore.update { cur ->
             val p = cur.departurePlan
+            if (p != plan) return@update cur
             cur.copy(
                 departurePlan = p.copy(
                     lastLocalRunDate = if (scheduled) todayStr else p.lastLocalRunDate,
@@ -843,7 +910,7 @@ class RemoteControlController(
         )
     }
 
-    suspend fun setBookingCharge(bookingConfig: BookingChargeConfig): BookingChargeResult {
+    suspend fun setBookingCharge(bookingConfig: BookingChargeConfig): BookingChargeResult = execMutex.withLock {
         val config = configStore.load()
         if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
             return BookingChargeResult(ok = false, message = "当前处于云端联动模式，请经云端代理设置预约充电")
@@ -856,6 +923,10 @@ class RemoteControlController(
         }
         if (config.gricSecret.isBlank()) {
             return BookingChargeResult(ok = false, message = "未配置 GRIC 车联密钥（gricSecret）")
+        }
+        val state = stateStore.load()
+        if (state.loggedOut || state.authInvalid) {
+            return BookingChargeResult(message = "领克登录态已失效，请先重新登录")
         }
         val selectedVehicle = currentCachedVehicle(vehicleCacheStore.load())
         val res = gricApiClient.setBookingCharge(

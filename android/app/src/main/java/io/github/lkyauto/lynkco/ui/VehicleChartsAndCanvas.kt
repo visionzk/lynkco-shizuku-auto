@@ -1,14 +1,5 @@
 package io.github.lkyauto.lynkco.ui
 
-import android.annotation.SuppressLint
-import android.os.Handler
-import android.os.Looper
-import android.view.MotionEvent
-import android.webkit.JavascriptInterface
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -61,7 +52,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import io.github.lkyauto.lynkco.protocol.DrivingTrackPoint
 import io.github.lkyauto.lynkco.protocol.DrivingTripItem
 import io.github.lkyauto.lynkco.protocol.GricCrypto
@@ -534,258 +524,6 @@ fun TripsAnalyticsChartCard(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-@Composable
-fun InteractiveGpsMapView(
-    points: List<DrivingTrackPoint>,
-    onFallbackOffline: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val coordsJson = remember(points) {
-        points.mapNotNull { pt ->
-            val lat = pt.latitude
-            val lng = pt.longitude
-            if (lat != null && lng != null && lat.isFinite() && lng.isFinite() &&
-                lat in -90.0..90.0 && lng in -180.0..180.0
-            ) {
-                String.format(Locale.US, "[%.6f,%.6f]", lat, lng)
-            } else {
-                null
-            }
-        }.joinToString(prefix = "[", postfix = ",", separator = ",").removeSuffix(",") + "]"
-    }
-    val htmlDoc = remember(coordsJson) { buildInteractiveAmapHtml(coordsJson) }
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = false
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    @Suppress("DEPRECATION")
-                    allowFileAccessFromFileURLs = false
-                    @Suppress("DEPRECATION")
-                    allowUniversalAccessFromFileURLs = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    cacheMode = WebSettings.LOAD_DEFAULT
-                    useWideViewPort = false
-                    loadWithOverviewMode = false
-                    setSupportZoom(false)
-                }
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): Boolean = true
-
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: android.webkit.WebResourceError?
-                    ) {
-                        if (request?.isForMainFrame == true) {
-                            mainHandler.post { onFallbackOffline() }
-                        }
-                    }
-                }
-                addJavascriptInterface(
-                    object {
-                        @JavascriptInterface
-                        fun onTilesFailed() {
-                            mainHandler.post { onFallbackOffline() }
-                        }
-                    },
-                    "AndroidMapBridge"
-                )
-                setOnTouchListener { v, event ->
-                    val disallow = event.actionMasked != MotionEvent.ACTION_UP &&
-                        event.actionMasked != MotionEvent.ACTION_CANCEL
-                    v.parent?.requestDisallowInterceptTouchEvent(disallow)
-                    false
-                }
-                tag = htmlDoc
-                loadDataWithBaseURL("https://uri.amap.com/", htmlDoc, "text/html", "UTF-8", null)
-            }
-        },
-        update = { webView ->
-            if (webView.tag != htmlDoc) {
-                webView.tag = htmlDoc
-                webView.loadDataWithBaseURL("https://uri.amap.com/", htmlDoc, "text/html", "UTF-8", null)
-            }
-        },
-        onRelease = { webView ->
-            webView.stopLoading()
-            webView.removeJavascriptInterface("AndroidMapBridge")
-            webView.destroy()
-        }
-    )
-}
-
-private fun buildInteractiveAmapHtml(coordsJson: String): String = """
-<!doctype html>
-<html>
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
-<style>
-  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#eef2f4;touch-action:none;font-family:sans-serif;}
-  canvas{display:block;width:100%;height:100%;}
-  .ctrl{position:fixed;right:8px;bottom:8px;display:flex;flex-direction:column;gap:6px;z-index:2;}
-  .btn{width:32px;height:32px;border:1px solid rgba(15,23,42,.18);border-radius:16px;background:rgba(255,255,255,.92);color:#111827;font-size:15px;font-weight:600;display:flex;align-items:center;justify-content:center;padding:0;}
-  .btn-fit{font-size:11px;width:40px;border-radius:14px;}
-  .attr{position:fixed;left:8px;bottom:6px;font-size:10px;color:rgba(15,23,42,.55);background:rgba(255,255,255,.72);padding:2px 6px;border-radius:6px;}
-</style>
-</head>
-<body>
-<canvas id="c"></canvas>
-<div class="ctrl">
-  <button class="btn" id="zi" type="button">+</button>
-  <button class="btn" id="zo" type="button">−</button>
-  <button class="btn btn-fit" id="fit" type="button">居中</button>
-</div>
-<div class="attr">高德底图 (GCJ-02)</div>
-<script>
-(function(){
-  var pts = $coordsJson;
-  var c = document.getElementById('c');
-  var ctx = c.getContext('2d');
-  var W=1, H=1, dpr=Math.min(window.devicePixelRatio||1,2);
-  var cx=120.15, cy=30.28, zoom=13;
-  var tiles = {};
-  var loadedCount=0, failedCount=0, fallbackSent=false;
-  function notifyFail(){
-    if(fallbackSent) return;
-    fallbackSent = true;
-    try{ if(window.AndroidMapBridge && window.AndroidMapBridge.onTilesFailed){ window.AndroidMapBridge.onTilesFailed(); } }catch(e){}
-  }
-  function lngToX(lng,z){ return (lng+180)/360 * Math.pow(2,z) * 256; }
-  function latToY(lat,z){
-    var rad = Math.max(-85,Math.min(85,lat))*Math.PI/180;
-    return (1 - Math.log(Math.tan(rad)+1/Math.cos(rad))/Math.PI)/2 * Math.pow(2,z) * 256;
-  }
-  function xToLng(x,z){ return x/(Math.pow(2,z)*256)*360 - 180; }
-  function yToLat(y,z){
-    var n = Math.PI - 2*Math.PI*y/(Math.pow(2,z)*256);
-    return 180/Math.PI*Math.atan(0.5*(Math.exp(n)-Math.exp(-n)));
-  }
-  function resize(){
-    var r = c.getBoundingClientRect();
-    W = Math.max(1, r.width); H = Math.max(1, r.height);
-    c.width = Math.round(W*dpr); c.height = Math.round(H*dpr);
-    ctx.setTransform(dpr,0,0,dpr,0,0);
-    render();
-  }
-  function fit(){
-    if(!pts || !pts.length) return;
-    var minLat=90,maxLat=-90,minLng=180,maxLng=-180;
-    for(var i=0;i<pts.length;i++){
-      var p=pts[i];
-      if(p[0]<minLat) minLat=p[0]; if(p[0]>maxLat) maxLat=p[0];
-      if(p[1]<minLng) minLng=p[1]; if(p[1]>maxLng) maxLng=p[1];
-    }
-    cx=(minLng+maxLng)/2; cy=(minLat+maxLat)/2;
-    zoom=16;
-    for(var z=17;z>=4;z--){
-      var dx=Math.abs(lngToX(maxLng,z)-lngToX(minLng,z));
-      var dy=Math.abs(latToY(minLat,z)-latToY(maxLat,z));
-      if(dx<W*0.72 && dy<H*0.72){ zoom=z; break; }
-    }
-    render();
-  }
-  function getTile(z,x,y){
-    var maxT = Math.pow(2,z);
-    if(y<0 || y>=maxT) return null;
-    var wx = ((x%maxT)+maxT)%maxT;
-    var k = z+'/'+wx+'/'+y;
-    if(tiles[k]) return tiles[k];
-    var img = new Image();
-    img.crossOrigin = 'anonymous';
-    var entry = {img:img, ok:false, err:false};
-    tiles[k] = entry;
-    img.onload = function(){ entry.ok=true; loadedCount++; render(); };
-    img.onerror = function(){
-      entry.err=true; failedCount++;
-      if(loadedCount===0 && failedCount>=3) notifyFail();
-    };
-    var sub = ((wx+y)%4)+1;
-    img.src = 'https://webrd0'+sub+'.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x='+wx+'&y='+y+'&z='+z;
-    return entry;
-  }
-  function render(){
-    ctx.fillStyle='#eef2f4'; ctx.fillRect(0,0,W,H);
-    var ccx=lngToX(cx,zoom), ccy=latToY(cy,zoom);
-    var left=ccx-W/2, top=ccy-H/2;
-    var tx0=Math.floor(left/256), tx1=Math.floor((left+W)/256);
-    var ty0=Math.floor(top/256), ty1=Math.floor((top+H)/256);
-    for(var tx=tx0;tx<=tx1;tx++){
-      for(var ty=ty0;ty<=ty1;ty++){
-        var t=getTile(zoom,tx,ty);
-        if(t && t.ok){
-          ctx.drawImage(t.img, Math.round(tx*256-left), Math.round(ty*256-top), 256, 256);
-        }
-      }
-    }
-    if(pts && pts.length){
-      ctx.beginPath();
-      for(var i=0;i<pts.length;i++){
-        var px=lngToX(pts[i][1],zoom)-left;
-        var py=latToY(pts[i][0],zoom)-top;
-        if(i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
-      }
-      ctx.lineWidth=4; ctx.lineCap='round'; ctx.lineJoin='round'; ctx.strokeStyle='#0B6E7D'; ctx.stroke();
-      var s=pts[0], e=pts[pts.length-1];
-      var sx=lngToX(s[1],zoom)-left, sy=latToY(s[0],zoom)-top;
-      var ex=lngToX(e[1],zoom)-left, ey=latToY(e[0],zoom)-top;
-      ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(sx,sy,7,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='#15803D'; ctx.beginPath(); ctx.arc(sx,sy,5,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(ex,ey,7,0,Math.PI*2); ctx.fill();
-      ctx.fillStyle='#DC2626'; ctx.beginPath(); ctx.arc(ex,ey,5,0,Math.PI*2); ctx.fill();
-    }
-  }
-  var drag=null, pinch=null;
-  c.addEventListener('touchstart',function(ev){
-    if(ev.touches.length===1){
-      drag={x:ev.touches[0].clientX,y:ev.touches[0].clientY,ccx:lngToX(cx,zoom),ccy:latToY(cy,zoom)};
-      pinch=null;
-    } else if(ev.touches.length===2){
-      var dx=ev.touches[0].clientX-ev.touches[1].clientX;
-      var dy=ev.touches[0].clientY-ev.touches[1].clientY;
-      pinch={d:Math.hypot(dx,dy),z:zoom}; drag=null;
-    }
-  },{passive:true});
-  c.addEventListener('touchmove',function(ev){
-    if(drag && ev.touches.length===1){
-      var nx=drag.ccx-(ev.touches[0].clientX-drag.x);
-      var ny=drag.ccy-(ev.touches[0].clientY-drag.y);
-      cx=xToLng(nx,zoom); cy=Math.max(-85,Math.min(85,yToLat(ny,zoom)));
-      render();
-    } else if(pinch && ev.touches.length===2){
-      var dx=ev.touches[0].clientX-ev.touches[1].clientX;
-      var dy=ev.touches[0].clientY-ev.touches[1].clientY;
-      var nd=Math.hypot(dx,dy);
-      var dz=Math.round(Math.log2(Math.max(0.25,nd/Math.max(1,pinch.d))));
-      var nz=Math.max(4,Math.min(18,pinch.z+dz));
-      if(nz!==zoom){ zoom=nz; render(); }
-    }
-  },{passive:true});
-  c.addEventListener('touchend',function(){ drag=null; pinch=null; },{passive:true});
-  document.getElementById('zi').onclick=function(){ zoom=Math.min(18,zoom+1); render(); };
-  document.getElementById('zo').onclick=function(){ zoom=Math.max(4,zoom-1); render(); };
-  document.getElementById('fit').onclick=fit;
-  window.addEventListener('resize', resize);
-  resize();
-  fit();
-  setTimeout(function(){ if(loadedCount===0 && failedCount>0) notifyFail(); }, 4500);
-})();
-</script>
-</body>
-</html>
-""".trimIndent()
-
 @Composable
 fun OfflineGpsTrackCard(
     tripTitle: String,
@@ -804,7 +542,6 @@ fun OfflineGpsTrackCard(
         }
     }
     var useMapView by remember(normalized) { mutableStateOf(true) }
-    var mapFallbackNote by remember(normalized) { mutableStateOf("") }
     var startAddress by remember(normalized) { mutableStateOf("") }
     var endAddress by remember(normalized) { mutableStateOf("") }
 
@@ -849,24 +586,13 @@ fun OfflineGpsTrackCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = useMapView,
-                    onClick = {
-                        useMapView = true
-                        mapFallbackNote = ""
-                    },
+                    onClick = { useMapView = true },
                     label = { Text("地图视图") }
                 )
                 FilterChip(
                     selected = !useMapView,
                     onClick = { useMapView = false },
                     label = { Text("离线轨迹") }
-                )
-            }
-
-            if (mapFallbackNote.isNotBlank()) {
-                Text(
-                    text = mapFallbackNote,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
@@ -897,12 +623,6 @@ fun OfflineGpsTrackCard(
                 ) {
                     InteractiveGpsMapView(
                         points = normalized,
-                        onFallbackOffline = {
-                            if (useMapView) {
-                                useMapView = false
-                                mapFallbackNote = "底图加载失败或处于离线状态，已自动切换为离线轨迹视图"
-                            }
-                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

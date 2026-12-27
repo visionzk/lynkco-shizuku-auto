@@ -17,6 +17,8 @@ class DepartureAlarmReceiver : BroadcastReceiver() {
         runCatching {
             ContextCompat.startForegroundService(context, svcIntent)
         }.onFailure { err ->
+            // A rejected foreground-service start must not silently consume all future alarms.
+            runCatching { AutomationServiceHooks.scheduleFollowingDeparture?.invoke() }
             runCatching {
                 AndroidLocalNotifier(context.applicationContext).post(
                     title = "领克预约出行未能后台启动",

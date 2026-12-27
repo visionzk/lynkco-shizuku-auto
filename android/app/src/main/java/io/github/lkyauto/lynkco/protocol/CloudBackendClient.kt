@@ -738,12 +738,16 @@ class CloudBackendClient(
                     optimisticAcOn = true
                 }
             }
-            "seat_heat" -> {
+            "seat_heat" -> if ((params["seat"] as? JsonPrimitive)?.contentOrNull == "passenger") {
+                touched = false
+            } else {
                 val lvl = (params["level"] as? JsonPrimitive)?.intOrNull?.coerceIn(0, 3) ?: 0
                 optimisticSeatHeatLevel = lvl
                 if (lvl > 0) optimisticSeatVentLevel = 0
             }
-            "seat_ventilation" -> {
+            "seat_ventilation" -> if ((params["seat"] as? JsonPrimitive)?.contentOrNull == "passenger") {
+                touched = false
+            } else {
                 val lvl = (params["level"] as? JsonPrimitive)?.intOrNull?.coerceIn(0, 3) ?: 0
                 optimisticSeatVentLevel = lvl
                 if (lvl > 0) optimisticSeatHeatLevel = 0
@@ -928,6 +932,10 @@ class CloudBackendClient(
                     healthChargingActive = chargingObj?.bool("health_charging_active", "healthChargingActive"),
                     healthChargingSupported = chargingObj?.bool("health_charging_supported", "healthChargingSupported"),
                     targetSoc = chargingObj?.int("target_soc", "targetSoc"),
+                    bookingEnabled = chargingObj?.bool("booking_enabled", "bookingEnabled"),
+                    bookingGroupId = chargingObj?.int("booking_group_id", "bookingGroupId"),
+                    bookingPriorityToSoc = chargingObj?.bool("priority_to_soc", "priorityToSoc"),
+                    bookingRepeat = chargingObj?.bool("booking_repeat", "bookingRepeat"),
                     scheduledStart = chargingObj?.str("scheduled_start", "scheduledStart").orEmpty(),
                     scheduledEnd = chargingObj?.str("scheduled_end", "scheduledEnd").orEmpty(),
                     powerKw = chargingObj?.dbl("power_kw", "powerKw"),

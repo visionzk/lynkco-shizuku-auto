@@ -1,11 +1,17 @@
 package io.github.lkyauto.lynkco.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,15 +25,16 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -38,6 +45,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,6 +54,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,14 +67,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.fragment.app.FragmentActivity
 import io.github.lkyauto.lynkco.protocol.BookingChargeConfig
 import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
 import io.github.lkyauto.lynkco.protocol.RemoteControlActionSpec
@@ -76,12 +79,15 @@ import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
 import io.github.lkyauto.lynkco.protocol.ValleyChargeResult
 import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
+import io.github.lkyauto.lynkco.protocol.normalizeClockTime
+import io.github.lkyauto.lynkco.scheduler.DepartureTiming
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
-import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 
 private data class PendingHighRiskConfirm(
     val spec: RemoteControlActionSpec,
@@ -96,8 +102,7 @@ private data class PendingHighRiskConfirm(
  *   telemetry-synced wireframe SVG/Canvas stages (`RemoteCabinVectorStage` & `RemoteBatteryVectorStage`).
  * - Eliminates multi-step seat/level/toggle indirection: direct ON/OFF hairline switches bound to
  *   real/optimistic state + independent driver/passenger seat heat/vent level cyclers.
- * - High-risk physical commands present a frosted glass bottom confirmation sheet with animated
- *   concentric-ring biometric vector icon + optional single-use PIN passthrough (zero retention).
+ * - High-risk commands share an inset-aware confirmation dialog with the home page.
  */
 @Composable
 fun RemoteControlScreen(
@@ -109,7 +114,6 @@ fun RemoteControlScreen(
     modifier: Modifier = Modifier
 ) {
     val colors = MistTheme.colors
-    val activity = LocalContext.current as? FragmentActivity
     val cfg = uiState.config
     val isCloudLinked = cfg.connectionMode == ConnectionMode.CLOUD_LINKED
     val scope = rememberCoroutineScope()
@@ -127,11 +131,17 @@ fun RemoteControlScreen(
         return
     }
 
-    var selectedSubTab by rememberSaveable { mutableIntStateOf(0) }
+    val subTabs = listOf("座舱安防", "充电管理", "预约出行", "审计记录")
+    val pager = rememberPagerState(pageCount = { subTabs.size })
+    val selectedSubTab = pager.currentPage
+    val refreshing = vehicleState.isLoading || uiState.controlInfoRefreshing
+    fun refreshTab(page: Int) {
+        if (refreshing || rcState.isExecuting || rcState.isSavingPlan || rcState.isRunningPlan ||
+            uiState.bookingChargeSaving || uiState.healthChargeBusy) return
+        viewModel.refreshControlSection(page)
+    }
     var safetyMenuExpanded by remember { mutableStateOf(false) }
     var pendingHighRisk by remember { mutableStateOf<PendingHighRiskConfirm?>(null) }
-    var pinInput by remember { mutableStateOf("") }
-    var manualHighRiskAck by remember { mutableStateOf(false) }
     var sonarSeq by remember { mutableIntStateOf(0) }
     var flashSeq by remember { mutableIntStateOf(0) }
     val refreshSpinAnim = remember { Animatable(0f) }
@@ -167,32 +177,29 @@ fun RemoteControlScreen(
     val isDefrost = climate?.defrostActive == true
     val isCabinVent = climate?.cabinVentActive == true
 
-    // Per-seat heat/vent levels initialized from telemetry & updated immediately on tap
-    var driverHeatLvl by rememberSaveable { mutableIntStateOf(0) }
-    var driverVentLvl by rememberSaveable { mutableIntStateOf(0) }
-    var passHeatLvl by rememberSaveable { mutableIntStateOf(0) }
-    var passVentLvl by rememberSaveable { mutableIntStateOf(0) }
-    LaunchedEffect(climate?.seatHeatActive, climate?.seatHeatLevel, climate?.seatVentActive, climate?.seatVentLevel) {
+    // Passenger levels are independent: generic seat telemetry describes the driver's seat only.
+    val seatKey = carNameKey(vehicleState.snapshot?.gricVehicleDetail?.vin)
+    var driverHeatLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
+    var driverVentLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
+    var passHeatLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
+    var passVentLvl by rememberSaveable(seatKey) { mutableIntStateOf(0) }
+    LaunchedEffect(seatKey, climate?.seatHeatActive, climate?.seatHeatLevel, climate?.seatVentActive, climate?.seatVentLevel) {
         if (climate != null) {
             val hParsed = climate.seatHeatLevel?.toIntOrNull()?.coerceIn(0, 3)
             val vParsed = climate.seatVentLevel?.toIntOrNull()?.coerceIn(0, 3)
-            if (climate.seatHeatActive == true && hParsed != null && hParsed > 0) {
-                driverHeatLvl = hParsed
+            if (climate.seatHeatActive == true) {
+                driverHeatLvl = hParsed?.takeIf { it > 0 } ?: 1
                 driverVentLvl = 0
             } else if (climate.seatHeatActive == false) {
                 driverHeatLvl = 0
             }
-            if (climate.seatVentActive == true && vParsed != null && vParsed > 0) {
-                driverVentLvl = vParsed
+            if (climate.seatVentActive == true) {
+                driverVentLvl = vParsed?.takeIf { it > 0 } ?: 1
                 driverHeatLvl = 0
             } else if (climate.seatVentActive == false) {
                 driverVentLvl = 0
             }
         }
-    }
-
-    val canUseBiometric = remember(cfg.biometricLockEnabled, activity) {
-        cfg.biometricLockEnabled && activity != null && BiometricGateHelper.canAuthenticate(activity)
     }
 
     fun resolveSpec(actionKey: String): RemoteControlActionSpec =
@@ -224,214 +231,43 @@ fun RemoteControlScreen(
         if (isHighRiskControlAction(spec)) {
             pendingHighRisk = PendingHighRiskConfirm(spec, params, paramSummary, onLocalEffect)
         } else {
-            onLocalEffect()
             if (actionKey in setOf("lock_doors", "unlock_doors")) sonarSeq++
             if (actionKey in setOf("find_car_flash", "find_car_horn_flash")) flashSeq++
-            viewModel.executeRemoteControl(action = spec.action, params = params)
+            viewModel.executeRemoteControl(action = spec.action, params = params, onAccepted = onLocalEffect)
         }
     }
 
-    // High-Risk Frosted Glass Bottom Sheet
     pendingHighRisk?.let { pending ->
-        Dialog(
-            onDismissRequest = {
+        ControlConfirmationDialog(
+            title = "确认 · ${pending.spec.label}",
+            warning = pending.spec.confirmWarning.ifBlank { "请确认车辆周边安全，车内无遗留人员或宠物。" },
+            details = pending.paramSummary,
+            biometricEnabled = cfg.biometricLockEnabled,
+            canSend = rcState.enabledByUser && rcState.disclaimerAccepted && !rcState.isExecuting &&
+                !(isDriving && pending.spec.category in setOf("lock", "window")),
+            onDismiss = { pendingHighRisk = null },
+            onConfirm = { pin ->
                 pendingHighRisk = null
-                pinInput = ""
-                manualHighRiskAck = false
-            },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = if (colors.isDark) 0.42f else 0.24f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {
-                            pendingHighRisk = null
-                            pinInput = ""
-                            manualHighRiskAck = false
-                        }
-                    ),
-                contentAlignment = Alignment.BottomCenter
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
-                        .background(if (colors.isDark) Color(0xEC1C2027) else Color(0xECF6F7FA))
-                        .border(
-                            width = 1.dp,
-                            color = colors.glassEdge,
-                            shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
-                        )
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {}
-                        )
-                        .navigationBarsPadding()
-                        .padding(horizontal = 24.dp, vertical = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(36.dp)
-                            .height(2.dp)
-                            .clip(CircleShape)
-                            .background(colors.lineStrong)
-                    )
-
-                    BiometricRingVectorIcon(color = colors.tail)
-
-                    Text(
-                        text = "确认 · ${pending.spec.label}",
-                        color = colors.ink,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = pending.spec.confirmWarning.ifBlank {
-                            "高风险物理指令 · 请确认车辆周边安全且车内无遗留人员/宠物（执行后进入 3s 独立冷却）"
-                        },
-                        color = colors.muted,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    if (pending.paramSummary.isNotBlank()) {
-                        Text(
-                            text = pending.paramSummary,
-                            color = colors.ink,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { pinInput = it.filter(Char::isDigit).take(12) },
-                        placeholder = { Text("可选：车控 PIN（仅本次透传）", fontSize = 12.sp) },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        singleLine = true,
-                        shape = CircleShape,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (!canUseBiometric) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { manualHighRiskAck = !manualHighRiskAck }
-                        ) {
-                            Checkbox(
-                                checked = manualHighRiskAck,
-                                onCheckedChange = { manualHighRiskAck = it }
-                            )
-                            Text(
-                                text = "我已核实车辆安全状态，确认发送此指令",
-                                fontSize = 12.sp,
-                                color = colors.ink
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp, bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(2f)
-                                .height(42.dp)
-                                .clip(CircleShape)
-                                .border(1.dp, colors.lineStrong, CircleShape)
-                                .clickable(role = Role.Button) {
-                                    pendingHighRisk = null
-                                    pinInput = ""
-                                    manualHighRiskAck = false
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("取消", color = colors.muted, fontSize = 13.sp)
-                        }
-
-                        val canConfirm = canUseBiometric || manualHighRiskAck
-                        Box(
-                            modifier = Modifier
-                                .weight(3f)
-                                .height(42.dp)
-                                .clip(CircleShape)
-                                .background(colors.tail.copy(alpha = if (canConfirm) 0.11f else 0.05f))
-                                .border(1.dp, colors.tail.copy(alpha = if (canConfirm) 0.9f else 0.35f), CircleShape)
-                                .clickable(enabled = canConfirm, role = Role.Button) {
-                                    val pinSnap = pinInput
-                                    val target = pending
-                                    if (canUseBiometric && activity != null) {
-                                        BiometricGateHelper.authenticate(
-                                            activity = activity,
-                                            title = "确认执行：${target.spec.label}",
-                                            subtitle = "验证指纹、面容或锁屏凭据以发送高风险车控指令",
-                                            onSuccess = {
-                                                pendingHighRisk = null
-                                                pinInput = ""
-                                                manualHighRiskAck = false
-                                                target.onConfirmedLocalEffect()
-                                                if (target.spec.action in setOf("unlock_doors", "lock_doors")) sonarSeq++
-                                                viewModel.executeRemoteControl(
-                                                    action = target.spec.action,
-                                                    params = target.params,
-                                                    pinCode = pinSnap
-                                                )
-                                            },
-                                            onFailure = { err -> viewModel.setBanner(err) }
-                                        )
-                                    } else {
-                                        pendingHighRisk = null
-                                        pinInput = ""
-                                        manualHighRiskAck = false
-                                        target.onConfirmedLocalEffect()
-                                        if (target.spec.action in setOf("unlock_doors", "lock_doors")) sonarSeq++
-                                        viewModel.executeRemoteControl(
-                                            action = target.spec.action,
-                                            params = target.params,
-                                            pinCode = pinSnap
-                                        )
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (canUseBiometric) "指纹验证并执行" else "确认执行",
-                                color = colors.tail.copy(alpha = if (canConfirm) 1f else 0.45f),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                }
+                if (pending.spec.action in setOf("lock_doors", "unlock_doors")) sonarSeq++
+                viewModel.executeRemoteControl(
+                    action = pending.spec.action,
+                    params = pending.params,
+                    pinCode = pin,
+                    onAccepted = pending.onConfirmedLocalEffect
+                )
             }
-        }
+        )
     }
-
-    val subTabs = listOf("座舱安防", "充电管理", "预约出行", "审计记录")
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .padding(horizontal = 24.dp)
             .padding(top = 12.dp)
     ) {
         // 1. Open Frameless Header with Safety Popover & Minimal Hairline Refresh Orb
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -526,7 +362,7 @@ fun RemoteControlScreen(
                     .background(if (colors.isDark) Color(0x94252931) else Color(0x8CFFFFFF))
                     .border(1.dp, colors.glassEdge, CircleShape)
                     .clickable(
-                        enabled = !vehicleState.isLoading,
+                    enabled = !refreshing,
                         role = Role.Button,
                         onClick = {
                             sonarSeq++
@@ -536,7 +372,7 @@ fun RemoteControlScreen(
                                     animationSpec = tween(480, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
                                 )
                             }
-                            viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = true)
+                        refreshTab(pager.settledPage)
                         }
                     ),
                 contentAlignment = Alignment.Center
@@ -553,7 +389,7 @@ fun RemoteControlScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp),
+                    .padding(start = 24.dp, end = 24.dp, top = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -571,8 +407,8 @@ fun RemoteControlScreen(
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.dp)
-                    .padding(top = 8.dp),
+                    .padding(start = 24.dp, end = 24.dp, top = 8.dp)
+                    .height(2.dp),
                 color = colors.accent,
                 trackColor = colors.line
             )
@@ -582,7 +418,7 @@ fun RemoteControlScreen(
 
         // 2. Web-Style Hairline Underline Sub-Tabs (.rc-subtabs)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             subTabs.forEachIndexed { idx, title ->
@@ -593,7 +429,7 @@ fun RemoteControlScreen(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             role = Role.Tab
-                        ) { selectedSubTab = idx }
+                    ) { scope.launch { pager.animateScrollToPage(idx) } }
                         .padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -613,488 +449,505 @@ fun RemoteControlScreen(
                 }
             }
         }
-        HorizontalDivider(thickness = 1.dp, color = colors.line)
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 24.dp), thickness = 1.dp, color = colors.line)
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(top = 10.dp, bottom = 112.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Subtle last-receipt strip when active or processing
-            rcState.lastResult?.let { res ->
-                MistGlassPanel {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${res.actionLabel.ifBlank { res.action }} · ${res.commandStatus}",
-                                color = if (res.ok) colors.ink else colors.tail,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            if (res.message.isNotBlank()) {
-                                Text(
-                                    text = res.message,
-                                    color = colors.muted,
-                                    fontSize = 11.sp
-                                )
-                            }
-                        }
-                        if (rcState.pendingSessionId.isNotBlank()) {
-                            WhisperPillButton(
-                                text = if (rcState.isPolling) "轮询中…" else "刷新回执",
-                                enabled = !rcState.isPolling,
-                                onClick = { viewModel.pollRemoteControlStatus(rcState.pendingSessionId) }
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (!rcState.enabledByUser) {
-                MistGlassPanel {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "远程车控已暂停",
-                            color = colors.ink,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "已开启防误触保护，点击顶部「已暂停 ▾」或下方按钮即可恢复。",
-                            color = colors.muted,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp
-                        )
-                        WhisperPillButton(
-                            text = "恢复远程车控",
-                            active = true,
-                            onClick = { viewModel.setRemoteControlEnabled(true) }
-                        )
-                    }
-                }
-            } else {
-                when (selectedSubTab) {
-                    0 -> {
-                        val summaryParts = buildList {
-                            add(if (isLocked) "已落锁" else "未落锁")
-                            if (isTrunkOpen) add("尾门开启")
-                            climate?.interiorTempC?.let { add("车内 ${fmtOne(it)}°") }
-                            if (isAcOn) add("空调 ${fmtOne(climateTemp)}°")
-                        }.joinToString(" · ")
-
-                        // Live top-down wireframe cabin SVG
-                        RemoteCabinVectorStage(
-                            locked = isLocked,
-                            trunkOpen = isTrunkOpen,
-                            windowState = effectiveWindowState,
-                            acOn = isAcOn,
-                            targetTemp = climateTemp,
-                            rapidMode = isRapidWarm || isRapidCool,
-                            driverHeatLevel = driverHeatLvl,
-                            driverVentLevel = driverVentLvl,
-                            passHeatLevel = passHeatLvl,
-                            passVentLevel = passVentLvl,
-                            steeringHeat = isSteeringHeat,
-                            defrost = isDefrost,
-                            cabinVent = isCabinVent,
-                            statusSummary = summaryParts,
-                            sonarSeq = sonarSeq,
-                            flashSeq = flashSeq
-                        )
-
-                        // 1. 4-Column Frosted Hairline Quick-Action Strip
-                        val busy = rcState.isExecuting
+        HorizontalPager(
+            state = pager,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            verticalAlignment = Alignment.Top
+        ) { page ->
+            RefreshPane(
+                refreshing = refreshing && page == pager.settledPage,
+                onRefresh = { if (!pager.isScrollInProgress) refreshTab(page) }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Subtle last-receipt strip when active or processing
+                    rcState.lastResult?.let { res ->
                         MistGlassPanel {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(IntrinsicSize.Min)
-                            ) {
-                                HairlineVectorStripButton(
-                                    label = "锁车",
-                                    active = isLocked,
-                                    enabled = !busy,
-                                    onClick = { dispatchAction("lock_doors") },
-                                    modifier = Modifier.weight(1f)
-                                ) { clr -> LockVectorIcon(unlocked = false, color = clr) }
-
-                                Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(colors.line))
-
-                                HairlineVectorStripButton(
-                                    label = "解锁 ·",
-                                    active = !isLocked,
-                                    enabled = !busy,
-                                    onClick = { dispatchAction("unlock_doors") },
-                                    modifier = Modifier.weight(1f)
-                                ) { clr -> LockVectorIcon(unlocked = true, color = clr) }
-
-                                Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(colors.line))
-
-                                HairlineVectorStripButton(
-                                    label = if (isTrunkOpen) "锁尾门" else "开尾门 ·",
-                                    active = isTrunkOpen,
-                                    enabled = !busy,
-                                    onClick = {
-                                        dispatchAction(if (isTrunkOpen) "lock_trunk" else "unlock_trunk")
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) { clr -> TrunkVectorIcon(color = clr) }
-
-                                Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(colors.line))
-
-                                HairlineVectorStripButton(
-                                    label = "寻车",
-                                    active = false,
-                                    enabled = !busy,
-                                    onClick = { dispatchAction("find_car_flash") },
-                                    modifier = Modifier.weight(1f)
-                                ) { clr -> FlashVectorIcon(color = clr) }
-                            }
-                        }
-
-                        // 2. Hairline Window 3-State Rail + Horn-Flash shortcut
-                        MistGlassPanel {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("车窗", color = colors.muted, fontSize = 12.sp)
-                                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                                    listOf(
-                                        Triple("closed", "闭窗", "close_windows"),
-                                        Triple("vent", "透气 ·", "vent_windows"),
-                                        Triple("open", "全开 ·", "open_windows")
-                                    ).forEach { (key, lbl, act) ->
-                                        val active = effectiveWindowState == key
-                                        Column(
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            modifier = Modifier.clickable(enabled = !busy, role = Role.Button) {
-                                                dispatchAction(act) { windowUiOverride = key }
-                                            }
-                                        ) {
-                                            Text(
-                                                text = lbl,
-                                                color = if (active) colors.activeInk else colors.muted,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal
-                                            )
-                                            Spacer(modifier = Modifier.height(3.dp))
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(24.dp)
-                                                    .height(1.5.dp)
-                                                    .background(if (active) colors.accent else Color.Transparent)
-                                            )
-                                        }
-                                    }
-                                }
-                                Text(
-                                    text = "鸣笛",
-                                    color = colors.muted,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .border(1.dp, colors.lineStrong, CircleShape)
-                                        .clickable(enabled = !busy, role = Role.Button) {
-                                            dispatchAction("find_car_horn_flash")
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-
-                        // 3. Frosted Glass Climate Atelier Panel
-                        val warmColor = if (colors.isDark) Color(0xFFE6B450) else Color(0xFFC97A16)
-                        val acAccent = if (climateTemp >= 24.0) warmColor else colors.accent
-                        MistGlassPanel {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        AcFanVectorIcon(
-                                            spinning = isAcOn,
-                                            fast = isRapidWarm || isRapidCool,
-                                            color = if (isAcOn) acAccent else colors.muted
-                                        )
-                                        Text("座舱空调", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                        Text(
-                                            text = if (isAcOn) "${climateDuration}m 运行" else "待机",
-                                            color = colors.subtle,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    }
-                                    MistHairlineSwitch(
-                                        checked = isAcOn,
-                                        enabled = !busy,
-                                        activeColor = acAccent,
-                                        onCheckedChange = { enable ->
-                                            if (enable) {
-                                                val safeTemp = ((climateTemp.coerceIn(15.5, 30.0) * 10.0).roundToLong() / 10.0)
-                                                dispatchAction(
-                                                    "climate_start",
-                                                    mapOf("temperature" to safeTemp, "durationMin" to climateDuration)
-                                                )
-                                            } else {
-                                                dispatchAction("climate_stop")
-                                            }
-                                        }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${res.actionLabel.ifBlank { res.action }} · ${res.commandStatus}",
+                                        color = if (res.ok) colors.ink else colors.tail,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(CircleShape)
-                                            .border(1.dp, colors.lineStrong, CircleShape)
-                                            .clickable(role = Role.Button) {
-                                                climateTemp = (climateTemp - 0.5).coerceAtLeast(15.5)
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text("−", color = colors.ink, fontSize = 16.sp)
-                                    }
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
+                                    if (res.message.isNotBlank()) {
                                         Text(
-                                            text = "${String.format(Locale.US, "%.1f", climateTemp)}°",
-                                            color = colors.ink,
-                                            fontSize = 26.sp,
-                                            fontWeight = FontWeight.Light,
-                                            fontFamily = FontFamily.Monospace
+                                            text = res.message,
+                                            color = colors.muted,
+                                            fontSize = 11.sp
                                         )
-                                        Slider(
-                                            value = climateTemp.toFloat(),
-                                            onValueChange = { raw ->
-                                                climateTemp = ((raw * 2f).roundToInt() / 2.0).coerceIn(15.5, 30.0)
-                                            },
-                                            valueRange = 15.5f..30.0f,
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = acAccent,
-                                                activeTrackColor = acAccent,
-                                                inactiveTrackColor = colors.lineStrong
-                                            )
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(CircleShape)
-                                            .border(1.dp, colors.lineStrong, CircleShape)
-                                            .clickable(role = Role.Button) {
-                                                climateTemp = (climateTemp + 0.5).coerceAtMost(30.0)
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text("+", color = colors.ink, fontSize = 16.sp)
                                     }
                                 }
-
-                                HorizontalDivider(thickness = 1.dp, color = colors.line)
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        listOf(10, 15, 30).forEach { mins ->
-                                            val sel = climateDuration == mins
-                                            Text(
-                                                text = "${mins}m",
-                                                color = if (sel) colors.ink else colors.subtle,
-                                                fontSize = 12.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                                modifier = Modifier
-                                                    .clickable { climateDuration = mins }
-                                                    .padding(vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        HairlineTogglePill(
-                                            text = "极速升温",
-                                            active = isRapidWarm,
-                                            activeColor = warmColor,
-                                            enabled = !busy,
-                                            onClick = {
-                                                dispatchAction(
-                                                    "rapid_warm",
-                                                    mapOf("enable" to !isRapidWarm, "durationMin" to climateDuration)
-                                                )
-                                            }
-                                        )
-                                        HairlineTogglePill(
-                                            text = "极速降温",
-                                            active = isRapidCool,
-                                            activeColor = colors.accent,
-                                            enabled = !busy,
-                                            onClick = {
-                                                dispatchAction(
-                                                    "rapid_cool",
-                                                    mapOf("enable" to !isRapidCool, "durationMin" to climateDuration)
-                                                )
-                                            }
-                                        )
-                                    }
+                                if (rcState.pendingSessionId.isNotBlank()) {
+                                    WhisperPillButton(
+                                        text = if (rcState.isPolling) "轮询中…" else "刷新回执",
+                                        enabled = !rcState.isPolling,
+                                        onClick = { viewModel.pollRemoteControlStatus(rcState.pendingSessionId) }
+                                    )
                                 }
                             }
-                        }
-
-                        // 4. Direct Dual-Seat Hairline Sheet (Zero 3-step indirection!)
-                        MistGlassPanel {
-                            SeatHairlineControlRow(
-                                seatTitle = "主驾座椅",
-                                heatLevel = driverHeatLvl,
-                                ventLevel = driverVentLvl,
-                                warmColor = warmColor,
-                                enabled = !busy,
-                                onCycleHeat = {
-                                    val next = (driverHeatLvl + 1) % 4
-                                    dispatchAction(
-                                        "seat_heat",
-                                        mapOf("seat" to "driver", "level" to next, "durationMin" to climateDuration)
-                                    ) {
-                                        driverHeatLvl = next
-                                        if (next > 0) driverVentLvl = 0
-                                    }
-                                },
-                                onCycleVent = {
-                                    val next = (driverVentLvl + 1) % 4
-                                    dispatchAction(
-                                        "seat_ventilation",
-                                        mapOf("seat" to "driver", "level" to next, "durationMin" to climateDuration)
-                                    ) {
-                                        driverVentLvl = next
-                                        if (next > 0) driverHeatLvl = 0
-                                    }
-                                }
-                            )
-                            HorizontalDivider(thickness = 1.dp, color = colors.line)
-                            SeatHairlineControlRow(
-                                seatTitle = "副驾座椅",
-                                heatLevel = passHeatLvl,
-                                ventLevel = passVentLvl,
-                                warmColor = warmColor,
-                                enabled = !busy,
-                                onCycleHeat = {
-                                    val next = (passHeatLvl + 1) % 4
-                                    dispatchAction(
-                                        "seat_heat",
-                                        mapOf("seat" to "passenger", "level" to next, "durationMin" to climateDuration)
-                                    ) {
-                                        passHeatLvl = next
-                                        if (next > 0) passVentLvl = 0
-                                    }
-                                },
-                                onCycleVent = {
-                                    val next = (passVentLvl + 1) % 4
-                                    dispatchAction(
-                                        "seat_ventilation",
-                                        mapOf("seat" to "passenger", "level" to next, "durationMin" to climateDuration)
-                                    ) {
-                                        passVentLvl = next
-                                        if (next > 0) passHeatLvl = 0
-                                    }
-                                }
-                            )
-                        }
-
-                        // 5. Direct Comfort Hairline Switch List
-                        MistGlassPanel {
-                            ComfortHairlineSwitchRow(
-                                label = "方向盘加热",
-                                checked = isSteeringHeat,
-                                activeColor = warmColor,
-                                enabled = !busy,
-                                onToggle = { next ->
-                                    dispatchAction(
-                                        "steering_heat",
-                                        mapOf("enable" to next, "durationMin" to climateDuration)
-                                    )
-                                }
-                            ) { clr -> SteeringVectorIcon(color = clr) }
-                            HorizontalDivider(thickness = 1.dp, color = colors.line)
-                            ComfortHairlineSwitchRow(
-                                label = "前风挡除霜",
-                                checked = isDefrost,
-                                activeColor = colors.accent,
-                                enabled = !busy,
-                                onToggle = { next ->
-                                    dispatchAction(
-                                        "defrost",
-                                        mapOf("enable" to next, "durationMin" to climateDuration)
-                                    )
-                                }
-                            ) { clr -> DefrostVectorIcon(color = clr) }
-                            HorizontalDivider(thickness = 1.dp, color = colors.line)
-                            ComfortHairlineSwitchRow(
-                                label = "座舱通风",
-                                checked = isCabinVent,
-                                activeColor = colors.accent,
-                                enabled = !busy,
-                                onToggle = { next ->
-                                    dispatchAction(
-                                        "cabin_ventilation",
-                                        mapOf("enable" to next, "durationMin" to climateDuration)
-                                    )
-                                }
-                            ) { clr -> CabinVentVectorIcon(color = clr) }
                         }
                     }
 
-                    1 -> MistChargeManagementSection(
-                        charging = vs?.charging,
-                        socPct = vs?.energy?.socPct,
-                        busy = rcState.isExecuting,
-                        valleyResult = uiState.valleyChargeResult,
-                        valleyLoading = uiState.valleyChargeLoading,
-                        bookingSaving = uiState.bookingChargeSaving,
-                        onDispatchAction = { actionKey, params -> dispatchAction(actionKey, params) },
-                        onQueryValley = { viewModel.queryValleyCharge() },
-                        onSaveBooking = { cfgBooking -> viewModel.saveBookingCharge(cfgBooking) }
-                    )
+                    if (!rcState.enabledByUser) {
+                        MistGlassPanel {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "远程车控已暂停",
+                                    color = colors.ink,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "已开启防误触保护，点击顶部「已暂停 ▾」或下方按钮即可恢复。",
+                                    color = colors.muted,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp
+                                )
+                                WhisperPillButton(
+                                    text = "恢复远程车控",
+                                    active = true,
+                                    onClick = { viewModel.setRemoteControlEnabled(true) }
+                                )
+                            }
+                        }
+                    } else {
+                        when (page) {
+                            0 -> {
+                                val summaryParts = buildList {
+                                    add(if (isLocked) "已落锁" else "未落锁")
+                                    if (isTrunkOpen) add("尾门开启")
+                                    climate?.interiorTempC?.let { add("车内 ${fmtOne(it)}°") }
+                                    if (isAcOn) add("空调 ${fmtOne(climateTemp)}°")
+                                }.joinToString(" · ")
 
-                    2 -> MistDeparturePlanSection(
-                        savedPlan = rcState.departurePlan,
-                        rcState = rcState,
-                        isCloudLinked = isCloudLinked,
-                        onSavePlan = { plan -> viewModel.saveDeparturePlan(plan) },
-                        onRunPlanNow = { viewModel.runDeparturePlanNow() }
-                    )
+                                // Live top-down wireframe cabin SVG
+                                RemoteCabinVectorStage(
+                                    locked = isLocked,
+                                    trunkOpen = isTrunkOpen,
+                                    windowState = effectiveWindowState,
+                                    acOn = isAcOn,
+                                    targetTemp = climateTemp,
+                                    rapidMode = isRapidWarm || isRapidCool,
+                                    driverHeatLevel = driverHeatLvl,
+                                    driverVentLevel = driverVentLvl,
+                                    passHeatLevel = passHeatLvl,
+                                    passVentLevel = passVentLvl,
+                                    steeringHeat = isSteeringHeat,
+                                    defrost = isDefrost,
+                                    cabinVent = isCabinVent,
+                                    statusSummary = summaryParts,
+                                    sonarSeq = sonarSeq,
+                                    flashSeq = flashSeq
+                                )
 
-                    else -> MistAuditLogsSection(logs = rcState.auditLogs)
+                                // 1. 4-Column Frosted Hairline Quick-Action Strip
+                            val busy = rcState.isExecuting || rcState.isRunningPlan || rcState.isSavingPlan || uiState.bookingChargeSaving
+                                MistGlassPanel {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(IntrinsicSize.Min)
+                                    ) {
+                                        HairlineVectorStripButton(
+                                            label = "锁车",
+                                            active = isLocked,
+                                            enabled = !busy,
+                                            onClick = { dispatchAction("lock_doors") },
+                                            modifier = Modifier.weight(1f)
+                                        ) { clr -> LockVectorIcon(unlocked = false, color = clr) }
+
+                                        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(colors.line))
+
+                                        HairlineVectorStripButton(
+                                            label = "解锁 ·",
+                                            active = !isLocked,
+                                            enabled = !busy,
+                                            onClick = { dispatchAction("unlock_doors") },
+                                            modifier = Modifier.weight(1f)
+                                        ) { clr -> LockVectorIcon(unlocked = true, color = clr) }
+
+                                        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(colors.line))
+
+                                        HairlineVectorStripButton(
+                                            label = if (isTrunkOpen) "锁尾门" else "开尾门 ·",
+                                            active = isTrunkOpen,
+                                            enabled = !busy,
+                                            onClick = {
+                                                dispatchAction(if (isTrunkOpen) "lock_trunk" else "unlock_trunk")
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { clr -> TrunkVectorIcon(color = clr) }
+
+                                        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(colors.line))
+
+                                        HairlineVectorStripButton(
+                                            label = "寻车",
+                                            active = false,
+                                            enabled = !busy,
+                                            onClick = { dispatchAction("find_car_flash") },
+                                            modifier = Modifier.weight(1f)
+                                        ) { clr -> FlashVectorIcon(color = clr) }
+                                    }
+                                }
+
+                                // 2. Hairline Window 3-State Rail + Horn-Flash shortcut
+                                MistGlassPanel {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("车窗", color = colors.muted, fontSize = 12.sp)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                            listOf(
+                                                Triple("closed", "闭窗", "close_windows"),
+                                                Triple("vent", "透气 ·", "vent_windows"),
+                                                Triple("open", "全开 ·", "open_windows")
+                                            ).forEach { (key, lbl, act) ->
+                                                val active = effectiveWindowState == key
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    modifier = Modifier.clickable(enabled = !busy, role = Role.Button) {
+                                                        dispatchAction(act) { windowUiOverride = key }
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        text = lbl,
+                                                        color = if (active) colors.activeInk else colors.muted,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal
+                                                    )
+                                                    Spacer(modifier = Modifier.height(3.dp))
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .width(24.dp)
+                                                            .height(1.5.dp)
+                                                            .background(if (active) colors.accent else Color.Transparent)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = "鸣笛",
+                                            color = colors.muted,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .border(1.dp, colors.lineStrong, CircleShape)
+                                                .clickable(enabled = !busy, role = Role.Button) {
+                                                    dispatchAction("find_car_horn_flash")
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+
+                                // 3. Frosted Glass Climate Atelier Panel
+                                val warmColor = if (colors.isDark) Color(0xFFE6B450) else Color(0xFFC97A16)
+                                val acAccent = if (climateTemp >= 24.0) warmColor else colors.accent
+                                MistGlassPanel {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                AcFanVectorIcon(
+                                                    spinning = isAcOn,
+                                                    fast = isRapidWarm || isRapidCool,
+                                                    color = if (isAcOn) acAccent else colors.muted
+                                                )
+                                                Text("座舱空调", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                                Text(
+                                                    text = if (isAcOn) "${climateDuration}m 运行" else "待机",
+                                                    color = colors.subtle,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
+                                            MistHairlineSwitch(
+                                                checked = isAcOn,
+                                                enabled = !busy,
+                                                activeColor = acAccent,
+                                                onCheckedChange = { enable ->
+                                                    if (enable) {
+                                                        val safeTemp = ((climateTemp.coerceIn(15.5, 30.0) * 10.0).roundToLong() / 10.0)
+                                                        dispatchAction(
+                                                            "climate_start",
+                                                            mapOf("temperature" to safeTemp, "durationMin" to climateDuration)
+                                                        )
+                                                    } else {
+                                                        dispatchAction("climate_stop")
+                                                    }
+                                                }
+                                            )
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .border(1.dp, colors.lineStrong, CircleShape)
+                                                    .clickable(role = Role.Button) {
+                                                        climateTemp = (climateTemp - 0.5).coerceAtLeast(15.5)
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("−", color = colors.ink, fontSize = 16.sp)
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                Text(
+                                                    text = "${String.format(Locale.US, "%.1f", climateTemp)}°",
+                                                    color = colors.ink,
+                                                    fontSize = 26.sp,
+                                                    fontWeight = FontWeight.Light,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                                Slider(
+                                                    value = climateTemp.toFloat(),
+                                                    onValueChange = { raw ->
+                                                        climateTemp = ((raw * 2f).roundToInt() / 2.0).coerceIn(15.5, 30.0)
+                                                    },
+                                                    valueRange = 15.5f..30.0f,
+                                                    colors = SliderDefaults.colors(
+                                                        thumbColor = acAccent,
+                                                        activeTrackColor = acAccent,
+                                                        inactiveTrackColor = colors.lineStrong
+                                                    )
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .border(1.dp, colors.lineStrong, CircleShape)
+                                                    .clickable(role = Role.Button) {
+                                                        climateTemp = (climateTemp + 0.5).coerceAtMost(30.0)
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("+", color = colors.ink, fontSize = 16.sp)
+                                            }
+                                        }
+
+                                        HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                listOf(10, 15, 30).forEach { mins ->
+                                                    val sel = climateDuration == mins
+                                                    Text(
+                                                        text = "${mins}m",
+                                                        color = if (sel) colors.ink else colors.subtle,
+                                                        fontSize = 12.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                                        modifier = Modifier
+                                                            .clickable { climateDuration = mins }
+                                                            .padding(vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                HairlineTogglePill(
+                                                    text = "极速升温",
+                                                    active = isRapidWarm,
+                                                    activeColor = warmColor,
+                                                    enabled = !busy,
+                                                    onClick = {
+                                                        dispatchAction(
+                                                            "rapid_warm",
+                                                            mapOf("enable" to !isRapidWarm, "durationMin" to climateDuration)
+                                                        )
+                                                    }
+                                                )
+                                                HairlineTogglePill(
+                                                    text = "极速降温",
+                                                    active = isRapidCool,
+                                                    activeColor = colors.accent,
+                                                    enabled = !busy,
+                                                    onClick = {
+                                                        dispatchAction(
+                                                            "rapid_cool",
+                                                            mapOf("enable" to !isRapidCool, "durationMin" to climateDuration)
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 4. Direct Dual-Seat Hairline Sheet (Zero 3-step indirection!)
+                                MistGlassPanel {
+                                    SeatHairlineControlRow(
+                                        seatTitle = "主驾座椅",
+                                        heatLevel = driverHeatLvl,
+                                        ventLevel = driverVentLvl,
+                                        warmColor = warmColor,
+                                        enabled = !busy,
+                                        onCycleHeat = { next ->
+                                            dispatchAction(
+                                                "seat_heat",
+                                                mapOf("seat" to "driver", "level" to next, "durationMin" to climateDuration)
+                                            ) {
+                                                driverHeatLvl = next
+                                                if (next > 0) driverVentLvl = 0
+                                            }
+                                        },
+                                        onCycleVent = { next ->
+                                            dispatchAction(
+                                                "seat_ventilation",
+                                                mapOf("seat" to "driver", "level" to next, "durationMin" to climateDuration)
+                                            ) {
+                                                driverVentLvl = next
+                                                if (next > 0) driverHeatLvl = 0
+                                            }
+                                        }
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = colors.line)
+                                    SeatHairlineControlRow(
+                                        seatTitle = "副驾座椅",
+                                        heatLevel = passHeatLvl,
+                                        ventLevel = passVentLvl,
+                                        warmColor = warmColor,
+                                        enabled = !busy,
+                                        onCycleHeat = { next ->
+                                            dispatchAction(
+                                                "seat_heat",
+                                                mapOf("seat" to "passenger", "level" to next, "durationMin" to climateDuration)
+                                            ) {
+                                                passHeatLvl = next
+                                                if (next > 0) passVentLvl = 0
+                                            }
+                                        },
+                                        onCycleVent = { next ->
+                                            dispatchAction(
+                                                "seat_ventilation",
+                                                mapOf("seat" to "passenger", "level" to next, "durationMin" to climateDuration)
+                                            ) {
+                                                passVentLvl = next
+                                                if (next > 0) passHeatLvl = 0
+                                            }
+                                        }
+                                    )
+                                    Text(
+                                        text = "轻点切换 1–3 档，长按开启 1 档或直接关闭",
+                                        color = colors.muted,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                                    )
+                                }
+
+                                // 5. Direct Comfort Hairline Switch List
+                                MistGlassPanel {
+                                    ComfortHairlineSwitchRow(
+                                        label = "方向盘加热",
+                                        checked = isSteeringHeat,
+                                        activeColor = warmColor,
+                                        enabled = !busy,
+                                        onToggle = { next ->
+                                            dispatchAction(
+                                                "steering_heat",
+                                                mapOf("enable" to next, "durationMin" to climateDuration)
+                                            )
+                                        }
+                                    ) { clr -> SteeringVectorIcon(color = clr) }
+                                    HorizontalDivider(thickness = 1.dp, color = colors.line)
+                                    ComfortHairlineSwitchRow(
+                                        label = "前风挡除霜",
+                                        checked = isDefrost,
+                                        activeColor = colors.accent,
+                                        enabled = !busy,
+                                        onToggle = { next ->
+                                            dispatchAction(
+                                                "defrost",
+                                                mapOf("enable" to next, "durationMin" to climateDuration)
+                                            )
+                                        }
+                                    ) { clr -> DefrostVectorIcon(color = clr) }
+                                    HorizontalDivider(thickness = 1.dp, color = colors.line)
+                                    ComfortHairlineSwitchRow(
+                                        label = "座舱通风",
+                                        checked = isCabinVent,
+                                        activeColor = colors.accent,
+                                        enabled = !busy,
+                                        onToggle = { next ->
+                                            dispatchAction(
+                                                "cabin_ventilation",
+                                                mapOf("enable" to next, "durationMin" to climateDuration)
+                                            )
+                                        }
+                                    ) { clr -> CabinVentVectorIcon(color = clr) }
+                                }
+                            }
+
+                            1 -> MistChargeManagementSection(
+                                charging = vs?.charging,
+                                socPct = vs?.energy?.socPct,
+                                busy = rcState.isExecuting || rcState.isSavingPlan || rcState.isRunningPlan ||
+                                    uiState.bookingChargeSaving || uiState.healthChargeBusy,
+                                bookingMessage = uiState.bookingChargeMessage,
+                                healthMessage = uiState.healthChargeMessage,
+                                valleyResult = uiState.valleyChargeResult,
+                                valleyLoading = uiState.valleyChargeLoading,
+                                bookingSaving = uiState.bookingChargeSaving,
+                                onDispatchAction = { actionKey, params -> dispatchAction(actionKey, params) },
+                                onQueryValley = { viewModel.queryValleyCharge() },
+                                onSaveBooking = { cfgBooking -> viewModel.saveBookingCharge(cfgBooking) }
+                            )
+
+                            2 -> MistDeparturePlanSection(
+                                savedPlan = rcState.departurePlan,
+                                rcState = rcState,
+                                isCloudLinked = isCloudLinked,
+                                exactAlarmAllowed = uiState.canScheduleExactAlarms,
+                                onSavePlan = { plan -> viewModel.saveDeparturePlan(plan) },
+                                onRunPlanNow = { viewModel.runDeparturePlanNow() }
+                            )
+
+                            else -> MistAuditLogsSection(logs = rcState.auditLogs)
+                        }
+                    }
                 }
             }
         }
@@ -1165,8 +1018,8 @@ private fun SeatHairlineControlRow(
     ventLevel: Int,
     warmColor: Color,
     enabled: Boolean,
-    onCycleHeat: () -> Unit,
-    onCycleVent: () -> Unit
+    onCycleHeat: (Int) -> Unit,
+    onCycleVent: (Int) -> Unit
 ) {
     val colors = MistTheme.colors
     Row(
@@ -1202,13 +1055,14 @@ private fun SeatHairlineControlRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SeatLevelCyclePill(
     label: String,
     level: Int,
     activeColor: Color,
     enabled: Boolean,
-    onClick: () -> Unit
+    onClick: (Int) -> Unit
 ) {
     val colors = MistTheme.colors
     val active = level > 0
@@ -1218,7 +1072,15 @@ private fun SeatLevelCyclePill(
             .clip(CircleShape)
             .background(if (active) activeColor.copy(alpha = 0.12f) else Color.Transparent)
             .border(1.dp, if (active) activeColor else colors.line, CircleShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .combinedClickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = "切换档位",
+                onLongClickLabel = if (active) "关闭" else "开启一档",
+                onLongClick = { onClick(nextSeatLevel(level, longPress = true)) },
+                onClick = { onClick(nextSeatLevel(level, longPress = false)) }
+            )
+            .heightIn(min = 48.dp)
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -1388,6 +1250,8 @@ private fun MistChargeManagementSection(
     valleyResult: ValleyChargeResult?,
     valleyLoading: Boolean,
     bookingSaving: Boolean,
+    bookingMessage: String,
+    healthMessage: String,
     onDispatchAction: (String, Map<String, Any?>) -> Unit,
     onQueryValley: () -> Unit,
     onSaveBooking: (BookingChargeConfig) -> Unit
@@ -1395,21 +1259,31 @@ private fun MistChargeManagementSection(
     val colors = MistTheme.colors
     val appliedSoc = (charging?.targetSoc ?: 90).coerceIn(50, 100)
     var targetSoc by remember(charging?.targetSoc) { mutableIntStateOf(appliedSoc) }
-    var bookingEnabled by remember(charging?.isScheduledCharging) {
-        mutableStateOf(charging?.isScheduledCharging == true || charging?.scheduledStart?.isNotBlank() == true)
+    val savedEnabled = charging?.bookingEnabled
+        ?: (charging?.isScheduledCharging == true || !charging?.scheduledStart.isNullOrBlank())
+    val savedStart = normalizeClockTime(charging?.scheduledStart) ?: "22:00"
+    val savedEnd = normalizeClockTime(charging?.scheduledEnd) ?: "08:00"
+    val groupId = charging?.bookingGroupId ?: 1
+    var bookingEnabled by rememberSaveable(groupId, savedEnabled) { mutableStateOf(savedEnabled) }
+    var bookingStart by rememberSaveable(groupId, savedStart) { mutableStateOf(savedStart) }
+    var bookingEnd by rememberSaveable(groupId, savedEnd) { mutableStateOf(savedEnd) }
+    var bookingRepeat by rememberSaveable(groupId, charging?.bookingRepeat) {
+        mutableStateOf(charging?.bookingRepeat != false)
     }
-    var bookingStart by remember(charging?.scheduledStart) {
-        mutableStateOf(charging?.scheduledStart?.takeIf { it.isNotBlank() } ?: "22:00")
+    var bookingPrioritySoc by rememberSaveable(groupId, charging?.bookingPriorityToSoc) {
+        mutableStateOf(charging?.bookingPriorityToSoc == true)
     }
-    var bookingEnd by remember(charging?.scheduledEnd) {
-        mutableStateOf(charging?.scheduledEnd?.takeIf { it.isNotBlank() } ?: "08:00")
+    val start = normalizeClockTime(bookingStart)
+    val end = normalizeClockTime(bookingEnd)
+    val startValid = start != null
+    val endValid = end != null && end != start
+    val canSave = !busy && if (bookingEnabled) startValid && endValid else savedEnabled
+    val readback = when {
+        charging?.bookingEnabled == false -> "原车预约已关闭"
+        !charging?.scheduledStart.isNullOrBlank() && !charging?.scheduledEnd.isNullOrBlank() ->
+            "原车时段 · ${charging?.scheduledStart}–${charging?.scheduledEnd}"
+        else -> "尚未读到原车预约时段"
     }
-    var bookingRepeat by rememberSaveable { mutableStateOf(true) }
-    var bookingPrioritySoc by rememberSaveable { mutableStateOf(false) }
-
-    val timeRegex = remember { Regex("^([01]\\d|2[0-3]):[0-5]\\d$") }
-    val startValid = timeRegex.matches(bookingStart.trim())
-    val endValid = timeRegex.matches(bookingEnd.trim())
     val socDirty = targetSoc != appliedSoc
     val isCharging = charging?.isCharging == true
     val isSuper = charging?.chargePhaseCode == "super_charging"
@@ -1469,13 +1343,22 @@ private fun MistChargeManagementSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .clickable(enabled = !busy, role = Role.Switch) {
+                    onDispatchAction(if (charging?.healthChargingActive == true) "health_charge_stop" else "health_charge_start", emptyMap())
+                }
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("健康充电", color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Text("原车电池延寿保护 · RSM 44", color = colors.muted, fontSize = 11.sp)
+                val healthStatus = when {
+                    charging?.healthChargingActive == true -> "原车已开启"
+                    charging?.healthChargingSupported == false -> "车辆反馈暂不支持"
+                    charging?.healthChargingActive == false -> "原车已关闭"
+                    else -> "尚未读到开关状态"
+                }
+                Text(healthStatus, color = colors.muted, fontSize = 11.sp)
             }
             MistHairlineSwitch(
                 checked = charging?.healthChargingActive == true,
@@ -1487,6 +1370,12 @@ private fun MistChargeManagementSection(
             )
         }
 
+        if (healthMessage.isNotBlank()) {
+            Text(
+                healthMessage, color = colors.muted, fontSize = 12.sp, lineHeight = 17.sp,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+            )
+        }
         HorizontalDivider(thickness = 1.dp, color = colors.line)
 
         // 2. Target SOC slider + presets + smart apply
@@ -1566,7 +1455,7 @@ private fun MistChargeManagementSection(
                     text = if (valleyLoading) "查询中…" else "查波谷",
                     active = false,
                     activeColor = colors.accent,
-                    enabled = !valleyLoading && !bookingSaving,
+                    enabled = !valleyLoading && !busy,
                     onClick = onQueryValley
                 )
             }
@@ -1577,7 +1466,7 @@ private fun MistChargeManagementSection(
                         text = "填入并启用 ${vr.startTime}–${vr.endTime}",
                         active = true,
                         activeColor = colors.accent,
-                        enabled = !bookingSaving,
+                        enabled = !busy,
                         onClick = {
                             bookingStart = vr.startTime
                             bookingEnd = vr.endTime
@@ -1589,7 +1478,7 @@ private fun MistChargeManagementSection(
                                     endTime = vr.endTime,
                                     priorityToSoc = bookingPrioritySoc,
                                     repeat = bookingRepeat,
-                                    groupId = 1
+                                    groupId = groupId
                                 )
                             )
                         }
@@ -1599,6 +1488,7 @@ private fun MistChargeManagementSection(
                 }
             }
 
+            Text(readback, color = colors.muted, fontSize = 12.sp)
             ValleyTimelineRuler(
                 startHm = bookingStart,
                 endHm = bookingEnd,
@@ -1614,6 +1504,7 @@ private fun MistChargeManagementSection(
                 MistHairlineSwitch(
                     checked = bookingEnabled,
                     activeColor = colors.accent,
+                    enabled = !busy,
                     onCheckedChange = { bookingEnabled = it }
                 )
             }
@@ -1625,7 +1516,8 @@ private fun MistChargeManagementSection(
             ) {
                 OutlinedTextField(
                     value = bookingStart,
-                    onValueChange = { bookingStart = it.take(5) },
+                    enabled = bookingEnabled && !busy,
+                    onValueChange = { bookingStart = it.replace('：', ':').take(5) },
                     label = { Text("开始", fontSize = 11.sp) },
                     isError = !startValid,
                     singleLine = true,
@@ -1634,7 +1526,8 @@ private fun MistChargeManagementSection(
                 )
                 OutlinedTextField(
                     value = bookingEnd,
-                    onValueChange = { bookingEnd = it.take(5) },
+                    enabled = bookingEnabled && !busy,
+                    onValueChange = { bookingEnd = it.replace('：', ':').take(5) },
                     label = { Text("结束", fontSize = 11.sp) },
                     isError = !endValid,
                     singleLine = true,
@@ -1643,6 +1536,11 @@ private fun MistChargeManagementSection(
                 )
             }
 
+            if (!bookingEnabled && !savedEnabled) {
+                Text("请先开启预约窗口，再设定时段并保存。", fontSize = 11.sp, color = colors.muted)
+            } else if (bookingEnabled && (!startValid || !endValid)) {
+                Text("请输入不同的起止时间，例如 22:00 到 08:00。", fontSize = 11.sp, color = colors.alertText)
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1651,14 +1549,14 @@ private fun MistChargeManagementSection(
                     text = if (bookingRepeat) "每日重复: 开" else "每日重复: 关",
                     active = bookingRepeat,
                     activeColor = colors.accent,
-                    enabled = true,
+                    enabled = bookingEnabled && !busy,
                     onClick = { bookingRepeat = !bookingRepeat }
                 )
                 HairlineTogglePill(
                     text = if (bookingPrioritySoc) "优先目标电量: 开" else "优先目标电量: 关",
                     active = bookingPrioritySoc,
                     activeColor = colors.accent,
-                    enabled = true,
+                    enabled = bookingEnabled && bookingRepeat && !busy,
                     onClick = { bookingPrioritySoc = !bookingPrioritySoc }
                 )
             }
@@ -1666,32 +1564,40 @@ private fun MistChargeManagementSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(40.dp)
+                    .heightIn(min = 48.dp)
                     .clip(CircleShape)
-                    .border(1.dp, if (startValid && endValid && !bookingSaving) colors.ink else colors.line, CircleShape)
+                    .border(1.dp, if (canSave) colors.ink else colors.line, CircleShape)
                     .clickable(
-                        enabled = startValid && endValid && !bookingSaving,
+                        enabled = canSave,
                         role = Role.Button
                     ) {
                         onSaveBooking(
                             BookingChargeConfig(
                                 enabled = bookingEnabled,
-                                startTime = bookingStart.trim(),
-                                endTime = bookingEnd.trim(),
+                                startTime = if (bookingEnabled) start ?: savedStart else savedStart,
+                                endTime = if (bookingEnabled) end ?: savedEnd else savedEnd,
                                 priorityToSoc = bookingPrioritySoc,
-                                repeat = bookingRepeat,
-                                groupId = 1
+                                repeat = if (bookingEnabled) bookingRepeat else charging?.bookingRepeat != false,
+                                groupId = groupId
                             )
                         )
                     },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (bookingSaving) "保存中…" else "保存预约充电",
-                    color = if (startValid && endValid) colors.ink else colors.subtle,
+                    text = when {
+                        bookingSaving -> "正在下发并核对…"
+                        bookingEnabled -> "保存并启用预约"
+                        savedEnabled -> "关闭原车预约"
+                        else -> "预约窗口未开启"
+                    },
+                    color = if (canSave) colors.ink else colors.subtle,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
+            }
+            if (bookingMessage.isNotBlank()) {
+                Text(bookingMessage, color = colors.muted, fontSize = 12.sp, lineHeight = 18.sp)
             }
         }
     }
@@ -1703,17 +1609,22 @@ private fun MistDeparturePlanSection(
     savedPlan: DeparturePlanConfig,
     rcState: RemoteControlUiState,
     isCloudLinked: Boolean,
+    exactAlarmAllowed: Boolean,
     onSavePlan: (DeparturePlanConfig) -> Unit,
     onRunPlanNow: () -> Unit
 ) {
     val colors = MistTheme.colors
-    var draft by remember(savedPlan) { mutableStateOf(savedPlan) }
-    var timeText by remember(savedPlan.time) { mutableStateOf(savedPlan.time) }
-    val timeValid = remember(timeText) {
-        val parts = timeText.trim().split(':')
-        parts.size == 2 && parts[0].length == 2 && parts[1].length == 2 &&
-            parts[0].toIntOrNull() in 0..23 && parts[1].toIntOrNull() in 0..59
+    val context = LocalContext.current
+    val planSaver = remember {
+        Saver<DeparturePlanConfig, String>(
+            save = { Json.encodeToString(DeparturePlanConfig.serializer(), it) },
+            restore = { runCatching { Json.decodeFromString(DeparturePlanConfig.serializer(), it) }.getOrNull() }
+        )
     }
+    var draft by rememberSaveable(savedPlan, stateSaver = planSaver) { mutableStateOf(savedPlan) }
+    var timeText by rememberSaveable(savedPlan.time) { mutableStateOf(savedPlan.time) }
+    val normalizedTime = normalizeClockTime(timeText)
+    val timeValid = normalizedTime != null
 
     MistGlassPanel {
         Row(
@@ -1734,19 +1645,49 @@ private fun MistDeparturePlanSection(
             MistHairlineSwitch(
                 checked = draft.enabled,
                 activeColor = colors.accent,
+                enabled = !rcState.isSavingPlan && !rcState.isRunningPlan,
                 onCheckedChange = { draft = draft.copy(enabled = it) }
             )
         }
 
-        if (savedPlan.nativeMessage.isNotBlank()) {
+        val timed = draft.mode != "native_only" && draft.hasAnyLocalComfortAction()
+        val trigger = normalizedTime?.let { DepartureTiming.triggerTime(draft.copy(time = it)) }
+        val scheduleNote = buildList {
+            if (!draft.enabled) add("计划已关闭。开启并保存后才会自动执行。")
+            if (draft.enabled && timed && trigger != null) {
+                val source = if (isCloudLinked) "云端" else "本机"
+                val prefix = if (trigger > normalizedTime.orEmpty()) "前一天 " else ""
+                add("${source}将于 $prefix$trigger 开始准备 · 提前 ${draft.durationMin} 分钟")
+                add("只在勾选的出发日生效。已进入准备时段时，保存后将立即执行一次。")
+                if (!isCloudLinked && !exactAlarmAllowed) add("精确闹钟权限未开启，系统可能延迟执行。请在系统设置中允许闹钟和提醒。")
+            }
+            if (savedPlan.enabled && savedPlan.localFallbackActive) {
+                add(if (isCloudLinked) "云端定时已启用" else "本机定时已启用")
+            }
+            if (savedPlan.nativeMessage.isNotBlank()) add(savedPlan.nativeMessage)
+            if (savedPlan.lastLocalRunSummary.isNotBlank()) add("上次执行 · ${savedPlan.lastLocalRunSummary}")
+        }
+        if (scheduleNote.isNotEmpty()) {
             Text(
-                text = "状态：${savedPlan.nativeMessage}",
-                color = colors.muted,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                text = scheduleNote.joinToString("\n"),
+                color = if (savedPlan.nativeStatus == "failed" && !savedPlan.localFallbackActive) colors.alertText else colors.muted,
+                fontSize = 12.sp, lineHeight = 18.sp,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
             )
         }
-
+        if (draft.enabled && timed && !isCloudLinked && !exactAlarmAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            TextButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(
+                            Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}")
+                        ))
+                    }.onFailure {
+                        android.widget.Toast.makeText(context, "请在系统设置中允许闹钟和提醒", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            ) { Text("允许准时提醒", color = colors.accent) }
+        }
         HorizontalDivider(thickness = 1.dp, color = colors.line)
 
         Column(
@@ -1754,7 +1695,7 @@ private fun MistDeparturePlanSection(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             listOf(
-                "native_fallback" to "原车优先 + 自动兜底（推荐）",
+                "native_fallback" to if (isCloudLinked) "原车同步 + 云端定时" else "原车同步 + 本机定时（推荐）",
                 "cloud_only" to if (isCloudLinked) "仅由云端服务器定时执行" else "仅由本机定时执行",
                 "native_only" to "仅同步至领克原车出行计划"
             ).forEach { (modeKey, label) ->
@@ -1775,8 +1716,7 @@ private fun MistDeparturePlanSection(
             OutlinedTextField(
                 value = timeText,
                 onValueChange = { raw ->
-                    timeText = raw.take(5)
-                    if (timeText.length == 5) draft = draft.copy(time = timeText)
+                    timeText = raw.replace('：', ':').replace('.', ':').take(5)
                 },
                 label = { Text("出发时刻 (HH:MM，如 07:30)", fontSize = 12.sp) },
                 isError = !timeValid,
@@ -1819,6 +1759,16 @@ private fun MistDeparturePlanSection(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (draft.mode != "native_only") {
+                Text("提前准备时长", color = colors.muted, fontSize = 12.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(5, 10, 15, 20, 30).forEach { minutes ->
+                        HairlineTogglePill(
+                            "${minutes} 分钟", draft.durationMin == minutes, colors.accent, !rcState.isSavingPlan
+                        ) { draft = draft.copy(durationMin = minutes) }
+                    }
+                }
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1894,12 +1844,17 @@ private fun MistDeparturePlanSection(
                 .clickable(
                     enabled = timeValid && !rcState.isSavingPlan && !rcState.isRunningPlan,
                     role = Role.Button,
-                    onClick = { onSavePlan(draft.copy(time = timeText.trim())) }
+                    onClick = { normalizedTime?.let { onSavePlan(draft.copy(time = it)) } }
                 ),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = if (rcState.isSavingPlan) "保存中…" else "保存出行计划",
+                text = when {
+                    rcState.isSavingPlan -> "保存中…"
+                    draft.enabled -> "保存并启用"
+                    savedPlan.enabled -> "关闭出行计划"
+                    else -> "保存（未启用）"
+                },
                 color = if (timeValid) colors.ink else colors.subtle,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium

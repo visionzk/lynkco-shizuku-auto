@@ -718,6 +718,7 @@ class GricVehicleAndControlTest {
             assertTrue(scheduledPlans.last().localFallbackActive)
 
             // Scheduled departure run executes multi-action sequence 1.5s apart (exempt from 10s manual cooldown!)
+            nowMs = ZonedDateTime.of(2026, 12, 15, 7, 15, 0, 0, LynkCoClock.CHINA_ZONE).toInstant().toEpochMilli()
             remoteControlCalls.clear()
             sleepDelays.clear()
             val depRes = rcController.runDeparturePlanActions(scheduled = true, interActionDelayMs = 1_500L)
@@ -795,7 +796,7 @@ class GricVehicleAndControlTest {
                 departurePlan = DeparturePlanConfig(
                     enabled = true,
                     mode = "cloud_only",
-                    time = "08:30",
+                    time = "08:45", // 15 minutes of preconditioning starts at 08:30
                     days = listOf(6, 7),
                     acEnabled = true,
                     localFallbackActive = true
@@ -1095,6 +1096,255 @@ class GricVehicleAndControlTest {
         assertNull(emptyRes.security.speedKmh)
         assertNull(emptyRes.security.gearLabel)
         assertNull(emptyRes.security.isDriving)
+    }
+
+    private class DirectClock(var local: ZonedDateTime) : Clock() {
+        override fun instant(): Instant = local.toInstant()
+        override fun getZone(): ZoneId = local.zone
+        override fun withZone(zone: ZoneId): Clock = fixed(instant(), zone)
+    }
+
+    private suspend fun directScenario(
+        reply: (String, RecordedRequest) -> String,
+        run: suspend (RemoteControlController, DirectClock, List<DeparturePlanConfig>) -> Unit
+    ) {
+        val clock = DirectClock(ZonedDateTime.of(2026, 12, 14, 7, 44, 0, 0, LynkCoClock.CHINA_ZONE))
+        val schedule = mutableListOf<DeparturePlanConfig>()
+        val jwt = buildFakeJwt(1_900_000_000L)
+        stateStore.save(ProtocolRuntimeState(gricJwt = jwt, gricJwtExpireAtSec = 1_900_000_000L))
+        cacheStore.saveSnapshot(
+            VehicleSnapshot(ok = true, gricVehicleDetail = GricVehicleSummary(vin = "L6T79999X9P000001", tspPlatform = "3"))
+        )
+        configStore.save(
+            AppConfig(
+                gricSecret = "SyntheticGricSecret12345",
+                remoteControlDisclaimerVersion = REMOTE_CONTROL_DISCLAIMER_VERSION,
+                remoteControlEnabledByUser = true
+            )
+        )
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    okJson(reply(request.requestUrl?.encodedPath.orEmpty(), request))
+            }
+            server.start()
+            val url = server.url("/").toString().trimEnd('/')
+            val client = GricApiClient(
+                httpClient = OkHttpClient(),
+                sessionProvider = object : LynkCoSessionProvider {
+                    override suspend fun fetchGricAccessCode(lynkcoAppsecret: String) = "local-test"
+                    override fun currentDeviceId() = "local-test"
+                },
+                stateStore = stateStore, baseUrl = url, apiBaseUrl = url, retries = 0, clock = clock,
+                useFixedBaseUrl = true, sleepFn = {}
+            )
+            val controller = RemoteControlController(
+                gricApiClient = client, remoteControlEngine = RemoteControlEngine(client, clock = clock, sleepFn = {}),
+                configStore = configStore, stateStore = stateStore, vehicleCacheStore = cacheStore,
+                onDepartureScheduleChanged = { schedule.add(it) }, clock = clock,
+                localDateZone = clock.zone, sleepFn = {}
+            )
+            run(controller, clock, schedule)
+        }
+    }
+
+    private val mondayAtEight = DeparturePlanConfig(
+        enabled = true, mode = "native_fallback", time = "08:00", days = listOf(1),
+        acEnabled = true, durationMin = 15, notifyOnRun = false
+    )
+
+    @Test
+    fun successfulNativeSaveStillArmsPhoneAndRunsExactlyOnceAtSevenFortyFive() = runTest {
+        val controls = AtomicInteger()
+        directScenario({ path, _ ->
+            if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL) controls.incrementAndGet()
+            """{"code":"success","data":{}}"""
+        }) { controller, clock, scheduled ->
+            val save = controller.saveDeparturePlan(mondayAtEight)
+            assertTrue(save.message, save.nativeSynced)
+            assertTrue(save.localFallbackActive)
+            assertTrue(scheduled.single().localFallbackActive)
+            assertEquals("skipped", controller.runScheduledDepartureIfDue().status)
+            assertEquals(0, controls.get())
+            clock.local = clock.local.withMinute(45)
+            assertTrue(controller.runScheduledDepartureIfDue().ok)
+            assertEquals(1, controls.get())
+            assertEquals("2026-12-14", configStore.load().departurePlan.lastLocalRunDate)
+            assertEquals("skipped", controller.runScheduledDepartureIfDue().status)
+            controller.saveDeparturePlan(mondayAtEight)
+            assertEquals(1, controls.get())
+            clock.local = clock.local.withHour(8).withMinute(0)
+            assertEquals("skipped", controller.runScheduledDepartureIfDue().status)
+            assertEquals(1, controls.get())
+        }
+    }
+
+    @Test
+    fun savingAfterSevenFortyFiveRunsImmediatelyAndTrialDoesNotConsumeAnOccurrence() = runTest {
+        val controls = AtomicInteger()
+        directScenario({ path, _ ->
+            if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL) controls.incrementAndGet()
+            """{"code":"success","data":{}}"""
+        }) { controller, clock, schedule ->
+            val local = mondayAtEight.copy(mode = "cloud_only")
+            assertTrue(controller.saveDeparturePlan(local).ok)
+            assertTrue(controller.runDeparturePlanActions(scheduled = false).ok)
+            assertEquals("", configStore.load().departurePlan.lastLocalRunDate)
+            assertEquals(1, controls.get())
+            clock.local = clock.local.withMinute(53)
+            val inWindow = controller.saveDeparturePlan(local)
+            assertTrue(inWindow.message, inWindow.ok)
+            assertEquals(2, controls.get())
+            assertEquals("2026-12-14", schedule.last().lastLocalRunDate)
+            assertTrue(inWindow.plan.lastLocalRunSummary.isNotBlank())
+            assertEquals("skipped", controller.runScheduledDepartureIfDue().status)
+            assertTrue(controller.saveDeparturePlan(local).ok)
+            assertEquals(2, controls.get())
+            clock.local = clock.local.withHour(8).withMinute(10)
+            assertTrue(controller.saveDeparturePlan(local.copy(time = "08:10")).ok)
+            assertEquals(2, controls.get())
+        }
+    }
+
+    @Test
+    fun currentWindowHonorsNativeOnlyUnselectedDatesAndControlPause() = runTest {
+        val controls = AtomicInteger()
+        directScenario({ path, _ ->
+            if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL) controls.incrementAndGet()
+            """{"code":"success","data":{}}"""
+        }) { controller, clock, _ ->
+            clock.local = clock.local.withMinute(50)
+            assertTrue(controller.saveDeparturePlan(mondayAtEight.copy(mode = "native_only")).ok)
+            assertEquals("skipped", controller.runScheduledDepartureIfDue().status)
+            assertTrue(controller.saveDeparturePlan(mondayAtEight.copy(days = listOf(2))).ok)
+            assertEquals("skipped", controller.runScheduledDepartureIfDue().status)
+            configStore.update { it.copy(remoteControlEnabledByUser = false) }
+            assertFalse(controller.saveDeparturePlan(mondayAtEight).ok)
+            assertEquals(0, controls.get())
+        }
+    }
+
+    @Test
+    fun bookingReadsExistingGroupAndVerifiesAfterDelayedPropagationWithoutReposting() = runTest {
+        val requests = mutableListOf<String>()
+        val reads = AtomicInteger()
+        directScenario({ path, request ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> {
+                    val start = if (reads.incrementAndGet() >= 3) "23:20:00" else "21:00:00"
+                    """{"code":"success","data":{"bookingDetailSetting":{"priorityToSoc":true,"settings":[{"id":1,"startTime":"00:00","endTime":"01:00","sts":0},{"id":7,"startTime":"$start","endTime":"06:30:00","sts":"1"}]}}}"""
+                }
+                GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2, GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1 -> {
+                    requests.add(request.body.readUtf8())
+                    """{"code":"success","data":{"sessionId":"S1"}}"""
+                }
+                else -> """{"code":"success","data":{"serviceResult":"CMD_SUCCESS"}}"""
+            }
+        }) { controller, _, _ ->
+            val result = controller.setBookingCharge(BookingChargeConfig(startTime = "23:20", endTime = "06:30", priorityToSoc = true))
+            assertTrue(result.message, result.ok)
+            assertEquals("verified", result.commandStatus)
+            assertEquals(3, reads.get())
+            assertTrue(requests.single().contains(""""id":7,"startTime":"23:20""""))
+            assertTrue(requests.single().contains(""""id":1,"startTime":"00:00","endTime":"01:00","sts":0"""))
+        }
+    }
+
+    @Test
+    fun bookingDoesNotCallAnOldWindowSuccessEvenIfSessionFinished() = runTest {
+        val writes = AtomicInteger()
+        directScenario({ path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING ->
+                    """{"code":"success","data":{"settings":[{"id":4,"startTime":"22:00","endTime":"06:00","sts":1}]}}"""
+                GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY -> """{"code":"success","data":{"serviceResult":"CMD_SUCCESS"}}"""
+                else -> {
+                    writes.incrementAndGet()
+                    """{"code":"success","data":{"sessionId":"S1"}}"""
+                }
+            }
+        }) { controller, _, _ ->
+            val result = controller.setBookingCharge(BookingChargeConfig(startTime = "23:00", endTime = "06:00"))
+            assertFalse(result.ok)
+            assertEquals("unconfirmed", result.commandStatus)
+            assertTrue(result.message.contains("22:00"))
+            assertEquals(1, writes.get())
+        }
+    }
+
+    @Test
+    fun singleReservationUsesOnlyOneOffApiAndReportsExplicitRejection() = runTest {
+        val writes = mutableListOf<Pair<String, String>>()
+        directScenario({ path, request ->
+            if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY) {
+                """{"code":"success","data":{"serviceResult":"CMD_FAIL","message":"车辆未就绪"}}"""
+            } else {
+                writes.add(path to request.body.readUtf8())
+                """{"code":"success","data":{"taskId":"S2"}}"""
+            }
+        }) { controller, _, _ ->
+            val result = controller.setBookingCharge(BookingChargeConfig(repeat = false))
+            assertFalse(result.ok)
+            assertEquals("failed", result.commandStatus)
+            assertTrue(result.message.contains("车辆未就绪"))
+            assertEquals(GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, writes.single().first)
+            assertTrue(writes.single().second.contains(""""scheduledTime":"22:00""""))
+        }
+    }
+
+    @Test
+    fun healthChargeHandlesExplicitBusyThenChecksSessionAndNestedResult() = runTest {
+        val commands = mutableListOf<String>()
+        directScenario({ path, request ->
+            if (path == GricApiClient.EP_GRIC_REMOTE_CONTROL) {
+                commands.add(request.body.readUtf8())
+                if (commands.size == 1) """{"code":"1000B081","message":"已有指令在执行"}"""
+                else """{"code":"success","data":{"sessionId":"S3"}}"""
+            } else """{"code":"success","data":{"serviceResult":"CMD_SUCCESS"}}"""
+        }) { controller, _, _ ->
+            val result = controller.executeAction("health_charge_start")
+            assertTrue(result.message, result.ok)
+            assertEquals("success", result.commandStatus)
+            assertEquals(2, commands.size)
+            assertEquals(commands.first(), commands.last())
+            assertTrue(commands.first().contains(""""serviceId":"RSM""""))
+            assertTrue(commands.first().contains(""""key":"rsm","value":"44""""))
+        }
+    }
+
+    @Test
+    fun acceptedEnvelopeWithFailedCommandOrBusySessionIsNotReplayed() = runTest {
+        val commands = AtomicInteger()
+        directScenario({ _, _ ->
+            if (commands.incrementAndGet() == 1) """{"code":"success","data":{"serviceResult":"CMD_FAIL","message":"拒绝"}}"""
+            else """{"code":"1000B081","data":{"sessionId":"existing"}}"""
+        }) { controller, clock, _ ->
+            assertFalse(controller.executeAction("health_charge_start").ok)
+            clock.local = clock.local.plusSeconds(2)
+            assertFalse(controller.executeAction("health_charge_start").ok)
+            assertEquals(2, commands.get())
+        }
+    }
+
+    @Test
+    fun readsDisabledBookingAndHealthSwitchWithoutConfusingThemWithChargingPhase() {
+        val raw = json.parseToJsonElement("""{"data":{"vehicleStatus":{"isHealthChargeOpen":"1","healthChargingSupported":true}}}""").jsonObject
+        val parsed = GricStatusParser.parseGricVehicleStatus(raw)
+        assertEquals(true, parsed.charging.healthChargingActive)
+        val enriched = GricStatusParser.enrichChargingStatusWithMeta(
+            status = parsed,
+            bookingChargeData = json.parseToJsonElement("""{"settings":[{"id":8,"startTime":"8:05:00","endTime":"10:30","sts":0}]}""")
+        )
+        assertEquals(false, enriched.charging.bookingEnabled)
+        assertEquals(8, enriched.charging.bookingGroupId)
+        assertEquals("08:05", enriched.charging.scheduledStart)
+        assertEquals("10:30", enriched.charging.scheduledEnd)
+        assertTrue(enriched.charging.isScheduledCharging != true)
+        val qr = GricStatusParser.enrichChargingStatusWithMeta(
+            status = VehicleGricStatus(),
+            qrvsData = json.parseToJsonElement("""{"data":{"isHealthChargeOpen":0}}""")
+        )
+        assertEquals(false, qr.charging.healthChargingActive)
     }
 
     private fun okJson(body: String): MockResponse =

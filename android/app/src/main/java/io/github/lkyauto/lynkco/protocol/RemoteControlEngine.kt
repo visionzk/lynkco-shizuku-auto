@@ -47,7 +47,8 @@ class RemoteControlEngine(
         vehicle: GricVehicleSummary? = null,
         pollResult: Boolean = true,
         pollAttempts: Int = 5,
-        pollIntervalMs: Long = 800L
+        pollIntervalMs: Long = 800L,
+        allowBusyRetry: (() -> Boolean)? = null
     ): RemoteControlResult {
         val normalizedParams = validateParams(action, params)
         val meta = REMOTE_CONTROL_ACTIONS.getValue(action)
@@ -104,13 +105,22 @@ class RemoteControlEngine(
                 if (cand.serviceId !in triedSids) {
                     triedSids.add(cand.serviceId)
                 }
-                val resp = gricApiClient.sendRemoteControlRequest(
+                suspend fun send() = gricApiClient.sendRemoteControlRequest(
                     vehicle = chosen,
                     endpointPath = cand.endpoint,
                     payload = cand.body,
                     gricSecret = gricSecret.trim(),
                     lynkcoAppsecret = lynkcoAppsecret
                 )
+                var resp = send()
+                // As in the web client, wait for the preceding command only on a definite busy rejection.
+                if (allowBusyRetry != null && !resp.isOk() && extractSessionId(resp.dataElement).isBlank() &&
+                    (resp.codeStr == "1000B081" || resp.message.contains("已有指令在执行") ||
+                        resp.message.contains("command in progress", ignoreCase = true))
+                ) {
+                    sleepFn(1_500L)
+                    if (allowBusyRetry()) resp = send()
+                }
                 sendResp = resp
                 if (resp.isOk()) {
                     break
@@ -152,6 +162,17 @@ class RemoteControlEngine(
             }
 
             sessionId = extractSessionId(sendResp.dataElement)
+            val immediate = normalizeCommandStatus(sendResp)
+            if (sendResp.dataElement == JsonPrimitive(false) ||
+                (sendResp.dataElement is JsonObject && immediate.status in setOf("failed", "timeout"))
+            ) {
+                return RemoteControlResult(
+                    ok = false, action = action, actionLabel = meta.label, serviceId = serviceId,
+                    sessionId = sessionId, commandStatus = if (immediate.status == "timeout") "timeout" else "failed",
+                    message = redactPin(immediate.message.ifBlank { sendResp.message }.ifBlank { "${meta.label}未执行" }, cleanedPin).take(180),
+                    vin = carVin, executedAtIso = executedAtIso
+                )
+            }
             var commandStatus = "submitted"
             var message = "${meta.label}指令已下发"
             var cmdOk = true
@@ -1256,7 +1277,7 @@ class RemoteControlEngine(
             return "unknown"
         }
 
-        private fun extractSessionId(data: JsonElement?): String {
+        internal fun extractSessionId(data: JsonElement?): String {
             if (data is JsonObject) {
                 for (k in listOf("sessionId", "eventId", "commandId", "taskId")) {
                     val v = (data[k] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()

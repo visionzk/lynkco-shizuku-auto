@@ -101,6 +101,9 @@ object AutomationServiceHooks {
     var runDeparturePlan: (suspend (Context) -> Unit)? = null
 
     @Volatile
+    var scheduleFollowingDeparture: (() -> Unit)? = null
+
+    @Volatile
     var onAlarmStartedReschedule: ((Context) -> Unit)? = null
 
     @Volatile

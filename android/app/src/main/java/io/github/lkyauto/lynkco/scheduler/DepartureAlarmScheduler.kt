@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
-import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
@@ -25,24 +24,16 @@ class DepartureAlarmScheduler(
         }
     }
 
-    fun scheduleNext(plan: DeparturePlanConfig): Long? {
-        if (!plan.enabled || !plan.localFallbackActive || !plan.hasAnyLocalComfortAction()) {
-            cancelAll()
-            return null
-        }
+    fun scheduleNext(plan: DeparturePlanConfig, catchUp: Boolean = true): Long? {
         val am = alarmManager ?: return null
-        val nowZdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(System.currentTimeMillis()), ZoneId.systemDefault())
-        val triggerAtMillis = computeNextTriggerMillis(
-            time = plan.time,
-            days = plan.days,
-            now = nowZdt
-        ) ?: run {
+        val now = ZonedDateTime.now(ZoneId.systemDefault())
+        val window = DepartureTiming.next(plan, now, catchUp) ?: run {
             cancelAll()
             return null
         }
+        val triggerAtMillis = maxOf(now.toInstant().toEpochMilli(), window.start.toInstant().toEpochMilli())
         val pi = createPendingIntent()
-        setExactAlarmClock(am, triggerAtMillis, pi)
-        return triggerAtMillis
+        return if (setExactAlarmClock(am, triggerAtMillis, pi)) triggerAtMillis else null
     }
 
     fun cancelAll() {
@@ -50,7 +41,7 @@ class DepartureAlarmScheduler(
         am.cancel(createPendingIntent())
     }
 
-    private fun setExactAlarmClock(am: AlarmManager, triggerAtMillis: Long, operation: PendingIntent) {
+    private fun setExactAlarmClock(am: AlarmManager, triggerAtMillis: Long, operation: PendingIntent): Boolean {
         val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
         val showIntent = launchIntent?.let {
             PendingIntent.getActivity(
@@ -60,14 +51,12 @@ class DepartureAlarmScheduler(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
         }
-        runCatching {
+        return runCatching {
             val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent)
             am.setAlarmClock(info, operation)
-        }.onFailure {
-            runCatching {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, operation)
-            }
-        }
+        }.recoverCatching {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, operation)
+        }.isSuccess
     }
 
     private fun createPendingIntent(): PendingIntent {
@@ -87,33 +76,8 @@ class DepartureAlarmScheduler(
         const val REQ_DEPARTURE = 7201
         private const val REQ_SHOW = 7202
 
-        fun computeNextTriggerMillis(
-            time: String,
-            days: List<Int>,
-            now: ZonedDateTime
-        ): Long? {
-            val validDays = days.filter { it in 1..7 }.toSet()
-            if (validDays.isEmpty()) return null
-
-            val parts = time.trim().split(':')
-            if (parts.size != 2 || parts[0].length != 2 || parts[1].length != 2) return null
-            if (!parts[0].all { it.isDigit() } || !parts[1].all { it.isDigit() }) return null
-            val hour = parts[0].toIntOrNull() ?: return null
-            val minute = parts[1].toIntOrNull() ?: return null
-            if (hour !in 0..23 || minute !in 0..59) return null
-
-            for (offset in 0L..7L) {
-                val candidate = now
-                    .plusDays(offset)
-                    .withHour(hour)
-                    .withMinute(minute)
-                    .withSecond(0)
-                    .withNano(0)
-                if (candidate.dayOfWeek.value in validDays && candidate.isAfter(now)) {
-                    return candidate.toInstant().toEpochMilli()
-                }
-            }
-            return null
-        }
+        /** Raw clock calculation for callers that already supply the alarm time. */
+        fun computeNextTriggerMillis(time: String, days: List<Int>, now: ZonedDateTime): Long? =
+            DepartureTiming.nextClockTime(time, days, now)?.toInstant()?.toEpochMilli()
     }
 }

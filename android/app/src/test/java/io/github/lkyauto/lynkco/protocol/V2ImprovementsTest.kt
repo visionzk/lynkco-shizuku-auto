@@ -283,7 +283,11 @@ class V2ImprovementsTest {
         assertTrue(rcSrc.contains("RemoteCabinVectorStage"))
         assertTrue(rcSrc.contains("RemoteBatteryVectorStage"))
         assertTrue(rcSrc.contains("ValleyTimelineRuler"))
-        assertTrue(rcSrc.contains("BiometricRingVectorIcon"))
+        assertTrue(rcSrc.contains("ControlConfirmationDialog("))
+        val confirmSrc = File(rcFile.parentFile, "ControlConfirmationDialog.kt").readText()
+        assertTrue(confirmSrc.contains("BiometricRingVectorIcon"))
+        assertTrue(confirmSrc.contains("safeDrawingPadding()"))
+        assertTrue(confirmSrc.contains("imePadding()"))
         assertFalse(rcSrc.contains("开关项: 开启"))
         assertFalse(rcSrc.contains("座椅: 主驾"))
     }
@@ -442,6 +446,27 @@ class V2ImprovementsTest {
             .takeIf { it.exists() }
             ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
         assertTrue(stageFile.readText(Charsets.UTF_8).contains("ImageDecoder.decodeBitmap"))
+    }
+
+    @Test
+    fun overheadTirePressureLocksScrollAndAllowsFullScreenSwipeUp() {
+        val stageFile = File("src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
+            .takeIf { it.exists() }
+            ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/LynkVectorCarStage.kt")
+        val stageSrc = stageFile.readText(Charsets.UTF_8)
+        assertTrue(stageSrc.contains("class LynkCarStageDragState"))
+        assertTrue(stageSrc.contains("fun rememberLynkCarStageDragState"))
+
+        val homeFile = File("src/main/java/io/github/lkyauto/lynkco/ui/CarHomeScreen.kt")
+            .takeIf { it.exists() }
+            ?: File("android/app/src/main/java/io/github/lkyauto/lynkco/ui/CarHomeScreen.kt")
+        val homeSrc = homeFile.readText(Charsets.UTF_8)
+        assertTrue(homeSrc.contains("verticalScroll(scrollState, enabled = belowControlsInteractive)"))
+        assertTrue(homeSrc.contains("scrollState.scrollTo(0)"))
+        assertTrue(homeSrc.contains("stageDragState = stageDragState"))
+        assertTrue(homeSrc.contains("overheadFullScreenDragEnabled"))
+        assertTrue(homeSrc.contains(".pointerInput(belowControlsInteractive)"))
+        assertFalse(homeSrc.contains(".pointerInput(Unit)"))
     }
 
     private fun buildFakeJwt(expSec: Long): String {

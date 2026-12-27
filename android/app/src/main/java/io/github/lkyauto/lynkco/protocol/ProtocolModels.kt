@@ -308,7 +308,12 @@ data class VehicleChargingStatus(
     val scheduledStart: String = "",
     val scheduledEnd: String = "",
     val powerKw: Double? = null,
-    val timeToFullMin: Int? = null
+    val timeToFullMin: Int? = null,
+    // A saved reservation remains enabled even when the car is unplugged.
+    val bookingEnabled: Boolean? = null,
+    val bookingGroupId: Int? = null,
+    val bookingPriorityToSoc: Boolean? = null,
+    val bookingRepeat: Boolean? = null
 )
 
 @Serializable

@@ -1,5 +1,7 @@
 package io.github.lkyauto.lynkco.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,10 +22,14 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -36,13 +42,13 @@ import io.github.lkyauto.lynkco.state.LynkCoClock
 import io.github.lkyauto.lynkco.state.ShareMode
 import io.github.lkyauto.lynkco.state.UnlockMode
 import io.github.lkyauto.lynkco.state.resolveEffectiveFeatures
+import java.time.Instant
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import java.time.Instant
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 /**
  * Stage 2 Minimalist Mist Studio `ServiceHubScreen`:
@@ -172,292 +178,338 @@ fun ServiceHubScreen(
 
     val busy = uiState.isRunning || uiState.protocolBusy || uiState.couponBusy || uiState.cloudBusy
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .padding(top = 12.dp, bottom = 108.dp)
+    val context = LocalContext.current
+    var showLogin by remember(isCloudLinked) { mutableStateOf(false) }
+    if (showLogin && !isCloudLinked) {
+        GeetestLoginDialog(
+            onDismiss = { showLogin = false },
+            onRequestGeetestConfig = viewModel::prepareGeetestForLogin,
+            onGeetestPassedAndSendSms = viewModel::validateGeetestAndSendSms,
+            onSubmitSmsLogin = viewModel::completeSmsLogin
+        )
+    }
+    val hasLogin = uiState.protocolHasCredentials && !uiState.protocolState.loggedOut &&
+        !uiState.protocolState.authInvalid
+    RefreshPane(
+        refreshing = uiState.protocolBusy || uiState.cloudBusy,
+        onRefresh = {
+            if (!busy && caps.showServiceStatusProbe && (isCloudLinked || hasLogin)) {
+                viewModel.queryProtocolStatusOnly()
+            } else if (!busy) {
+                viewModel.refreshAll()
+            }
+        },
+        modifier = modifier.statusBarsPadding()
     ) {
-        // 1. Frameless Header (doubles as single-page brand header when GRIC is off!)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(top = 12.dp, bottom = 108.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (!features.gric) "轻云签" else "服务与权益",
-                    color = colors.ink,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-0.3).sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                val sub = when {
-                    isCloudLinked -> listOfNotNull(
-                        "云端零顶号托管",
-                        cfg.cloudAccountLabel.takeIf { it.isNotBlank() }
-                    ).joinToString(" · ")
-                    cfg.executionMode == ExecutionMode.PROTOCOL_API ->
-                        "单机协议直连 · ${uiState.nextTriggerText}"
-                    else ->
-                        "Shizuku 控屏模式 · ${uiState.nextTriggerText}"
+            // 1. Frameless Header (doubles as single-page brand header when GRIC is off!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (!features.gric) "轻云签" else "服务与权益",
+                        color = colors.ink,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.3).sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    val sub = when {
+                        isCloudLinked -> listOfNotNull(
+                            "云端零顶号托管",
+                            cfg.cloudAccountLabel.takeIf { it.isNotBlank() }
+                        ).joinToString(" · ")
+                        cfg.executionMode == ExecutionMode.PROTOCOL_API ->
+                            "单机协议直连 · ${uiState.nextTriggerText}"
+                        else ->
+                            "Shizuku 控屏模式 · ${uiState.nextTriggerText}"
+                    }
+                    Text(
+                        text = sub,
+                        color = colors.muted,
+                        fontSize = 12.sp
+                    )
                 }
-                Text(
-                    text = sub,
-                    color = colors.muted,
-                    fontSize = 12.sp
+
+                WhisperPillButton(
+                    text = when {
+                        isCloudLinked -> "云端登录"
+                        hasLogin -> "重新登录"
+                        else -> "登录领克"
+                    },
+                    enabled = !busy,
+                    onClick = {
+                        if (!isCloudLinked) {
+                            showLogin = true
+                        } else {
+                            val server = Uri.parse(cfg.cloudServerBaseUrl)
+                            if (server.scheme in setOf("https", "http") && !server.host.isNullOrBlank() &&
+                                server.userInfo == null && server.query == null && server.fragment == null
+                            ) {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, server)) }
+                                    .onFailure { viewModel.setBanner("请用浏览器打开已绑定的服务端，在账号页登录领克") }
+                            } else {
+                                viewModel.setBanner("请在已绑定的服务端登录领克账号")
+                            }
+                        }
+                    }
+                )
+                if (caps.showServiceStatusProbe) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(
+                                enabled = !busy,
+                                role = Role.Button,
+                                onClick = { viewModel.queryProtocolStatusOnly() }
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (busy) "处理中…" else "查验",
+                            color = colors.muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            if (busy) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp),
+                    color = colors.ink
                 )
             }
 
-            if (caps.showServiceStatusProbe) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable(
-                            enabled = !busy,
-                            role = Role.Button,
-                            onClick = { viewModel.queryProtocolStatusOnly() }
-                        )
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
+            // 2. Hero Monospace Co Points & Consecutive Streak
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 24.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                Column {
+                    Text(text = "Co 客积分", color = colors.muted, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = if (busy) "处理中…" else "查验",
-                        color = colors.muted,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        text = coPointsDisplay,
+                        color = colors.ink,
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 36.sp
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(text = "连续签到", color = colors.muted, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = streakDisplay,
+                        color = colors.ink,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
                     )
                 }
             }
-        }
+            HorizontalDivider(thickness = 1.dp, color = colors.line)
 
-        if (busy) {
-            LinearProgressIndicator(
+            // 3. Primary Dual Capsule Action Row
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 12.dp),
-                color = colors.ink
-            )
-        }
-
-        // 2. Hero Monospace Co Points & Consecutive Streak
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 24.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
-        ) {
-            Column {
-                Text(text = "Co 客积分", color = colors.muted, fontSize = 12.sp)
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = coPointsDisplay,
-                    color = colors.ink,
-                    fontSize = 36.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 36.sp
-                )
-            }
-            Column(horizontalAlignment = Alignment.End) {
-                Text(text = "连续签到", color = colors.muted, fontSize = 12.sp)
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = streakDisplay,
-                    color = colors.ink,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-        }
-        HorizontalDivider(thickness = 1.dp, color = colors.line)
-
-        // 3. Primary Dual Capsule Action Row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(42.dp)
-                    .clip(CircleShape)
-                    .background(if (busy) colors.ink.copy(alpha = 0.5f) else colors.ink)
-                    .clickable(
-                        enabled = !busy,
-                        role = Role.Button,
-                        onClick = { viewModel.runWorkflowNow(forceRun = true) }
-                    ),
-                contentAlignment = Alignment.Center
+                    .padding(vertical = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = if (uiState.isRunning) {
-                        uiState.liveStage.ifBlank { "执行中…" }
-                    } else {
-                        "立即签到复查"
-                    },
-                    color = colors.bgHi,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-
-            if (caps.showServiceCoupons) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(42.dp)
                         .clip(CircleShape)
-                        .background(colors.glassSolid)
-                        .border(1.dp, colors.line, CircleShape)
+                        .background(if (busy) colors.ink.copy(alpha = 0.5f) else colors.ink)
                         .clickable(
                             enabled = !busy,
                             role = Role.Button,
-                            onClick = { viewModel.claimAftersaleCoupons() }
+                            onClick = { viewModel.runWorkflowNow(forceRun = true) }
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (uiState.couponBusy) "巡检中…" else "巡检免费售后券",
-                        color = colors.ink,
+                        text = if (uiState.isRunning) {
+                            uiState.liveStage.ifBlank { "执行中…" }
+                        } else {
+                            "立即签到复查"
+                        },
+                        color = colors.bgHi,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
-            }
-        }
-        HorizontalDivider(thickness = 1.dp, color = colors.line)
 
-        // 4. Free After-sale Coupons Summary Row(s) — hidden in Shizuku mode
-        if (caps.showServiceCoupons) {
-            val scan = uiState.lastCouponScan
-            val couponSummaryText = remember(scan, uiState.protocolState.aftersaleCouponState, isCloudLinked, cfg.aftersaleCouponAutoEnabled) {
-                when {
-                    scan != null && scan.ok -> {
-                        if (scan.claimed.isNotEmpty()) {
-                            "新领 ${scan.claimed.size} 张 · 在架 ${scan.counts.total} 张"
-                        } else {
-                            "在架 ${scan.counts.total} 张 · 可领免费 ${scan.counts.claimableFree} 张"
-                        }
+                if (caps.showServiceCoupons) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                            .clip(CircleShape)
+                            .background(colors.glassSolid)
+                            .border(1.dp, colors.line, CircleShape)
+                            .clickable(
+                                enabled = !busy,
+                                role = Role.Button,
+                                onClick = { viewModel.claimAftersaleCoupons() }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (uiState.couponBusy) "巡检中…" else "巡检免费售后券",
+                            color = colors.ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
-                    uiState.protocolState.aftersaleCouponState.totalClaimedCount > 0 ->
-                        "累计已领 ${uiState.protocolState.aftersaleCouponState.totalClaimedCount} 张免费券"
-                    isCloudLinked -> "由云端自动巡检免费售后券"
-                    cfg.aftersaleCouponAutoEnabled -> "每 ${cfg.aftersaleCouponIntervalHours}h 自动巡检"
-                    else -> "轻触上方按钮随时扫描免费券"
                 }
             }
-            HairlineSummaryRow(
-                label = "售后免费券巡检",
-                value = couponSummaryText,
-                isMonospace = true,
-                onClick = if (!busy) {
-                    { viewModel.checkAftersaleCoupons() }
-                } else {
-                    null
-                }
-            )
             HorizontalDivider(thickness = 1.dp, color = colors.line)
 
-            if (scan != null && scan.claimed.isNotEmpty()) {
-                scan.claimed.take(5).forEach { claimed ->
-                    HairlineSummaryRow(
-                        label = claimed.name.ifBlank { "售后服务免费券" },
-                        value = claimed.value.ifBlank { "已免费入账" },
-                        isMonospace = true
-                    )
+            // 4. Free After-sale Coupons Summary Row(s) — hidden in Shizuku mode
+            if (caps.showServiceCoupons) {
+                val scan = uiState.lastCouponScan
+                val couponSummaryText = remember(scan, uiState.protocolState.aftersaleCouponState, isCloudLinked, cfg.aftersaleCouponAutoEnabled) {
+                    when {
+                        scan != null && scan.ok -> {
+                            if (scan.claimed.isNotEmpty()) {
+                                "新领 ${scan.claimed.size} 张 · 在架 ${scan.counts.total} 张"
+                            } else {
+                                "在架 ${scan.counts.total} 张 · 可领免费 ${scan.counts.claimableFree} 张"
+                            }
+                        }
+                        uiState.protocolState.aftersaleCouponState.totalClaimedCount > 0 ->
+                            "累计已领 ${uiState.protocolState.aftersaleCouponState.totalClaimedCount} 张免费券"
+                        isCloudLinked -> "由云端自动巡检免费售后券"
+                        cfg.aftersaleCouponAutoEnabled -> "每 ${cfg.aftersaleCouponIntervalHours}h 自动巡检"
+                        else -> "轻触上方按钮随时扫描免费券"
+                    }
+                }
+                HairlineSummaryRow(
+                    label = "售后免费券巡检",
+                    value = couponSummaryText,
+                    isMonospace = true,
+                    onClick = if (!busy) {
+                        { viewModel.checkAftersaleCoupons() }
+                    } else {
+                        null
+                    }
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+                if (scan != null && scan.claimed.isNotEmpty()) {
+                    scan.claimed.take(5).forEach { claimed ->
+                        HairlineSummaryRow(
+                            label = claimed.name.ifBlank { "售后服务免费券" },
+                            value = claimed.value.ifBlank { "已免费入账" },
+                            isMonospace = true
+                        )
+                        HorizontalDivider(thickness = 1.dp, color = colors.line)
+                    }
+                }
+            }
+
+            // 5. Owner & Membership Profile Hairline Rows — Protocol / Cloud modes only
+            if (caps.showServiceProtocolProfileRows) {
+                val ownerName = firstNonBlank(
+                    profile?.displayName,
+                    cfg.cloudAccountLabel
+                )
+                if (ownerName.isNotBlank()) {
+                    val ownerTag = when (profile?.isCarOwner) {
+                        true -> "$ownerName · 认证车主"
+                        else -> ownerName
+                    }
+                    HairlineSummaryRow(label = "车主档案", value = ownerTag)
                     HorizontalDivider(thickness = 1.dp, color = colors.line)
                 }
-            }
-        }
 
-        // 5. Owner & Membership Profile Hairline Rows — Protocol / Cloud modes only
-        if (caps.showServiceProtocolProfileRows) {
-            val ownerName = firstNonBlank(
-                profile?.displayName,
-                cfg.cloudAccountLabel
-            )
-            if (ownerName.isNotBlank()) {
-                val ownerTag = when (profile?.isCarOwner) {
-                    true -> "$ownerName · 认证车主"
-                    else -> ownerName
+                HairlineSummaryRow(label = "会员等级", value = memberLevelDisplay)
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+                HairlineSummaryRow(label = "成长值 / 能量体", value = growthDisplay, isMonospace = true)
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+                profile?.counts?.couponCount?.let { totalCoupons ->
+                    HairlineSummaryRow(label = "账户卡券总数", value = "$totalCoupons 张", isMonospace = true)
+                    HorizontalDivider(thickness = 1.dp, color = colors.line)
                 }
-                HairlineSummaryRow(label = "车主档案", value = ownerTag)
+
+                profile?.expiringEnergy?.point?.takeIf { it > 0 }?.let { expPt ->
+                    val expDt = profile.expiringEnergy.expiredDate?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                    HairlineSummaryRow(label = "即将到期积分", value = "$expPt 分$expDt", isMonospace = true)
+                    HorizontalDivider(thickness = 1.dp, color = colors.line)
+                }
+
+                HairlineSummaryRow(label = "生日权益", value = birthdayDisplay)
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
             }
 
-            HairlineSummaryRow(label = "会员等级", value = memberLevelDisplay)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
+            // 6. Shizuku-native runtime summary rows — Shizuku mode only
+            if (caps.showServiceShizukuStatusRow) {
+                val shizukuStatusText = when {
+                    uiState.shizukuInstalled && uiState.shizukuRunning && uiState.shizukuGranted -> "已就绪"
+                    uiState.shizukuRunning -> "待授权"
+                    uiState.shizukuInstalled -> "未启动"
+                    else -> "未安装"
+                }
+                HairlineSummaryRow(label = "Shizuku 服务状态", value = shizukuStatusText)
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
 
-            HairlineSummaryRow(label = "成长值 / 能量体", value = growthDisplay, isMonospace = true)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
+                val todayStatusText = if (uiState.todayDone.done) {
+                    "已完成（${uiState.todayDone.date}）"
+                } else {
+                    "待执行 · ${uiState.nextTriggerText}"
+                }
+                HairlineSummaryRow(label = "今日任务状态", value = todayStatusText, isMonospace = true)
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
 
-            profile?.counts?.couponCount?.let { totalCoupons ->
-                HairlineSummaryRow(label = "账户卡券总数", value = "$totalCoupons 张", isMonospace = true)
+                val unlockLabel = when (cfg.unlockMode) {
+                    UnlockMode.ABORT -> "锁屏跳过（安全默认）"
+                    UnlockMode.SWIPE -> "无密码上滑解锁"
+                    UnlockMode.PIN -> "PIN 单次硬限解锁"
+                }
+                HairlineSummaryRow(label = "锁屏解锁策略", value = unlockLabel)
+                HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+                val shareLabel = when (cfg.shareMode) {
+                    ShareMode.SMART_OCR_FIRST -> "智能 OCR + 标定兜底"
+                    ShareMode.OCR_ONLY -> "纯离线 OCR"
+                    ShareMode.CALIBRATED_ONLY -> "纯 4 点标定"
+                    ShareMode.SIGN_ONLY -> "仅签到（不分享）"
+                }
+                HairlineSummaryRow(label = "微信分享策略", value = shareLabel)
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
             }
 
-            profile?.expiringEnergy?.point?.takeIf { it > 0 }?.let { expPt ->
-                val expDt = profile.expiringEnergy.expiredDate?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
-                HairlineSummaryRow(label = "即将到期积分", value = "$expPt 分$expDt", isMonospace = true)
+            // Keep Shizuku WeChat 4-point calibration reachable in standalone Shizuku mode
+            if (caps.showServiceWeChatCalibration) {
+                HairlineSummaryRow(
+                    label = "微信分享 4 点标定",
+                    value = if (uiState.calibrationProfile != null) "已标定 ›" else "去标定 ›",
+                    onClick = onNavigateCalibration
+                )
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
             }
-
-            HairlineSummaryRow(label = "生日权益", value = birthdayDisplay)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
-        }
-
-        // 6. Shizuku-native runtime summary rows — Shizuku mode only
-        if (caps.showServiceShizukuStatusRow) {
-            val shizukuStatusText = when {
-                uiState.shizukuInstalled && uiState.shizukuRunning && uiState.shizukuGranted -> "已就绪"
-                uiState.shizukuRunning -> "待授权"
-                uiState.shizukuInstalled -> "未启动"
-                else -> "未安装"
-            }
-            HairlineSummaryRow(label = "Shizuku 服务状态", value = shizukuStatusText)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
-
-            val todayStatusText = if (uiState.todayDone.done) {
-                "已完成（${uiState.todayDone.date}）"
-            } else {
-                "待执行 · ${uiState.nextTriggerText}"
-            }
-            HairlineSummaryRow(label = "今日任务状态", value = todayStatusText, isMonospace = true)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
-
-            val unlockLabel = when (cfg.unlockMode) {
-                UnlockMode.ABORT -> "锁屏跳过（安全默认）"
-                UnlockMode.SWIPE -> "无密码上滑解锁"
-                UnlockMode.PIN -> "PIN 单次硬限解锁"
-            }
-            HairlineSummaryRow(label = "锁屏解锁策略", value = unlockLabel)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
-
-            val shareLabel = when (cfg.shareMode) {
-                ShareMode.SMART_OCR_FIRST -> "智能 OCR + 标定兜底"
-                ShareMode.OCR_ONLY -> "纯离线 OCR"
-                ShareMode.CALIBRATED_ONLY -> "纯 4 点标定"
-                ShareMode.SIGN_ONLY -> "仅签到（不分享）"
-            }
-            HairlineSummaryRow(label = "微信分享策略", value = shareLabel)
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
-        }
-
-        // Keep Shizuku WeChat 4-point calibration reachable in standalone Shizuku mode
-        if (caps.showServiceWeChatCalibration) {
-            HairlineSummaryRow(
-                label = "微信分享 4 点标定",
-                value = if (uiState.calibrationProfile != null) "已标定 ›" else "去标定 ›",
-                onClick = onNavigateCalibration
-            )
-            HorizontalDivider(thickness = 1.dp, color = colors.line)
         }
     }
 }

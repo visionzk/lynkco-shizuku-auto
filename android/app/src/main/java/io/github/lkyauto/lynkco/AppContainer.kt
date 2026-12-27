@@ -251,9 +251,13 @@ class AppContainer(context: Context) {
         onDepartureScheduleChanged = { plan ->
             val cfg = configStore.load()
             if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
-                departureAlarmScheduler.scheduleNext(plan)
+                val trigger = departureAlarmScheduler.scheduleNext(plan)
+                check(trigger != null || !io.github.lkyauto.lynkco.scheduler.DepartureTiming.usesPhone(plan)) {
+                    "本机出行闹钟登记失败"
+                }
             } else {
                 departureAlarmScheduler.cancelAll()
+                check(!io.github.lkyauto.lynkco.scheduler.DepartureTiming.usesPhone(plan)) { "本机定时不可用" }
             }
         }
     )

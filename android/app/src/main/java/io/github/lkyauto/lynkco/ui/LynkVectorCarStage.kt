@@ -14,6 +14,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -48,8 +49,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -103,6 +106,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.tan
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -110,6 +114,86 @@ import kotlinx.coroutines.withContext
 
 private val StageSnapEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 private val CoverCardShape = RoundedCornerShape(22.dp)
+
+@Stable
+class LynkCarStageDragState(
+    initialProgress: Float,
+    val scope: CoroutineScope,
+    val reducedMotion: Boolean
+) {
+    var progress by mutableFloatStateOf(initialProgress.coerceIn(0f, 1f))
+        private set
+    var isDragging by mutableStateOf(false)
+        private set
+    private var snapJob: Job? = null
+    var onProgressChanged: ((Float) -> Unit)? = null
+
+    private fun updateProgress(value: Float) {
+        progress = value
+        onProgressChanged?.invoke(value)
+    }
+
+    fun cancelSnap() {
+        snapJob?.cancel()
+        snapJob = null
+    }
+
+    fun beginDrag() {
+        cancelSnap()
+        isDragging = true
+    }
+
+    fun dragBy(deltaPx: Float, dragRangePx: Float) {
+        if (dragRangePx <= 0f) return
+        // A second pointer event or release can arrive before a launched coroutine runs.
+        updateProgress((progress + deltaPx / dragRangePx).coerceIn(0f, 1f))
+    }
+
+    fun endDrag(velocityYPxPerSec: Float, flingThresholdPxPerSec: Float) {
+        val target = when {
+            velocityYPxPerSec > flingThresholdPxPerSec -> 1f
+            velocityYPxPerSec < -flingThresholdPxPerSec -> 0f
+            progress > 0.38f -> 1f
+            else -> 0f
+        }
+        isDragging = false
+        snapTo(target)
+    }
+
+    fun cancelDrag() {
+        isDragging = false
+        snapTo(if (progress > 0.38f) 1f else 0f)
+    }
+
+    fun snapTo(target: Float) {
+        val clampedTarget = target.coerceIn(0f, 1f)
+        cancelSnap()
+        if (reducedMotion || progress == clampedTarget) {
+            updateProgress(clampedTarget)
+            return
+        }
+        snapJob = scope.launch {
+            animate(
+                initialValue = progress,
+                targetValue = clampedTarget,
+                animationSpec = tween(durationMillis = 480, easing = StageSnapEasing)
+            ) { value, _ -> updateProgress(value) }
+        }
+    }
+}
+
+@Composable
+fun rememberLynkCarStageDragState(initialProgress: Float = 0f): LynkCarStageDragState {
+    val scope = rememberCoroutineScope()
+    val reducedMotion = rememberIsReducedMotion()
+    return remember(scope, reducedMotion) {
+        LynkCarStageDragState(
+            initialProgress = initialProgress,
+            scope = scope,
+            reducedMotion = reducedMotion
+        )
+    }
+}
 
 /**
  * Interactive Mist Studio multi-generation Lynk & Co black-line vector stage with pointer-driven
@@ -141,13 +225,13 @@ fun LynkVectorCarStage(
     modifier: Modifier = Modifier,
     initialOverheadProgress: Float = 0f,
     overheadProgressState: MutableFloatState? = null,
+    stageDragState: LynkCarStageDragState? = null,
     onOverheadProgressChanged: ((Float) -> Unit)? = null
 ) {
     val colors = MistTheme.colors
     val reducedMotion = rememberIsReducedMotion()
     val density = LocalDensity.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     val security = vehicleStatus?.security
     val isDriving = security?.isDriving == true
@@ -193,14 +277,13 @@ fun LynkVectorCarStage(
     // Pointer-driven 3D pull progress: 0f = Side Profile, 1f = Overhead Chassis.
     // Threshold booleans use derivedStateOf and continuous transforms are read strictly inside
     // graphicsLayer lambdas so vertical dragging triggers 0 unnecessary recompositions.
-    val pullAnim = remember { Animatable(initialOverheadProgress.coerceIn(0f, 1f)) }
-    val snapJobHolder = remember { object { var job: Job? = null } }
-    val showSidePlane by remember { derivedStateOf { ((1f - (pullAnim.value - 0.14f) / 0.36f)).coerceIn(0f, 1f) > 0.004f } }
-    val showOverheadPlane by remember { derivedStateOf { (((pullAnim.value - 0.30f) / 0.38f)).coerceIn(0f, 1f) > 0.004f } }
-    val isOverheadHint by remember { derivedStateOf { pullAnim.value >= 0.55f } }
-    val sideInteractive by remember { derivedStateOf { pullAnim.value < 0.45f } }
-    val overheadInteractive by remember { derivedStateOf { pullAnim.value >= 0.55f } }
-    val tireWarnAnimNeeded by remember { derivedStateOf { pullAnim.value > 0.004f } }
+    val dragState = stageDragState ?: rememberLynkCarStageDragState(initialOverheadProgress)
+    val showSidePlane by remember(dragState) { derivedStateOf { ((1f - (dragState.progress - 0.14f) / 0.36f)).coerceIn(0f, 1f) > 0.004f } }
+    val showOverheadPlane by remember(dragState) { derivedStateOf { (((dragState.progress - 0.30f) / 0.38f)).coerceIn(0f, 1f) > 0.004f } }
+    val isOverheadHint by remember(dragState) { derivedStateOf { dragState.progress >= 0.55f } }
+    val sideInteractive by remember(dragState) { derivedStateOf { dragState.progress < 0.45f } }
+    val overheadInteractive by remember(dragState) { derivedStateOf { dragState.progress >= 0.55f } }
+    val tireWarnAnimNeeded by remember(dragState) { derivedStateOf { dragState.progress > 0.004f } }
 
     fun publishPullProgress(value: Float) {
         if (overheadProgressState != null) {
@@ -209,26 +292,13 @@ fun LynkVectorCarStage(
         onOverheadProgressChanged?.invoke(value)
     }
 
-    LaunchedEffect(pullAnim, overheadProgressState, onOverheadProgressChanged) {
-        publishPullProgress(pullAnim.value)
+    LaunchedEffect(dragState, overheadProgressState, onOverheadProgressChanged) {
+        dragState.onProgressChanged = { value -> publishPullProgress(value) }
+        publishPullProgress(dragState.progress)
     }
 
     fun snapToView(target: Float) {
-        val clampedTarget = target.coerceIn(0f, 1f)
-        snapJobHolder.job?.cancel()
-        snapJobHolder.job = scope.launch {
-            if (reducedMotion) {
-                pullAnim.snapTo(clampedTarget)
-                publishPullProgress(clampedTarget)
-            } else {
-                pullAnim.animateTo(
-                    targetValue = clampedTarget,
-                    animationSpec = tween(durationMillis = 480, easing = StageSnapEasing)
-                ) {
-                    publishPullProgress(value)
-                }
-            }
-        }
+        dragState.snapTo(target)
     }
 
     // One-shot amber double-flash triggered by flashSeq bumps (1150ms keyframe curve)
@@ -457,7 +527,7 @@ fun LynkVectorCarStage(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         role = Role.Button,
-                        onClick = { snapToView(if (pullAnim.value >= 0.5f) 0f else 1f) }
+                        onClick = { snapToView(if (dragState.progress >= 0.5f) 0f else 1f) }
                     )
                     .semantics { contentDescription = hintLabel }
                     .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -524,32 +594,24 @@ fun LynkVectorCarStage(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .pointerInput(dragRangePx, flingThresholdPxPerSec, reducedMotion) {
+                .pointerInput(dragState, dragRangePx, flingThresholdPxPerSec, reducedMotion) {
                     val velocityTracker = VelocityTracker()
                     detectVerticalDragGestures(
                         onDragStart = {
-                            snapJobHolder.job?.cancel()
+                            dragState.beginDrag()
                             velocityTracker.resetTracking()
                         },
                         onVerticalDrag = { change, dragAmount ->
                             change.consume()
                             velocityTracker.addPointerInputChange(change)
-                            val next = (pullAnim.value + dragAmount / dragRangePx).coerceIn(0f, 1f)
-                            publishPullProgress(next)
-                            scope.launch { pullAnim.snapTo(next) }
+                            dragState.dragBy(dragAmount, dragRangePx)
                         },
                         onDragEnd = {
                             val vy = velocityTracker.calculateVelocity().y
-                            val target = when {
-                                vy > flingThresholdPxPerSec -> 1f
-                                vy < -flingThresholdPxPerSec -> 0f
-                                pullAnim.value > 0.38f -> 1f
-                                else -> 0f
-                            }
-                            snapToView(target)
+                            dragState.endDrag(vy, flingThresholdPxPerSec)
                         },
                         onDragCancel = {
-                            snapToView(if (pullAnim.value > 0.38f) 1f else 0f)
+                            dragState.cancelDrag()
                         }
                     )
                 },
@@ -562,7 +624,7 @@ fun LynkVectorCarStage(
                         .fillMaxWidth()
                         .padding(top = 12.dp, bottom = 6.dp)
                         .graphicsLayer {
-                            val p = pullAnim.value
+                            val p = dragState.progress
                             alpha = ((1f - (p - 0.14f) / 0.36f)).coerceIn(0f, 1f)
                             translationY = p * sideMaxShiftPx
                             val s = 1f - p * 0.14f
@@ -623,7 +685,7 @@ fun LynkVectorCarStage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .graphicsLayer {
-                            val p = pullAnim.value
+                            val p = dragState.progress
                             alpha = (((p - 0.30f) / 0.38f)).coerceIn(0f, 1f)
                             translationY = -(1f - p) * overheadMaxShiftPx
                             val s = 0.86f + p * 0.14f

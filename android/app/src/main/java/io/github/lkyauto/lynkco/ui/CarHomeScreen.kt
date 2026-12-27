@@ -1,6 +1,5 @@
 package io.github.lkyauto.lynkco.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,18 +21,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -43,7 +36,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -51,17 +43,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.fragment.app.FragmentActivity
 import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
 import io.github.lkyauto.lynkco.state.ConnectionMode
@@ -91,7 +83,6 @@ fun CarHomeScreen(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
 
     var lowerPullPx by remember { mutableFloatStateOf(0f) }
     val pullRefreshThresholdPx = with(density) { 64.dp.toPx() }
@@ -137,11 +128,21 @@ fun CarHomeScreen(
     }
 
     val overheadProgressState = remember { mutableFloatStateOf(0f) }
+    val stageDragState = rememberLynkCarStageDragState(0f)
+    var lowerOverheadDragActive by remember { mutableStateOf(false) }
     val belowControlsInteractive by remember { derivedStateOf { overheadProgressState.floatValue < 0.35f } }
+    val overheadFullScreenDragEnabled by remember {
+        derivedStateOf { overheadProgressState.floatValue >= 0.35f || lowerOverheadDragActive }
+    }
+    val dragRangePx = with(density) { 170.dp.toPx() }
+    val flingThresholdPxPerSec = with(density) { 450.dp.toPx() }
+    LaunchedEffect(belowControlsInteractive) {
+        if (!belowControlsInteractive && scrollState.value != 0) {
+            scrollState.scrollTo(0)
+        }
+    }
     var headerMenuExpanded by remember { mutableStateOf(false) }
     var pendingHighRiskAction by remember { mutableStateOf<HomeQuickActionSpec?>(null) }
-    var highRiskPin by remember { mutableStateOf("") }
-    var highRiskAck by remember { mutableStateOf(false) }
     var showQuickCustomizer by remember { mutableStateOf(false) }
     var customizerInitialSlot by remember { mutableIntStateOf(0) }
 
@@ -154,10 +155,6 @@ fun CarHomeScreen(
         climate?.preClimateActive == true ||
         climate?.rapidCoolActive == true ||
         climate?.rapidWarmActive == true
-
-    val canUseBiometric = remember(cfg.biometricLockEnabled, activity) {
-        cfg.biometricLockEnabled && activity != null && BiometricGateHelper.canAuthenticate(activity)
-    }
 
     if (showQuickCustomizer) {
         HomeQuickActionCustomizerDialog(
@@ -177,127 +174,36 @@ fun CarHomeScreen(
         val warningText = highRiskSpec.confirmWarning.ifBlank {
             "该物理车控操作将解锁车门、开启尾门或降下车窗，请确认车辆处于安全可控环境且周边无风险。"
         }
-        AlertDialog(
-            onDismissRequest = {
+        ControlConfirmationDialog(
+            title = titleText,
+            warning = warningText,
+            biometricEnabled = cfg.biometricLockEnabled,
+            canSend = rcState.enabledByUser && rcState.disclaimerAccepted && !rcState.isExecuting &&
+                !(isDriving && highRiskSpec.blockedWhileDriving),
+            onDismiss = { pendingHighRiskAction = null },
+            onConfirm = { pin ->
                 pendingHighRiskAction = null
-                highRiskPin = ""
-                highRiskAck = false
-            },
-            containerColor = colors.sheetBg,
-            titleContentColor = colors.ink,
-            textContentColor = colors.text,
-            title = {
-                Text(
-                    text = titleText,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = warningText,
-                        fontSize = 13.sp,
-                        color = colors.muted,
-                        lineHeight = 19.sp
-                    )
-                    OutlinedTextField(
-                        value = highRiskPin,
-                        onValueChange = { highRiskPin = it.filter(Char::isDigit).take(12) },
-                        label = { Text("可选：车控 PIN（仅本次透传，绝不留存）", fontSize = 12.sp) },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (!canUseBiometric) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable { highRiskAck = !highRiskAck }
-                        ) {
-                            Checkbox(
-                                checked = highRiskAck,
-                                onCheckedChange = { highRiskAck = it }
-                            )
-                            Text(
-                                text = "我已确认车辆周边环境安全",
-                                fontSize = 12.sp,
-                                color = colors.ink
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                if (canUseBiometric && activity != null) {
-                    Button(
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.ink,
-                            contentColor = colors.bgHi
-                        ),
-                        onClick = {
-                            val pinSnap = highRiskPin
-                            BiometricGateHelper.authenticate(
-                                activity = activity,
-                                title = titleText,
-                                subtitle = "通过指纹、面容或锁屏凭据发送高风险远程车控指令",
-                                onSuccess = {
-                                    pendingHighRiskAction = null
-                                    highRiskPin = ""
-                                    highRiskAck = false
-                                    viewModel.executeRemoteControl(
-                                        action = actionKey,
-                                        pinCode = pinSnap
-                                    )
-                                },
-                                onFailure = { msg -> viewModel.setBanner(msg) }
-                            )
-                        }
-                    ) {
-                        Text("生物验证并执行", fontSize = 13.sp)
-                    }
-                } else {
-                    Button(
-                        enabled = highRiskAck,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.tail,
-                            contentColor = Color.White
-                        ),
-                        onClick = {
-                            val pinSnap = highRiskPin
-                            pendingHighRiskAction = null
-                            highRiskPin = ""
-                            highRiskAck = false
-                            viewModel.executeRemoteControl(
-                                action = actionKey,
-                                pinCode = pinSnap
-                            )
-                        }
-                    ) {
-                        Text("确认执行", fontSize = 13.sp)
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        pendingHighRiskAction = null
-                        highRiskPin = ""
-                        highRiskAck = false
-                    }
-                ) {
-                    Text("取消", color = colors.muted)
-                }
+                viewModel.executeRemoteControl(action = actionKey, pinCode = pin)
             }
         )
     }
 
-    val headerTitle = remember(activeBoundVehicle, carModel, cfg.selectedCarModelOverride) {
-        if (cfg.selectedCarModelOverride.isNotBlank()) {
-            carModel.displayName
-        } else {
-            activeBoundVehicle?.displayName?.takeIf { it.isNotBlank() } ?: carModel.displayName
-        }
+    val nameKey = remember(activeBoundVehicle?.vin) { carNameKey(activeBoundVehicle?.vin) }
+    val defaultHeader = if (cfg.selectedCarModelOverride.isNotBlank()) carModel.displayName
+        else activeBoundVehicle?.displayName?.takeIf { it.isNotBlank() } ?: carModel.displayName
+    val customName = cfg.carDisplayNames[nameKey].orEmpty()
+    val headerTitle = customName.ifBlank { defaultHeader }
+    var renameOpen by remember(nameKey) { mutableStateOf(false) }
+    if (renameOpen) {
+        VehicleNameDialog(
+            initialName = customName,
+            defaultName = defaultHeader,
+            onDismiss = { renameOpen = false },
+            onSave = { name ->
+                viewModel.setCarDisplayName(nameKey, name)
+                renameOpen = false
+            }
+        )
     }
 
     val headerSubtitle = remember(
@@ -344,14 +250,43 @@ fun CarHomeScreen(
 
     val belowShiftMaxPx = with(density) { 24f.dp.toPx() }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .verticalScroll(scrollState)
-            .padding(horizontal = 24.dp)
-            .padding(top = 12.dp, bottom = 108.dp)
+            .pointerInput(overheadFullScreenDragEnabled, stageDragState, dragRangePx, flingThresholdPxPerSec) {
+                if (!overheadFullScreenDragEnabled) return@pointerInput
+                val velocityTracker = VelocityTracker()
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        lowerOverheadDragActive = true
+                        stageDragState.beginDrag()
+                        velocityTracker.resetTracking()
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        velocityTracker.addPointerInputChange(change)
+                        stageDragState.dragBy(dragAmount, dragRangePx)
+                    },
+                    onDragEnd = {
+                        val vy = velocityTracker.calculateVelocity().y
+                        lowerOverheadDragActive = false
+                        stageDragState.endDrag(vy, flingThresholdPxPerSec)
+                    },
+                    onDragCancel = {
+                        lowerOverheadDragActive = false
+                        stageDragState.cancelDrag()
+                    }
+                )
+            }
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState, enabled = belowControlsInteractive)
+                .padding(horizontal = 24.dp)
+                .padding(top = 12.dp, bottom = 108.dp)
+        ) {
         // 1. Open Frameless Header
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -359,31 +294,30 @@ fun CarHomeScreen(
             verticalAlignment = Alignment.Top
         ) {
             Box(modifier = Modifier.weight(1f)) {
-                val titleModifier = if (canSwitchBoundVehicles) {
-                    Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.Button) { headerMenuExpanded = true }
-                        .padding(vertical = 2.dp)
-                } else {
-                    Modifier.padding(vertical = 2.dp)
-                }
+                val titleModifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(role = Role.Button, onClickLabel = "编辑爱车名称或切换车辆") {
+                        if (canSwitchBoundVehicles) headerMenuExpanded = true else renameOpen = true
+                    }
+                    .padding(vertical = 4.dp)
                 Column(modifier = titleModifier) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = headerTitle,
+                            modifier = Modifier.weight(1f, fill = false),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             color = colors.ink,
                             fontSize = 22.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.3).sp
                         )
-                        if (canSwitchBoundVehicles) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "▾",
-                                color = colors.subtle,
-                                fontSize = 13.sp
-                            )
-                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (canSwitchBoundVehicles) "▾" else "✎",
+                            color = colors.subtle,
+                            fontSize = 13.sp
+                        )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -399,6 +333,11 @@ fun CarHomeScreen(
                         onDismissRequest = { headerMenuExpanded = false },
                         modifier = Modifier.background(colors.sheetBg)
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("编辑当前车辆名称", color = colors.activeInk) },
+                            onClick = { headerMenuExpanded = false; renameOpen = true }
+                        )
+                        HorizontalDivider(color = colors.line)
                         boundVehicles.forEach { vehicle ->
                             val selected = activeBoundVehicle?.vin?.equals(vehicle.vin, ignoreCase = true) == true
                             val sub = listOfNotNull(
@@ -409,7 +348,7 @@ fun CarHomeScreen(
                                 text = {
                                     Column {
                                         Text(
-                                            text = vehicle.displayName.ifBlank { vehicle.vinMasked.ifBlank { "已绑定车辆" } },
+                                            text = cfg.carDisplayNames[carNameKey(vehicle.vin)] ?: vehicle.displayName.ifBlank { vehicle.vinMasked.ifBlank { "已绑定车辆" } },
                                             color = if (selected) colors.activeInk else colors.ink,
                                             fontSize = 13.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
@@ -461,6 +400,7 @@ fun CarHomeScreen(
             flashSeq = uiState.carFlashSeq,
             onSwitchModel = null,
             overheadProgressState = overheadProgressState,
+            stageDragState = stageDragState,
             modifier = Modifier.padding(top = 6.dp)
         )
 
@@ -625,7 +565,8 @@ fun CarHomeScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .pointerInput(Unit) {
+                        .pointerInput(belowControlsInteractive) {
+                            if (!belowControlsInteractive) return@pointerInput
                             detectVerticalDragGestures { change, _ ->
                                 change.consume()
                             }
@@ -897,6 +838,7 @@ fun CarHomeScreen(
             }
             }
         }
+    }
     }
 }
 
