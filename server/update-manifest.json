@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.16",
-  "tag": "server-v1.1.16",
-  "publishedAtIso": "2026-12-26T00:22:14Z",
-  "releaseNotes": "fix(v1.1.16): trigger departure preconditioning ahead of departure with immediate window start, dual-insurance cloud backup, and 1000B081 busy retry",
-  "artifactFile": "cloudcheck-server-server-v1.1.16.tar.gz",
-  "sha256": "bc8c4111ca51008d0d832c3aee53f6114ed9f6f9deb2bbd6f187c89765ecaccf",
-  "bytes": 401417,
+  "version": "2.0.0",
+  "tag": "server-v2.0.0",
+  "publishedAtIso": "2026-12-27T07:29:48Z",
+  "releaseNotes": "feat(v2.0.0): release CloudCheck 2.0 unified suite (Server, Windows, Android) with full connected-car docs",
+  "artifactFile": "cloudcheck-server-server-v2.0.0.tar.gz",
+  "sha256": "fba4bea5aeac11bc436771c399c05001f8b1cae194519d0efecfa16dc8ec8175",
+  "bytes": 466617,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.16/cloudcheck-server-server-v1.1.16.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.0/cloudcheck-server-server-v2.0.0.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.16/cloudcheck-server-server-v1.1.16.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.0/cloudcheck-server-server-v2.0.0.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.16.tar.gz",
-  "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
+  "packageFile": "cloudcheck-server-server-v2.0.0.tar.gz",
+  "requirementsSha256": "a380af579b65e8d899f1fb186c9d649d99e3f70aff8d51481af2798df1f831bc"
 }
