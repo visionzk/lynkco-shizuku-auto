@@ -246,15 +246,20 @@ class VehicleController(
         _uiState.update { it.copy(isLoading = true, errorMessage = "") }
         return try {
             val selected = currentSelectedVehicle()
+            val previousCharge = baseSnap.gricVehicleStatus?.charging
+            val readMode = when {
+                chargeReadMode != ChargeReadMode.DEFAULT -> chargeReadMode
+                previousCharge?.bookingEnabled != true -> ChargeReadMode.DEFAULT
+                previousCharge.bookingRepeat == false -> ChargeReadMode.ONCE_V1
+                previousCharge.bookingRepeat == true && previousCharge.bookingGroupId == null -> ChargeReadMode.DAILY_V1
+                else -> ChargeReadMode.DEFAULT
+            }
             val fast = gricApiClient.fetchFastVehicleStatus(
                 gricSecret = config.gricSecret,
                 lynkcoAppsecret = config.lynkcoAppsecret,
                 vehicle = selected,
                 includeChargingMeta = true,
-                chargeReadMode = if (chargeReadMode == ChargeReadMode.DEFAULT &&
-                    baseSnap.gricVehicleStatus?.charging?.bookingRepeat == false &&
-                    baseSnap.gricVehicleStatus.charging.bookingEnabled == true
-                ) ChargeReadMode.ONCE_V1 else chargeReadMode
+                chargeReadMode = readMode
             )
             if (!fast.ok || fast.vehicleStatus == null) {
                 val safeErr = SecretMasker.redact(fast.message.ifEmpty { "极速车况刷新失败" })

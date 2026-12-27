@@ -2,6 +2,7 @@ package io.github.lkyauto.lynkco.protocol
 
 import io.github.lkyauto.lynkco.state.LynkCoClock
 import io.github.lkyauto.lynkco.state.SecretMasker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -32,6 +33,19 @@ data class NormalizedCommandStatus(
     val message: String
 )
 
+/** Per-action limits. Only an explicit refusal without a command ID may be retried. */
+class ControlDispatchPolicy internal constructor(
+    val busyRetries: Int,
+    val retryDelayMs: Long,
+    val stopReason: (waitMs: Long) -> String?,
+    val preferredServiceId: String = "",
+    val onWait: (attempt: Int) -> Unit = {}
+) {
+    fun checkBeforeDispatch() {
+        stopReason(0L)?.let { error(it) }
+    }
+}
+
 class RemoteControlEngine(
     private val gricApiClient: GricApiClient,
     private val clock: Clock = Clock.system(LynkCoClock.CHINA_ZONE),
@@ -48,7 +62,7 @@ class RemoteControlEngine(
         pollResult: Boolean = true,
         pollAttempts: Int = 5,
         pollIntervalMs: Long = 800L,
-        allowBusyRetry: (() -> Boolean)? = null
+        dispatchPolicy: ControlDispatchPolicy? = null
     ): RemoteControlResult {
         val normalizedParams = validateParams(action, params)
         val meta = REMOTE_CONTROL_ACTIONS.getValue(action)
@@ -88,14 +102,20 @@ class RemoteControlEngine(
             }
             carVin = chosen.vin
 
+            val preferred = dispatchPolicy?.preferredServiceId.orEmpty()
             val candidates = buildCandidates(
                 action = action,
                 normalizedParams = normalizedParams,
                 tspPlatform = chosen.tspPlatform,
                 tboxPlatform = chosen.tboxPlatform,
                 pinCode = cleanedPin
-            )
+            ).let { all ->
+                // Keep the original candidate order for ties, and only prefer a service
+                // that was accepted by this vehicle in this specific departure sequence.
+                if (preferred.isBlank()) all else all.sortedBy { it.serviceId != preferred }
+            }
 
+            var busyRetries = 0
             val triedSids = mutableListOf<String>()
             val triedPairs = mutableListOf<String>()
             var sendResp: GricApiResponse? = null
@@ -110,16 +130,20 @@ class RemoteControlEngine(
                     endpointPath = cand.endpoint,
                     payload = cand.body,
                     gricSecret = gricSecret.trim(),
-                    lynkcoAppsecret = lynkcoAppsecret
+                    lynkcoAppsecret = lynkcoAppsecret,
+                    beforeDispatch = dispatchPolicy?.let { it::checkBeforeDispatch }
                 )
                 var resp = send()
-                // As in the web client, wait for the preceding command only on a definite busy rejection.
-                if (allowBusyRetry != null && !resp.isOk() && extractSessionId(resp.dataElement).isBlank() &&
-                    (resp.codeStr == "1000B081" || resp.message.contains("已有指令在执行") ||
-                        resp.message.contains("command in progress", ignoreCase = true))
+                // The budget belongs to the action, not to each protocol variant.
+                // Never resubmit a timeout, a transport error or a command with a receipt.
+                while (dispatchPolicy != null && busyRetries < dispatchPolicy.busyRetries &&
+                    isBusyRejection(resp)
                 ) {
-                    sleepFn(1_500L)
-                    if (allowBusyRetry()) resp = send()
+                    dispatchPolicy.stopReason(dispatchPolicy.retryDelayMs)?.let { error(it) }
+                    busyRetries++
+                    dispatchPolicy.onWait(busyRetries)
+                    sleepFn(dispatchPolicy.retryDelayMs)
+                    resp = send()
                 }
                 sendResp = resp
                 if (resp.isOk()) {
@@ -144,7 +168,9 @@ class RemoteControlEngine(
                     ec.isNotEmpty() -> ec
                     else -> "远程车控指令下发失败"
                 }
-                if (triedSids.size > 1) {
+                if (sendResp != null && busyRetries > 0 && isBusyRejection(sendResp)) {
+                    baseErr = "车辆仍忙（${ec.ifBlank { "指令执行中" }}），已重试 $busyRetries 次，未受理。请稍后核对车况"
+                } else if (triedSids.size > 1) {
                     baseErr = "$baseErr（已依次尝试 ${triedPairs.joinToString(" / ")}）"
                 }
                 return RemoteControlResult(
@@ -161,7 +187,7 @@ class RemoteControlEngine(
                 )
             }
 
-            sessionId = extractSessionId(sendResp.dataElement)
+            sessionId = dispatchReference(sendResp)
             val immediate = normalizeCommandStatus(sendResp)
             if (sendResp.dataElement == JsonPrimitive(false) ||
                 (sendResp.dataElement is JsonObject && immediate.status in setOf("failed", "timeout"))
@@ -173,13 +199,14 @@ class RemoteControlEngine(
                     vin = carVin, executedAtIso = executedAtIso
                 )
             }
-            var commandStatus = "submitted"
-            var message = "${meta.label}指令已下发"
+            val completed = sendResp.dataElement is JsonObject && immediate.status == "success"
+            var commandStatus = if (completed) "success" else "submitted"
+            var message = if (completed) immediate.message.ifBlank { "${meta.label}执行成功" } else "${meta.label}指令已下发"
             var cmdOk = true
 
             val attempts = pollAttempts.coerceAtLeast(0)
             val interval = pollIntervalMs.coerceAtLeast(0L)
-            if (pollResult && sessionId.isNotEmpty() && attempts > 0) {
+            if (!completed && pollResult && sessionId.isNotEmpty() && attempts > 0) {
                 commandStatus = "processing"
                 for (attempt in 1..attempts) {
                     if (attempt > 1 && interval > 0L) {
@@ -192,7 +219,9 @@ class RemoteControlEngine(
                             gricSecret = gricSecret.trim(),
                             lynkcoAppsecret = lynkcoAppsecret
                         )
-                        normalizeCommandStatus(pollResp)
+                        normalizePoll(pollResp)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (exc: Exception) {
                         NormalizedCommandStatus(
                             status = "processing",
@@ -244,6 +273,8 @@ class RemoteControlEngine(
                 executedAtIso = executedAtIso,
                 pollHistory = pollHistory
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (exc: Exception) {
             RemoteControlResult(
                 ok = false,
@@ -295,7 +326,7 @@ class RemoteControlEngine(
                 gricSecret = gricSecret.trim(),
                 lynkcoAppsecret = lynkcoAppsecret
             )
-            val polled = normalizeCommandStatus(pollResp)
+            val polled = normalizePoll(pollResp)
             val cmdOk = polled.status == "success" || polled.status == "processing"
             val msg = when (polled.status) {
                 "success" -> polled.message.ifEmpty { "指令执行成功" }
@@ -318,6 +349,17 @@ class RemoteControlEngine(
                         message = SecretMasker.redact(polled.message).take(140)
                     )
                 )
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exc: java.io.IOException) {
+            RemoteControlResult(
+                ok = true,
+                sessionId = cleanedSid,
+                commandStatus = "processing",
+                message = "回执查询暂时不可用，可稍后刷新",
+                vin = carVin,
+                executedAtIso = checkedAtIso
             )
         } catch (exc: Exception) {
             RemoteControlResult(
@@ -1190,22 +1232,39 @@ class RemoteControlEngine(
             }
         }
 
+        internal fun dispatchReference(resp: GricApiResponse): String =
+            extractSessionId(resp.dataElement as? JsonObject)
+                .ifBlank { extractSessionId(resp.json) }
+                .ifBlank { extractSessionId(resp.dataElement) }
+
+        internal fun isBusyRejection(resp: GricApiResponse): Boolean {
+            if (resp.isOk() || dispatchReference(resp).isNotEmpty()) return false
+            return resp.codeStr.equals("1000B081", ignoreCase = true) ||
+                resp.message.contains("已有指令在执行") ||
+                resp.message.contains("command in progress", ignoreCase = true)
+        }
+
         fun isSyncDispatchRejection(resp: GricApiResponse?): Boolean {
-            if (resp == null || resp.isOk()) return false
-            val data = resp.dataElement
-            if (data is JsonObject) {
-                val hasId = listOf("sessionId", "eventId", "commandId", "taskId").any { k ->
-                    val s = (data[k] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                    s.isNotEmpty()
-                }
-                if (hasId) return false
-            } else if (data is JsonPrimitive && data.isString && data.content.trim().isNotEmpty()) {
-                return false
-            }
+            if (resp == null || resp.isOk() || dispatchReference(resp).isNotEmpty() || isBusyRejection(resp)) return false
             val codeUp = resp.codeStr.uppercase(Locale.US)
-            return codeUp in setOf("1000N001", "00A01", "400", "404", "500") ||
+            if (codeUp == "500") return resp.message.contains("unsupported", ignoreCase = true) ||
+                resp.message.contains("not supported", ignoreCase = true) || resp.message.contains("不支持")
+            return codeUp in setOf("1000N001", "00A01", "400", "404") ||
                 codeUp.startsWith("1051P") ||
                 codeUp.startsWith("1000P")
+        }
+
+        // Query errors cannot establish whether a previously accepted command failed.
+        // Keep its ID so the next refresh can query the same command.
+        private fun normalizePoll(resp: GricApiResponse): NormalizedCommandStatus {
+            val result = normalizeCommandStatus(resp)
+            fun transient(code: Int?) = code == 408 || code == 429 || code != null && code in 500..599
+            if (result.status == "unknown" ||
+                !resp.isOk() && (transient(resp.httpStatus) || transient(resp.codeStr.toIntOrNull()))
+            ) {
+                return NormalizedCommandStatus("processing", result.rawStatus, "本次未查到回执，可稍后刷新")
+            }
+            return result
         }
 
         fun normalizeCommandStatus(resp: GricApiResponse?): NormalizedCommandStatus {

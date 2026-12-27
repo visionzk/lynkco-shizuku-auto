@@ -208,6 +208,7 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val configMutex = Mutex()
+    private val healthChargeMutex = Mutex()
     private val manualRefreshBurstLimiter = ManualRefreshBurstLimiter()
     private val autoOtaCheckTriggered = AtomicBoolean(false)
     private val autoVehicleRefreshTriggered = AtomicBoolean(false)
@@ -981,6 +982,9 @@ class MainViewModel(
     fun refreshControlSection(page: Int) {
         if (_state.value.controlInfoRefreshing) return
         if (page <= 1) {
+            if (page == 1 && !_state.value.bookingChargeSaving && !_state.value.healthChargeBusy) {
+                _state.update { it.copy(bookingChargeMessage = "", healthChargeMessage = "") }
+            }
             refreshVehicleSnapshot(forceRefresh = true, fastOnly = page == 0)
             return
         }
@@ -1348,12 +1352,17 @@ class MainViewModel(
         if (action in setOf("lock_doors", "unlock_doors", "find_car_flash", "find_car_horn_flash")) {
             _state.update { it.copy(carFlashSeq = it.carFlashSeq + 1) }
         }
-        val health = action == "health_charge_start" || action == "health_charge_stop"
-        if (health && _state.value.healthChargeBusy) return
+        val healthTarget = healthChargeTarget(action)
+        if (healthTarget != null && _state.value.healthChargeBusy) return
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = container.configStore.load()
-            if (health && cfg.connectionMode != ConnectionMode.CLOUD_LINKED) {
-                executeHealthCharge(action, params)
+            if (healthTarget != null && cfg.connectionMode != ConnectionMode.CLOUD_LINKED) {
+                if (!healthChargeMutex.tryLock()) return@launch
+                try {
+                    executeHealthCharge(action, params, healthTarget)
+                } finally {
+                    healthChargeMutex.unlock()
+                }
                 return@launch
             }
             if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
@@ -1459,16 +1468,15 @@ class MainViewModel(
         }
     }
 
-    private suspend fun executeHealthCharge(action: String, params: Map<String, Any?>) {
-        if (_state.value.healthChargeBusy) return
-        val target = action == "health_charge_start"
+    private suspend fun executeHealthCharge(action: String, params: Map<String, Any?>, target: Boolean) {
         _state.update { it.copy(healthChargeBusy = true, healthChargeMessage = "正在下发健康充电指令…") }
         fun receipt(text: String) {
             _state.update { it.copy(healthChargeMessage = text) }
             setBanner(text)
         }
         try {
-            val result = container.remoteControlController.executeAction(action, params)
+            val control = container.remoteControlController
+            var result = control.executeAction(action, params)
             if (!result.ok) {
                 receipt(result.message.ifBlank { "原车拒绝了健康充电指令" })
                 return
@@ -1477,15 +1485,35 @@ class MainViewModel(
             _state.update { it.copy(healthChargeMessage = "指令已受理，正在核对原车开关…") }
             var latest: VehicleChargingStatus? = null
             for (attempt in 0..2) {
-                if (attempt > 0) delay(attempt * 1_500L)
-                val snap = container.vehicleController.refreshFastStatus(ChargeReadMode.HEALTH)
-                if (!snap.ok) break
-                val vin = snap.gricVehicleDetail?.vin.orEmpty()
-                if (vin.isNotBlank() && result.vin.isNotBlank() && !vin.equals(result.vin, true)) break
-                latest = snap.gricVehicleStatus?.charging
-                if (latest?.healthChargingActive == target) break
+                if (attempt > 0) {
+                    delay(attempt * 1_500L)
+                    // Query the same receipt, never reissue an accepted command.
+                    if (result.commandStatus == "processing" && result.sessionId.isNotBlank()) {
+                        if (control.uiState.value.pendingSessionId != result.sessionId) {
+                        _state.update { it.copy(healthChargeMessage = "") }
+                        return
+                    }
+                        result = control.pollPendingStatus(result.sessionId)
+                        if (!result.ok) {
+                            receipt(result.message.ifBlank { "健康充电指令未完成" })
+                            return
+                        }
+                    }
+                }
+                if (latest?.healthChargingActive != target) {
+                    val snap = container.vehicleController.refreshFastStatus(ChargeReadMode.HEALTH)
+                    if (snap.ok) {
+                        val vin = snap.gricVehicleDetail?.vin.orEmpty()
+                        if (result.vin.isNotBlank() && !vin.equals(result.vin, true)) {
+                            _state.update { it.copy(healthChargeMessage = "") }
+                            return
+                        }
+                        latest = snap.gricVehicleStatus?.charging
+                    }
+                }
+                if (latest?.healthChargingActive == target && result.commandStatus != "processing") break
             }
-            receipt(healthChargeReceipt(target, latest))
+            receipt(healthChargeReceipt(target, latest, result.commandStatus))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
@@ -1652,7 +1680,19 @@ class MainViewModel(
                 return@launch
             }
             val res = container.remoteControlController.pollPendingStatus(sessionId)
-            setBanner(res.message.ifBlank { "状态更新：${res.commandStatus}" })
+            val target = healthChargeTarget(res.action)
+            if (target != null) {
+                val snap = if (res.ok) container.vehicleController.refreshFastStatus(ChargeReadMode.HEALTH) else null
+                if (container.remoteControlController.uiState.value.lastResult?.sessionId != res.sessionId) return@launch
+                val charging = snap?.takeIf { it.ok && res.vin.equals(it.gricVehicleDetail?.vin, true) }
+                    ?.gricVehicleStatus?.charging
+                val message = if (res.ok) healthChargeReceipt(target, charging, res.commandStatus)
+                    else res.message.ifBlank { "健康充电指令未确认" }
+                _state.update { it.copy(healthChargeMessage = message) }
+                setBanner(message)
+            } else {
+                setBanner(res.message.ifBlank { "状态更新：${res.commandStatus}" })
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package io.github.lkyauto.lynkco.ui
 
 import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
+import io.github.lkyauto.lynkco.protocol.normalizeClockTime
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -30,9 +31,42 @@ internal fun nextSeatLevel(current: Int, longPress: Boolean): Int =
         (current.coerceIn(0, 3) + 1) % 4
     }
 
-internal fun healthChargeReceipt(target: Boolean, status: VehicleChargingStatus?): String = when {
+internal fun chargeReservationLabel(charging: VehicleChargingStatus?): String {
+    val activePhase = charging?.isScheduledCharging == true || charging?.chargePhaseCode == "scheduled"
+    val enabled = charging?.bookingEnabled
+    val start = normalizeClockTime(charging?.scheduledStart)
+    val end = normalizeClockTime(charging?.scheduledEnd)
+    val window = if (start != null && end != null && start != end) {
+        "$start–" + (if (start > end) "次日 " else "") + end
+    } else null
+    return when {
+        enabled == false && activePhase -> "车况显示预约中，预约开关与时段待核对"
+        enabled == false -> "原车预约已关闭"
+        window != null && (enabled == true || activePhase) ->
+            "原车预约已开启 · " + (if (charging?.bookingRepeat == false) "单次 " else "每日 ") + window
+        enabled == true -> "原车预约已开启，时段暂未返回"
+        activePhase -> "车况显示预约中，时段暂未返回"
+        window != null -> "原车时段 · $window，开关待确认"
+        else -> "尚未读到原车预约时段"
+    }
+}
+
+internal fun healthChargeTarget(action: String?): Boolean? = when (action) {
+    "health_charge_start" -> true
+    "health_charge_stop" -> false
+    else -> null
+}
+
+internal fun healthChargeReceipt(
+    target: Boolean,
+    status: VehicleChargingStatus?,
+    commandStatus: String = ""
+): String = when {
     status?.healthChargingActive == target -> if (target) "原车确认健康充电已开启" else "原车确认健康充电已关闭"
     status?.healthChargingSupported == false -> "车辆返回不支持健康充电，指令未确认"
+    commandStatus == "processing" -> "健康充电指令仍在处理，请刷新回执，无需重复下发"
+    status?.healthChargingActive == null && commandStatus == "success" ->
+        (if (target) "开启" else "关闭") + "指令已执行，车辆未返回开关状态"
     status?.healthChargingActive == null -> "车辆未返回健康充电开关，请稍后下拉刷新或在领克 App 核对"
     target -> "指令已受理，原车回读仍为关闭，请稍后刷新核对"
     else -> "指令已受理，原车回读仍为开启，请稍后刷新核对"

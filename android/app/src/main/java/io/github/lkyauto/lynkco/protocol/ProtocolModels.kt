@@ -313,7 +313,10 @@ data class VehicleChargingStatus(
     val bookingEnabled: Boolean? = null,
     val bookingGroupId: Int? = null,
     val bookingPriorityToSoc: Boolean? = null,
-    val bookingRepeat: Boolean? = null
+    val bookingRepeat: Boolean? = null,
+    val bookingSource: String = "",
+    // Only normalized times and flags. Never store a raw vehicle response in UI diagnostics.
+    val chargeReadbackSummary: String = ""
 )
 
 @Serializable

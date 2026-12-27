@@ -126,7 +126,7 @@ object GricStatusParser {
         val dischargeConnStatus = firstStr(ev, "disChargeConnectStatus")
         val bookChargeSts = firstStr(ev, "bookChargeSts")
         val rawIsPlugged = firstBool(ev, "isPluggedIn")
-        val chargeSources = listOfNotNull(ev, firstObject(vs, "charging"), add, vs, data).distinct()
+        val chargeSources = chargingObjects(data)
         val healthChargingActive = chargeSources.firstNotNullOfOrNull { healthActive(it) }
         val healthChargingSupported = chargeSources.firstNotNullOfOrNull { healthSupported(it) }
 
@@ -327,6 +327,7 @@ object GricStatusParser {
                 chargeSts = chargeSts,
                 healthChargingActive = healthChargingActive,
                 healthChargingSupported = healthChargingSupported,
+                bookingEnabled = bookChargeSts.chargeSwitch()?.takeIf { it },
                 powerKw = powerKw,
                 timeToFullMin = timeToFullMin
             ),
@@ -898,11 +899,43 @@ object GricStatusParser {
         return if (iv in 1..100) iv else null
     }
 
+    private fun chargingObjects(vararg inputs: JsonElement?): List<JsonObject> = buildList {
+        fun visit(value: JsonElement?, depth: Int) {
+            if (depth > 6 || size >= 80) return
+            when (value) {
+                is JsonObject -> {
+                    add(value)
+                    for (key in CHARGE_CONTAINERS) visit(value[key], depth + 1)
+                }
+                is JsonArray -> value.take(12).forEach { visit(it, depth + 1) }
+                else -> Unit
+            }
+        }
+        inputs.forEach { visit(it, 0) }
+    }
+
+    private val CHARGE_CONTAINERS = listOf(
+        "data", "vehicleStatus", "additionalVehicleStatus", "electricVehicleStatus", "basicVehicleStatus",
+        "bigdataVehicleStatus", "batteryStatus", "charging", "chargeStatus", "chargingStatus",
+        "qrvsStatus", "chargingPlan", "chargingPlanInfo", "bookingDetailSetting", "settings",
+        "cycleChargingPlan", "timerDataList", "once", "singleChargingPlan", "healthCharging"
+    )
+
+    private fun healthFlag(source: JsonObject, vararg keys: String): Boolean? =
+        keys.firstNotNullOfOrNull { key ->
+            val raw = source[key]
+            val value = (if (raw is JsonObject) raw["value"] else raw) as? JsonPrimitive
+            value?.contentOrNull?.trim()?.lowercase()?.removePrefix("health_charging_").chargeSwitch()
+        }
+
     private fun healthActive(source: JsonObject) =
-        firstBool(source, "healthChargingActive", "isHealthChargeOpen", "healthChargeActive", "isHealthChargingOpen")
+        healthFlag(source, "healthChargingActive", "isHealthChargeOpen", "healthChargeActive",
+            "isHealthChargingOpen", "health_charging_active", "healthChargeOpen")
+            ?: (source["healthCharging"] as? JsonObject)?.let { healthFlag(it, "active", "open") }
 
     private fun healthSupported(source: JsonObject) =
-        firstBool(source, "healthChargingSupported", "healthChargeSupported", "isHealthChargingEnabled")
+        healthFlag(source, "healthChargingSupported", "healthChargeSupported",
+            "isHealthChargingEnabled", "health_charging_supported")
 
     fun extractBookingWindow(rawData: JsonElement?): Pair<String, String>? {
         val slot = ChargeBookings.parse(rawData)?.primary ?: return null
@@ -916,7 +949,9 @@ object GricStatusParser {
         bookingChargeData: JsonElement? = null,
         latestSocData: JsonElement? = null,
         chargingPlanData: JsonElement? = null,
-        oncePlanData: JsonElement? = null
+        oncePlanData: JsonElement? = null,
+        preferOnce: Boolean = false,
+        timerPlanData: JsonElement? = null
     ): VehicleGricStatus {
         var chg = status.charging
         val qrObj = (qrvsData as? JsonObject)?.let { (it["data"] as? JsonObject) ?: it }
@@ -965,38 +1000,58 @@ object GricStatusParser {
                 chg = chg.copy(targetSoc = target)
             }
         }
-        val sources = listOfNotNull(qrObj, latestSocData as? JsonObject, bookingChargeData as? JsonObject)
-            .flatMap { root ->
-                val obj = root["data"] as? JsonObject ?: root
-                listOfNotNull(obj, firstObject(obj, "electricVehicleStatus"), firstObject(obj, "bookingDetailSetting"))
-            }
+        val sources = chargingObjects(qrObj, timerPlanData, chargingPlanData, bookingChargeData, oncePlanData, latestSocData)
+        val reportedHealth = (listOfNotNull(chg.healthChargingActive) + sources.mapNotNull { healthActive(it) }).distinct()
+        val health = reportedHealth.singleOrNull()
+        val v2 = ChargeBookings.parse(bookingChargeData)
+        val daily = ChargeBookings.dailyPlan(ChargeBookings.parsePlan(chargingPlanData), ChargeBookings.parsePlan(timerPlanData))
+        val once = ChargeBookings.parsePlan(oncePlanData, repeat = false)
+        val choices = if (preferOnce) listOf("单次" to once, "多时段" to v2, "每日" to daily)
+            else listOf("多时段" to v2, "每日" to daily, "单次" to once)
+        // A disabled placeholder in getBookingCharge must not mask an enabled daily timer.
+        val selected = choices.firstOrNull { it.second?.activeWindow == true }
+            ?: choices.firstOrNull { it.second?.active == true }
+            ?: choices.firstOrNull { it.second?.primary != null }
+        val booking = selected?.second
+        val slot = booking?.primary
+        val scheduled = chg.isScheduledCharging == true || chg.chargePhaseCode == "scheduled" ||
+            chg.bookingEnabled == true
+        val conflict = scheduled && slot?.enabled == false
+        val showWindow = slot != null && !conflict
+        val summary = buildList {
+            if (scheduled) add("车况显示预约中")
+            add("多时段 · " + (v2?.summary() ?: "未读到时段"))
+            add("每日 · " + (daily?.summary() ?: "未读到时段"))
+            if (once != null) add("单次 · " + once.summary())
+            add("健康充电 · " + when {
+                reportedHealth.size > 1 -> "不同接口回读不一致"
+                health == true -> "开启"
+                health == false -> "关闭"
+                else -> "未上报"
+            })
+        }.joinToString("\n")
         chg = chg.copy(
-            healthChargingActive = chg.healthChargingActive ?: sources.firstNotNullOfOrNull { healthActive(it) },
-            healthChargingSupported = chg.healthChargingSupported ?: sources.firstNotNullOfOrNull { healthSupported(it) }
+            healthChargingActive = health,
+            healthChargingSupported = chg.healthChargingSupported ?: sources.firstNotNullOfOrNull { healthSupported(it) },
+            bookingEnabled = when {
+                slot?.enabled == true -> true
+                conflict -> chg.bookingEnabled
+                else -> slot?.enabled ?: chg.bookingEnabled
+            },
+            bookingGroupId = slot?.id.takeIf { booking === v2 },
+            bookingPriorityToSoc = booking?.priority,
+            bookingRepeat = booking?.repeat,
+            bookingSource = selected?.first.orEmpty().takeIf { showWindow }.orEmpty(),
+            scheduledStart = if (showWindow) slot?.start.orEmpty() else chg.scheduledStart,
+            scheduledEnd = if (showWindow) slot?.end.orEmpty() else chg.scheduledEnd,
+            chargeReadbackSummary = summary
         )
-        val daily = ChargeBookings.parse(bookingChargeData)
-        val once = ChargeBookings.parse(oncePlanData, repeat = false)
-        val legacy = ChargeBookings.parse(chargingPlanData)
-        val choices = listOfNotNull(daily, once, legacy)
-        val booking = choices.firstOrNull { it.primary?.enabled == true }
-            ?: choices.firstOrNull { it.primary != null } ?: daily
-        if (booking != null) {
-            val slot = booking.primary
+        if (slot?.enabled == true && chg.isCharging != true && chg.chargePhaseCode in setOf("plugged_idle", "scheduled")) {
             chg = chg.copy(
-                bookingEnabled = if (slot == null) false else slot.enabled,
-                bookingGroupId = slot?.id,
-                bookingPriorityToSoc = booking.priority,
-                bookingRepeat = booking.repeat,
-                scheduledStart = slot?.start.orEmpty(),
-                scheduledEnd = slot?.end.orEmpty()
+                isScheduledCharging = true,
+                chargePhaseCode = "scheduled",
+                chargeStatusLabel = "预约充电中"
             )
-            if (slot?.enabled == true && chg.isCharging != true && chg.chargePhaseCode in setOf("plugged_idle", "scheduled")) {
-                chg = chg.copy(
-                    isScheduledCharging = true,
-                    chargePhaseCode = "scheduled",
-                    chargeStatusLabel = "预约充电中"
-                )
-            }
         }
         return status.copy(charging = chg)
     }

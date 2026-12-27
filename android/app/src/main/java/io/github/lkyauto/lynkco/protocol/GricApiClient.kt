@@ -490,6 +490,7 @@ class GricApiClient(
                             callFlex(EP_GRIC_JOURNAL_LOG_ON_OFF, preferredMethod = "POST", body = "{}", fallbackQuery = "")
                         },
                         "gric_charge_latest_soc" to { callFlex(EP_GRIC_CHARGE_LATEST_SOC) },
+                        "gric_charge_qrvs" to { callFlex(EP_GRIC_VEHICLE_STATUS_QRVS) },
                         "gric_charge_latest_discharge_soc" to { callFlex(EP_GRIC_CHARGE_LATEST_DISCHARGE_SOC) },
                         "gric_charge_plan_new" to {
                             callFlex(EP_GRIC_CHARGE_PLAN_NEW, query = "bizType=1", fallbackBody = """{"bizType":1}""")
@@ -632,12 +633,22 @@ class GricApiClient(
             }
 
             val enrichedStatus = if (includeExtended && vehicleStatus != null) {
+                val timerPlan = if (ChargeBookings.needsTimerRead(
+                        ChargeBookings.parse(extResults["gric_charge_booking"]),
+                        ChargeBookings.parsePlan(extResults["gric_charge_plan_new"])
+                    )
+                ) safeExt("gric_charge_timer_plan") {
+                    val type = ChargeBookings.TIMER_TYPE
+                    callFlex(EP_GRIC_CHARGE_PLAN_NEW, query = "bizType=$type", fallbackBody = """{"bizType":$type}""")
+                } else null
                 GricStatusParser.enrichChargingStatusWithMeta(
                     status = vehicleStatus,
+                    qrvsData = extResults["gric_charge_qrvs"],
                     bookingChargeData = extResults["gric_charge_booking"],
                     latestSocData = extResults["gric_charge_latest_soc"],
                     chargingPlanData = extResults["gric_charge_plan_new"],
-                    oncePlanData = extResults["gric_charge_once_plan"]
+                    oncePlanData = extResults["gric_charge_once_plan"],
+                    timerPlanData = timerPlan
                 )
             } else {
                 vehicleStatus
@@ -998,90 +1009,55 @@ class GricApiClient(
             }
             epStatuses["gric_vehicle_status"] = EndpointCallStatus(ok = true, ms = ms)
             var parsed = GricStatusParser.parseGricVehicleStatus(statusResp.json)
-            var bookingEl: JsonElement? = null
-            var socEl: JsonElement? = null
-            var qrvsEl: JsonElement? = null
-            val legacyDaily = chargeReadMode == ChargeReadMode.DAILY_V1
+            val chargeMeta = linkedMapOf<String, JsonElement>()
             val once = chargeReadMode == ChargeReadMode.ONCE_V1
             if (includeChargingMeta || parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true) {
+                suspend fun readMeta(path: String, type: Int = 1): JsonElement? = readChargeResult {
+                    val daily = path == EP_GRIC_CHARGE_PLAN_NEW
+                    requestReadFlexibleWithReauth(
+                        path = path, preferredMethod = "GET", targetBaseUrl = vBase,
+                        query = if (daily) "bizType=$type" else "",
+                        fallbackBody = if (daily) """{"bizType":$type}""" else "{}",
+                        gricSecret = cleanedSecret, lynkcoAppsecret = lynkcoAppsecret,
+                        deviceId = devId, vehicle = chosen, initialJwt = jwt
+                    )
+                }?.takeIf { it.isOk() }?.dataElement
+
+                // A disabled multi-window group cannot rule out a separate active
+                // daily timer. Read both for the same vehicle before choosing.
                 coroutineScope {
-                    val bookingDef = async {
-                        runCatching {
-                            val r = requestReadFlexibleWithReauth(
-                                path = when {
-                                    legacyDaily -> EP_GRIC_CHARGE_PLAN_NEW
-                                    once -> EP_GRIC_CHARGE_ONCE_PLAN
-                                    else -> EP_GRIC_CHARGE_BOOKING
-                                },
-                                query = if (legacyDaily) "bizType=1" else "",
-                                fallbackBody = if (legacyDaily) """{"bizType":1}""" else "{}",
-                                preferredMethod = "GET",
-                                targetBaseUrl = vBase,
-                                gricSecret = cleanedSecret,
-                                lynkcoAppsecret = lynkcoAppsecret,
-                                deviceId = devId,
-                                vehicle = chosen,
-                                initialJwt = jwt
-                            )
-                            if (r.isOk()) r.dataElement else null
-                        }.getOrNull()
-                    }
-                    val socDef = async {
-                        runCatching {
-                            val r = requestReadFlexibleWithReauth(
-                                path = EP_GRIC_CHARGE_LATEST_SOC,
-                                preferredMethod = "GET",
-                                targetBaseUrl = vBase,
-                                gricSecret = cleanedSecret,
-                                lynkcoAppsecret = lynkcoAppsecret,
-                                deviceId = devId,
-                                vehicle = chosen,
-                                initialJwt = jwt
-                            )
-                            if (r.isOk()) r.dataElement else null
-                        }.getOrNull()
-                    }
-                    val qrvsDef = if (chargeReadMode == ChargeReadMode.HEALTH ||
-                        parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true
-                    ) {
-                        async {
-                            runCatching {
-                                val r = requestReadFlexibleWithReauth(
-                                    path = EP_GRIC_VEHICLE_STATUS_QRVS,
-                                    preferredMethod = "GET",
-                                    targetBaseUrl = vBase,
-                                    gricSecret = cleanedSecret,
-                                    lynkcoAppsecret = lynkcoAppsecret,
-                                    deviceId = devId,
-                                    vehicle = chosen,
-                                    initialJwt = jwt
-                                )
-                                if (r.isOk()) r.dataElement else null
-                            }.getOrNull()
+                    val tasks = buildMap {
+                        put("booking_charge", async { readMeta(EP_GRIC_CHARGE_BOOKING) })
+                        put("charging_plan", async { readMeta(EP_GRIC_CHARGE_PLAN_NEW) })
+                        put("latest_soc", async { readMeta(EP_GRIC_CHARGE_LATEST_SOC) })
+                        if (once || chargeReadMode == ChargeReadMode.HEALTH || parsed.charging.isScheduledCharging == true) {
+                            put("once_charging_plan", async { readMeta(EP_GRIC_CHARGE_ONCE_PLAN) })
                         }
-                    } else null
-                    bookingEl = bookingDef.await()
-                    socEl = socDef.await()
-                    qrvsEl = qrvsDef?.await()
+                        if (chargeReadMode == ChargeReadMode.HEALTH || parsed.charging.healthChargingActive == null ||
+                            parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true
+                        ) put("qrvs", async { readMeta(EP_GRIC_VEHICLE_STATUS_QRVS) })
+                    }
+                    for ((key, task) in tasks) chargeMeta[key] = task.await() ?: JsonNull
                 }
+                val checkTimer = chargeReadMode == ChargeReadMode.DAILY_V1 || chargeReadMode == ChargeReadMode.HEALTH ||
+                    parsed.charging.isScheduledCharging == true || parsed.charging.bookingEnabled == true
+                val timerPlan = if (checkTimer && ChargeBookings.needsTimerRead(
+                        ChargeBookings.parse(chargeMeta["booking_charge"]),
+                        ChargeBookings.parsePlan(chargeMeta["charging_plan"])
+                    )
+                ) readMeta(EP_GRIC_CHARGE_PLAN_NEW, ChargeBookings.TIMER_TYPE) else null
                 parsed = GricStatusParser.enrichChargingStatusWithMeta(
                     status = parsed,
-                    qrvsData = qrvsEl,
-                    bookingChargeData = bookingEl.takeUnless { legacyDaily || once },
-                    chargingPlanData = bookingEl.takeIf { legacyDaily },
-                    oncePlanData = bookingEl.takeIf { once },
-                    latestSocData = socEl
+                    timerPlanData = timerPlan,
+                    qrvsData = chargeMeta.remove("qrvs"),
+                    bookingChargeData = chargeMeta["booking_charge"],
+                    chargingPlanData = chargeMeta["charging_plan"],
+                    oncePlanData = chargeMeta["once_charging_plan"],
+                    latestSocData = chargeMeta["latest_soc"],
+                    preferOnce = once
                 )
             }
-            val chgExt = buildJsonObject {
-                val key = when {
-                    legacyDaily -> "charging_plan"
-                    once -> "once_charging_plan"
-                    else -> "booking_charge"
-                }
-                bookingEl?.let { put(key, it) }
-                socEl?.let { put("latest_soc", it) }
-            }
+            val chgExt = JsonObject(chargeMeta)
             GricSnapshotData(
                 ok = true,
                 status = "ok",
@@ -1179,7 +1155,8 @@ class GricApiClient(
         gricSecret: String,
         lynkcoAppsecret: String = "",
         vehicle: GricVehicleSummary? = null,
-        config: BookingChargeConfig
+        config: BookingChargeConfig,
+        beforeDispatch: (() -> Unit)? = null
     ): BookingChargeResult {
         val cleanedSecret = gricSecret.trim()
         require(cleanedSecret.isNotEmpty()) { "未配置 GRIC_SECRET（gricSecret）" }
@@ -1193,17 +1170,18 @@ class GricApiClient(
             val (chosen, devId, jwt) = resolveVehicleAndJwt(cleanedSecret, lynkcoAppsecret, vehicle)
                 ?: return BookingChargeResult(message = "未查询到绑定车辆")
             val vBase = resolveVehicleBaseUrl(chosen)
-            suspend fun read(path: String): GricApiResponse = requestReadFlexibleWithReauth(
+            suspend fun read(path: String, type: Int = 1): GricApiResponse = requestReadFlexibleWithReauth(
                 path = path, targetBaseUrl = vBase,
-                query = if (path == EP_GRIC_CHARGE_PLAN_NEW) "bizType=1" else "",
-                fallbackBody = if (path == EP_GRIC_CHARGE_PLAN_NEW) """{"bizType":1}""" else "{}",
+                query = if (path == EP_GRIC_CHARGE_PLAN_NEW) "bizType=$type" else "",
+                fallbackBody = if (path == EP_GRIC_CHARGE_PLAN_NEW) """{"bizType":$type}""" else "{}",
                 gricSecret = cleanedSecret, lynkcoAppsecret = lynkcoAppsecret,
                 deviceId = devId, vehicle = chosen, initialJwt = jwt
             )
             suspend fun send(path: String, body: String): GricApiResponse = sendGricWithReauth(
                 method = "POST", path = path, targetBaseUrl = vBase, body = body,
                 gricSecret = cleanedSecret, lynkcoAppsecret = lynkcoAppsecret,
-                deviceId = devId, vehicle = chosen, initialJwt = jwt, allow405NonJson = true
+                deviceId = devId, vehicle = chosen, initialJwt = jwt, allow405NonJson = true,
+                beforeDispatch = beforeDispatch
             )
 
             // v2 represents recurring windows. A one-off request must not silently become daily.
@@ -1212,18 +1190,36 @@ class GricApiClient(
                 return BookingChargeResult(message = "读取原车预约失败，未修改。" + formatRespError(current))
             }
             val previous = ChargeBookings.parse(current?.dataElement)
-            if (current?.isOk() == true && previous == null && (current.dataElement as? JsonObject)?.isNotEmpty() == true) {
+            // Pick one write API from actual timers before sending anything. A v2
+            // success envelope with all groups disabled doesn't mean v1 is disabled.
+            suspend fun readDaily(type: Int): ChargeBookings? = readChargeResult {
+                read(EP_GRIC_CHARGE_PLAN_NEW, type)
+            }?.takeIf { it.isOk() }?.let { ChargeBookings.parsePlan(it.dataElement) }
+            val standard = if (request.repeat && previous?.activeWindow != true) readDaily(1) else null
+            val timer = if (request.repeat && ChargeBookings.needsTimerRead(previous, standard)) {
+                readDaily(ChargeBookings.TIMER_TYPE)
+            } else null
+            val daily = ChargeBookings.dailyPlan(standard, timer)
+            val dailyType = if (timer != null && daily === timer) ChargeBookings.TIMER_TYPE else 1
+            val useDaily = daily?.primary?.hasWindow == true &&
+                (daily.active || previous?.primary == null && daily.primary.enabled == false)
+            if (!useDaily && current?.isOk() == true && previous == null &&
+                (current.dataElement as? JsonObject)?.isNotEmpty() == true
+            ) {
                 return BookingChargeResult(message = "无法识别原车预约分组，已保留原设置，请下拉刷新后再试")
+            }
+            if (useDaily && daily.slots.count { it.enabled == true } > 1) {
+                return BookingChargeResult(message = "原车存在多个每日计划，无法确认要修改哪一组，未下发")
             }
             val bookings = previous ?: ChargeBookings(emptyList(), null)
             val group = bookings.targetId(request.groupId)
             var version = "v2"
-            var response = if (current?.isOk() == true) {
+            var response = if (!useDaily && current?.isOk() == true) {
                 send(EP_GRIC_CHARGE_SET_BOOKING_V2, bookings.v2Payload(request))
             } else null
             if (response == null || (!response.isOk() && canUseAlternatePlanApi(response))) {
                 version = "v1"
-                response = send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request))
+                response = send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request, daily?.primary))
             }
             if (!response.isOk()) {
                 return BookingChargeResult(
@@ -1231,7 +1227,7 @@ class GricApiClient(
                     message = formatRespError(response).ifEmpty { "预约充电设置失败" }
                 )
             }
-            val sid = RemoteControlEngine.extractSessionId(response.dataElement)
+            val sid = RemoteControlEngine.dispatchReference(response)
             val accepted = BookingChargeResult(
                 ok = true, protocolVersion = version, sessionId = sid,
                 commandStatus = if (sid.isBlank()) "submitted" else "processing",
@@ -1260,12 +1256,14 @@ class GricApiClient(
                     val reason = SecretMasker.redact(result.message.ifBlank { "原车未执行预约充电指令" }).take(120)
                     return accepted.copy(ok = false, commandStatus = "failed", message = reason)
                 }
-                val check = readChargeResult { read(checkEndpoint) } ?: break
+                val check = readChargeResult { read(checkEndpoint, dailyType) } ?: break
                 if (!check.isOk()) break
-                val actual = ChargeBookings.parse(check.dataElement, request.repeat) ?: continue
+                val actual = (if (version == "v2") ChargeBookings.parse(check.dataElement)
+                    else ChargeBookings.parsePlan(check.dataElement, request.repeat)) ?: continue
                 last = actual
                 val slot = if (version == "v2") actual.forGroup(group) else actual.primary
-                val off = !request.enabled && actual.slots.isEmpty()
+                val off = !request.enabled && version == "v2" && previous?.active == true &&
+                    actual.slots.isEmpty() && (check.dataElement as? JsonObject)?.get("settings") is JsonArray
                 if (off || (slot?.matches(request) == true &&
                         (version != "v2" || actual.priority == null || actual.priority == request.priorityToSoc))) {
                     val time = if (request.enabled) "$start–$end" else "已关闭"
@@ -1275,7 +1273,9 @@ class GricApiClient(
             val actual = if (version == "v2") last?.forGroup(group) else last?.primary
             if (last == null) accepted else accepted.copy(
                 ok = false, commandStatus = "unconfirmed",
-                message = "预约尚未生效，原车回读为${actual?.describe() ?: "未查到该时段"}。请稍后下拉刷新核对"
+                message = if (actual?.enabled == true && actual.hasWindow) {
+                    "尚未确认更改，当前回读时段为${actual.describe()}。请稍后下拉刷新"
+                } else "已受理，尚未回读到匹配的预约时段。请下拉刷新核对"
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1294,10 +1294,7 @@ class GricApiClient(
         }
 
     private fun canUseAlternatePlanApi(resp: GricApiResponse): Boolean {
-        if (resp.isOk() || RemoteControlEngine.extractSessionId(resp.dataElement).isNotEmpty()) return false
-        if (resp.codeStr == "500") {
-            return resp.message.contains("unsupported", ignoreCase = true) || resp.message.contains("不支持")
-        }
+        if (resp.isOk() || RemoteControlEngine.dispatchReference(resp).isNotEmpty()) return false
         return resp.codeStr == "405" || RemoteControlEngine.isSyncDispatchRejection(resp)
     }
 
@@ -1403,7 +1400,8 @@ class GricApiClient(
         endpointPath: String,
         payload: JsonObject,
         gricSecret: String,
-        lynkcoAppsecret: String = ""
+        lynkcoAppsecret: String = "",
+        beforeDispatch: (() -> Unit)? = null
     ): GricApiResponse {
         val cleanedSecret = gricSecret.trim()
         require(cleanedSecret.isNotEmpty()) { "未配置 GRIC_SECRET（gricSecret）" }
@@ -1419,7 +1417,8 @@ class GricApiClient(
             lynkcoAppsecret = lynkcoAppsecret,
             deviceId = devId,
             vehicle = vehicle,
-            initialJwt = jwt
+            initialJwt = jwt,
+            beforeDispatch = beforeDispatch
         )
     }
 
@@ -1623,10 +1622,13 @@ class GricApiClient(
         lynkcoAppsecret: String,
         deviceId: String,
         vehicle: GricVehicleSummary?,
-        initialJwt: String
+        initialJwt: String,
+        beforeDispatch: (() -> Unit)? = null
     ): GricApiResponse {
         var activeJwt = initialJwt
         for (attempt in 0..1) {
+            // Refreshing credentials may outlive a scheduled command's window.
+            beforeDispatch?.invoke()
             try {
                 return sendGricRaw(
                     method = method,

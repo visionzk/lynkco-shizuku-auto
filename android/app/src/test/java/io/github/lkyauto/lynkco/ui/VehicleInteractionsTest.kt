@@ -50,6 +50,27 @@ class VehicleInteractionsTest {
         assertTrue(healthChargeReceipt(true, off.copy(healthChargingSupported = false)).contains("不支持"))
     }
 
+    @Test fun pendingReceiptDoesNotSayOffOrReissueWhileVehicleIsWorking() {
+        val unknown = VehicleChargingStatus(healthChargingSupported = true)
+        assertTrue(healthChargeReceipt(true, unknown, "processing").contains("刷新回执"))
+        assertTrue(healthChargeReceipt(false, unknown, "success").contains("关闭指令已执行"))
+        assertFalse(healthChargeReceipt(true, unknown, "success").contains("已开启"))
+        assertTrue(healthChargeReceipt(true, unknown.copy(healthChargingActive = true), "processing").contains("已开启"))
+    }
+
+    @Test fun reservationSeparatesMissingDisabledAndScheduledAcrossMidnight() {
+        val scheduled = VehicleChargingStatus(isScheduledCharging = true, chargePhaseCode = "scheduled")
+        assertFalse(chargeReservationLabel(null).contains("关闭"))
+        assertFalse(chargeReservationLabel(scheduled.copy(bookingEnabled = false)).contains("关闭"))
+        assertTrue(chargeReservationLabel(scheduled).contains("时段暂未返回"))
+        assertTrue(chargeReservationLabel(VehicleChargingStatus(bookingEnabled = false)).contains("已关闭"))
+        val daily = scheduled.copy(bookingEnabled = true, bookingRepeat = true, scheduledStart = "21:00", scheduledEnd = "08:00")
+        assertEquals("原车预约已开启 · 每日 21:00–次日 08:00", chargeReservationLabel(daily))
+        assertEquals("原车预约已开启 · 单次 08:00–09:00", chargeReservationLabel(
+            daily.copy(bookingRepeat = false, scheduledStart = "08:00", scheduledEnd = "09:00")))
+        assertFalse(chargeReservationLabel(scheduled.copy(bookingEnabled = true, scheduledStart = "invalid")).contains("invalid"))
+    }
+
     @Test fun validTrackIsVisibleBeforeAnyTilesLoad() {
         val route = projectTrack(listOf(
             DrivingTrackPoint(0.0, 0.0), DrivingTrackPoint(null, 0.0),

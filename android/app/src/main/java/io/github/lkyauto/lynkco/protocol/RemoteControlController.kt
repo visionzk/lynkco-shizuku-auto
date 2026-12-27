@@ -80,6 +80,7 @@ class RemoteControlController(
 
     private val execMutex = Mutex()
     private val planMutex = Mutex()
+    private val pollMutex = Mutex()
     private var countdownJob: Job? = null
 
     @Volatile
@@ -290,6 +291,18 @@ class RemoteControlController(
         params: Map<String, Any?> = emptyMap(),
         pinCode: String = ""
     ): RemoteControlResult = execMutex.withLock {
+        try {
+            executeActionLocked(action, params, pinCode)
+        } finally {
+            if (_uiState.value.isExecuting) _uiState.update { it.copy(isExecuting = false, statusMessage = "") }
+        }
+    }
+
+    private suspend fun executeActionLocked(
+        action: String,
+        params: Map<String, Any?>,
+        pinCode: String
+    ): RemoteControlResult {
         val cleanedPin = pinCode.trim()
         if (cleanedPin.isNotEmpty()) {
             SecretMasker.register(cleanedPin)
@@ -312,7 +325,7 @@ class RemoteControlController(
             _uiState.update {
                 it.copy(
                     isExecuting = false,
-                    lastResult = res,
+                    lastResult = if (it.pendingSessionId.isNotBlank()) it.lastResult else res,
                     errorMessage = safeMsg,
                     cooldownRemainingSec = computeCooldownRemainingSec()
                 )
@@ -370,8 +383,11 @@ class RemoteControlController(
             pollResult = true,
             pollAttempts = 5,
             pollIntervalMs = 800L,
-            allowBusyRetry = if (action == "health_charge_start" || action == "health_charge_stop") {
-                { stillAllowed(config, selectedVehicle) }
+            dispatchPolicy = if (action == "health_charge_start" || action == "health_charge_stop") {
+                ControlDispatchPolicy(busyRetries = 1, retryDelayMs = 1_500L, stopReason = {
+                    if (stillAllowed(config, selectedVehicle) && stateStore.load().deviceId == state.deviceId) null
+                    else "车控权限、账号或车辆已变化，停止下发"
+                })
             } else null
         )
 
@@ -422,7 +438,15 @@ class RemoteControlController(
         return safeResult
     }
 
-    suspend fun pollPendingStatus(sessionId: String): RemoteControlResult {
+    suspend fun pollPendingStatus(sessionId: String): RemoteControlResult = pollMutex.withLock {
+        try {
+            pollStatusLocked(sessionId)
+        } finally {
+            if (_uiState.value.isPolling) _uiState.update { it.copy(isPolling = false) }
+        }
+    }
+
+    private suspend fun pollStatusLocked(sessionId: String): RemoteControlResult {
         val cleanedSid = sessionId.trim()
         require(cleanedSid.isNotEmpty()) { "sessionId 不能为空" }
         val config = configStore.load()
@@ -449,17 +473,39 @@ class RemoteControlController(
             return res
         }
 
+        val before = _uiState.value
+        val original = before.lastResult?.takeIf { it.sessionId == cleanedSid }
+        if (before.pendingSessionId.isNotBlank() && before.pendingSessionId != cleanedSid) {
+            return RemoteControlResult(message = "当前指令已变化，停止查询上次指令", commandStatus = "failed")
+        }
+        val session = stateStore.load()
+        if (session.loggedOut || session.authInvalid) {
+            return RemoteControlResult(message = "领克登录态已失效，请先重新登录", commandStatus = "failed")
+        }
+        val selectedVehicle = currentCachedVehicle(vehicleCacheStore.load())
+        if (original != null && original.vin.isNotBlank() && !original.vin.equals(selectedVehicle?.vin, true)) {
+            return RemoteControlResult(message = "当前车辆已变化，停止查询上次指令", commandStatus = "failed")
+        }
+
         _uiState.update { it.copy(isPolling = true, errorMessage = "") }
-        val cache = vehicleCacheStore.load()
-        val selectedVehicle = currentCachedVehicle(cache)
-        val polled = remoteControlEngine.pollStatus(
+        val reply = remoteControlEngine.pollStatus(
             gricSecret = config.gricSecret,
             sessionId = cleanedSid,
             lynkcoAppsecret = config.lynkcoAppsecret,
             vehicle = selectedVehicle
         )
+        val polled = if (original == null) reply else reply.copy(
+            action = original.action,
+            actionLabel = original.actionLabel,
+            serviceId = original.serviceId,
+            executedAtIso = original.executedAtIso,
+            pollHistory = (original.pollHistory + reply.pollHistory).takeLast(12)
+        )
         val stillPending = polled.commandStatus == "processing"
         _uiState.update { cur ->
+            if (cur.lastResult != before.lastResult || cur.pendingSessionId != before.pendingSessionId) {
+                return@update cur.copy(isPolling = false)
+            }
             cur.copy(
                 isPolling = false,
                 lastResult = polled,
@@ -473,9 +519,10 @@ class RemoteControlController(
 
     suspend fun saveDeparturePlan(rawPlan: DeparturePlanConfig): DeparturePlanSaveResult = planMutex.withLock {
         try {
-            savePlanLocked(rawPlan)
+            // Serialize the native write and its immediate comfort sequence with manual commands.
+            execMutex.withLock { savePlanLocked(rawPlan) }
         } finally {
-            _uiState.update { it.copy(isSavingPlan = false) }
+            _uiState.update { it.copy(isSavingPlan = false, isRunningPlan = false) }
         }
     }
 
@@ -648,7 +695,7 @@ class RemoteControlController(
             val now = ZonedDateTime.ofInstant(clock.instant(), localDateZone)
             if (DepartureTiming.due(plan, now) != null) {
                 // Use the same serialized execution and persisted occurrence claim as the receiver.
-                val result = executePlanActions(scheduled = true)
+                val result = executePlanActions(scheduled = true, nativeJustSynced = nativeSynced)
                 plan = configStore.load().departurePlan
                 summaryMsg = "已保存，当前在预调时段内 · ${result.summary}"
                 saveOk = saveOk && result.ok
@@ -682,16 +729,24 @@ class RemoteControlController(
     internal suspend fun runDeparturePlanActions(
         scheduled: Boolean,
         ignoreManualCooldownForSequence: Boolean = true,
-        interActionDelayMs: Long = 1_500L
+        interActionDelayMs: Long = 2_000L
     ): DepartureRunResult = planMutex.withLock {
-        executePlanActions(scheduled, ignoreManualCooldownForSequence, interActionDelayMs)
+        try {
+            execMutex.withLock {
+                executePlanActions(scheduled, ignoreManualCooldownForSequence, interActionDelayMs)
+            }
+        } finally {
+            _uiState.update { it.copy(isRunningPlan = false) }
+        }
     }
 
+    // The caller holds both planMutex and execMutex, always in that order.
     private suspend fun executePlanActions(
         scheduled: Boolean,
         ignoreManualCooldownForSequence: Boolean = true,
-        interActionDelayMs: Long = 1_500L
-    ): DepartureRunResult = execMutex.withLock {
+        interActionDelayMs: Long = 2_000L,
+        nativeJustSynced: Boolean = false
+    ): DepartureRunResult {
         val nowIsoStr = nowIso()
         val nowLocal = ZonedDateTime.ofInstant(clock.instant(), localDateZone)
 
@@ -770,38 +825,62 @@ class RemoteControlController(
         val results = mutableListOf<RemoteControlResult>()
         var okCount = 0
         var failCount = 0
+        var preferredService = ""
+
+        fun stopReason(waitMs: Long): String? {
+            val now = ZonedDateTime.ofInstant(clock.instant(), localDateZone)
+            if (scheduled && window?.contains(now) != true) return "已离开准备时段，停止下发"
+            if (scheduled && waitMs > 0L && window?.contains(now.plusNanos(waitMs * 1_000_000L)) != true) {
+                return "车辆仍忙，重试将超过出发时间，已停止"
+            }
+            val live = stateStore.load()
+            if (!stillAllowed(initialConfig, selectedVehicle) || live.deviceId != initialState.deviceId ||
+                configStore.load().departurePlan != plan
+            ) return "车控权限、账号、车辆或计划已变化，停止下发"
+            return null
+        }
+
+        // A successful native plan submission may still occupy the vehicle's command queue.
+        // A phone-only alarm does not need this wait. Do not delay beyond the departure.
+        if (nativeJustSynced && interActionDelayMs > 0L && stopReason(interActionDelayMs) == null) {
+            _uiState.update { it.copy(statusMessage = "原车计划已同步，等待车辆处理后启动本机准备…") }
+            sleepFn(interActionDelayMs)
+        }
         for ((idx, item) in actions.withIndex()) {
             if (idx > 0 && interActionDelayMs > 0L) sleepFn(interActionDelayMs)
-            val liveConfig = configStore.load()
-            val outsideWindow = scheduled &&
-                window?.contains(ZonedDateTime.ofInstant(clock.instant(), localDateZone)) != true
-            if (outsideWindow || !stillAllowed(initialConfig, selectedVehicle) ||
-                (scheduled && liveConfig.departurePlan != plan)
-            ) {
+            val stopped = stopReason(0L)
+            if (stopped != null) {
                 failCount++
                 results.add(RemoteControlResult(
                     ok = false, action = item.action, actionLabel = item.label, commandStatus = "failed",
-                    message = if (outsideWindow) "已到出发时间，停止后续动作" else "车控权限、账号或计划已变化，停止后续动作",
-                    executedAtIso = nowIso()
+                    message = stopped, executedAtIso = nowIso()
                 ))
                 break
             }
 
-            val cfg = liveConfig
+            _uiState.update { it.copy(statusMessage = "正在准备 · ${item.label}") }
             val res = remoteControlEngine.execute(
-                gricSecret = cfg.gricSecret,
+                gricSecret = initialConfig.gricSecret,
                 action = item.action,
                 params = item.params,
-                lynkcoAppsecret = cfg.lynkcoAppsecret,
+                lynkcoAppsecret = initialConfig.lynkcoAppsecret,
                 vehicle = selectedVehicle,
                 pollResult = true,
-                pollAttempts = 3,
-                pollIntervalMs = 800L,
-                allowBusyRetry = {
-                    stillAllowed(initialConfig, selectedVehicle) && configStore.load().departurePlan == plan &&
-                        (!scheduled || window?.contains(ZonedDateTime.ofInstant(clock.instant(), localDateZone)) == true)
-                }
+                pollAttempts = 4,
+                pollIntervalMs = 1_500L,
+                dispatchPolicy = ControlDispatchPolicy(
+                    busyRetries = DEPARTURE_BUSY_RETRIES,
+                    retryDelayMs = DEPARTURE_BUSY_DELAY_MS,
+                    stopReason = ::stopReason,
+                    preferredServiceId = preferredService,
+                    onWait = { attempt ->
+                        _uiState.update { it.copy(
+                            statusMessage = "车辆正忙，${DEPARTURE_BUSY_DELAY_MS / 1000} 秒后重试${item.label}（$attempt/$DEPARTURE_BUSY_RETRIES）"
+                        ) }
+                    }
+                )
             )
+            if (res.ok && res.serviceId.isNotBlank()) preferredService = res.serviceId
             val tagged = res.copy(actionLabel = item.label)
             results.add(tagged)
             if (tagged.ok) okCount += 1 else failCount += 1
@@ -933,13 +1012,20 @@ class RemoteControlController(
             gricSecret = config.gricSecret,
             lynkcoAppsecret = config.lynkcoAppsecret,
             vehicle = selectedVehicle,
-            config = bookingConfig
+            config = bookingConfig,
+            beforeDispatch = {
+                check(stillAllowed(config, selectedVehicle) && stateStore.load().deviceId == state.deviceId) {
+                    "车控权限、账号或车辆已变化，预约未下发"
+                }
+            }
         )
         lastNormalControlAtMs = clock.instant().toEpochMilli()
         return res
     }
 
     companion object {
+        private const val DEPARTURE_BUSY_RETRIES = 4
+        private const val DEPARTURE_BUSY_DELAY_MS = 3_000L
         const val RISKY_COOLDOWN_MS = 3_000L
         const val NORMAL_COOLDOWN_MS = 1_000L
         const val MANUAL_COOLDOWN_MS = RISKY_COOLDOWN_MS
