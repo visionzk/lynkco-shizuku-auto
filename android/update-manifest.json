@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 12,
-  "versionName": "2.0.2",
+  "versionCode": 13,
+  "versionName": "2.0.3",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-27T16:44:17Z",
-  "releaseNotes": "Android 2.0.2｜改进预约出行、充电反馈和车控手势\n\n• 修复直连模式下预约出行未按时触发的问题。保存计划时若已进入提前开启时段，会立即尝试执行。请允许本机使用“闹钟和提醒”。\n• 改进预约充电的时间与开关回读，以及健康充电的状态确认和失败提示。\n• 调整风险确认弹窗，支持车控左右切换、下拉刷新、车辆改名和主副驾座椅加热通风长按开关。\n• 服务页新增领克账号登录入口，改进行程与车机页面刷新及 GPS 轨迹地图显示。\n\n车型与车端支持可能不同，首次使用定时功能请留意执行记录和车辆实际状态。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.2-arm64.apk",
-  "sha256": "e0bebd6b38063a9c369e43e2b6565df531341281985a3746ebb4f25bded801f2",
-  "bytes": 20133418,
+  "publishedAtIso": "2026-12-27T17:28:55Z",
+  "releaseNotes": "Android 2.0.3｜改进预约充电、健康充电与预约出行\n\n• 预约充电会核对每日计划和多时段设置，分开展示原车读数和编辑中的时间。车况提示预约中、但未返回有效时段时，不再直接显示已关闭。\n• 健康充电会继续查询已受理指令的回执。未读到开关时显示状态未知，可明确选择开启或关闭。\n• 预约出行在原车同步后给车辆留出处理时间。车辆明确返回忙且未发放指令编号时，在准备时段内有限重试，并显示进度和上次执行时间。\n\n升级后可在“车控 → 充电管理”下拉刷新，展开“查看充电回读”。不同车型的回传信息可能不同，请结合车辆或领克端显示核对。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.3-arm64.apk",
+  "sha256": "6da844a930071b25ac03210707537a704016eaa3deec4bdf11f47d2aa177078a",
+  "bytes": 20166186,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.2/lynkco-shizuku-auto-v2.0.2-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.3/lynkco-shizuku-auto-v2.0.3-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.2/lynkco-shizuku-auto-v2.0.2-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.3/lynkco-shizuku-auto-v2.0.3-arm64.apk"
     }
   ]
 }
