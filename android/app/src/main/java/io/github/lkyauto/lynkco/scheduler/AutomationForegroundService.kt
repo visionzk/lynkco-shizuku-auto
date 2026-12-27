@@ -30,6 +30,8 @@ data class KeepAliveStatus(
 internal object ServiceLifecyclePolicy {
     enum class CommandMode {
         RUN_WORKFLOW,
+        RUN_COUPON,
+        RUN_DEPARTURE,
         ENTER_KEEP_ALIVE,
         STOP_IMMEDIATELY
     }
@@ -37,17 +39,28 @@ internal object ServiceLifecyclePolicy {
     fun resolveCommandMode(
         action: String?,
         keepAliveEnabled: Boolean,
-        activeJobCount: Int
+        activeJobCount: Int,
+        isCloudLinked: Boolean = false
     ): CommandMode {
-        if (action == AutomationForegroundService.ACTION_RUN_DAILY) {
-            return CommandMode.RUN_WORKFLOW
+        if (isCloudLinked) {
+            return CommandMode.STOP_IMMEDIATELY
         }
-        return if (keepAliveEnabled || activeJobCount > 0) {
-            CommandMode.ENTER_KEEP_ALIVE
-        } else {
-            CommandMode.STOP_IMMEDIATELY
+        return when (action) {
+            AutomationForegroundService.ACTION_RUN_DAILY -> CommandMode.RUN_WORKFLOW
+            AutomationForegroundService.ACTION_RUN_COUPON -> CommandMode.RUN_COUPON
+            AutomationForegroundService.ACTION_RUN_DEPARTURE -> CommandMode.RUN_DEPARTURE
+            else -> if (keepAliveEnabled || activeJobCount > 0) {
+                CommandMode.ENTER_KEEP_ALIVE
+            } else {
+                CommandMode.STOP_IMMEDIATELY
+            }
         }
     }
+
+    fun isTaskCommand(mode: CommandMode): Boolean =
+        mode == CommandMode.RUN_WORKFLOW ||
+            mode == CommandMode.RUN_COUPON ||
+            mode == CommandMode.RUN_DEPARTURE
 
     fun shouldStopAfterWorkflowFinished(
         remainingActiveJobs: Int,
@@ -82,6 +95,12 @@ object AutomationServiceHooks {
     var runWorkflow: (suspend (Context, WorkflowRunOptions, (String) -> Unit) -> RunRecord?)? = null
 
     @Volatile
+    var runCouponScan: (suspend (Context) -> Unit)? = null
+
+    @Volatile
+    var runDeparturePlan: (suspend (Context) -> Unit)? = null
+
+    @Volatile
     var onAlarmStartedReschedule: ((Context) -> Unit)? = null
 
     @Volatile
@@ -92,6 +111,9 @@ object AutomationServiceHooks {
 
     @Volatile
     var getKeepAliveStatus: ((Context) -> KeepAliveStatus)? = null
+
+    @Volatile
+    var isCloudLinkedMode: ((Context) -> Boolean)? = null
 }
 
 class AutomationForegroundService : Service() {
@@ -106,17 +128,28 @@ class AutomationForegroundService : Service() {
         latestStartId.set(startId)
         ensureChannels()
 
+        val cloudLinked = runCatching {
+            AutomationServiceHooks.isCloudLinkedMode?.invoke(applicationContext) ?: false
+        }.getOrDefault(false)
         val keepAlive = queryKeepAliveStatus()
         val mode = ServiceLifecyclePolicy.resolveCommandMode(
             action = intent?.action,
             keepAliveEnabled = keepAlive.enabled,
-            activeJobCount = activeJobs.get()
+            activeJobCount = activeJobs.get(),
+            isCloudLinked = cloudLinked
         )
 
-        val initialNotification = if (mode == ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW || activeJobs.get() > 0) {
-            buildForegroundNotification("准备执行领克每日任务...")
-        } else {
-            buildKeepAliveNotification(keepAlive.scheduleSummary)
+        val initialNotification = when {
+            mode == ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW ->
+                buildForegroundNotification("准备执行领克每日任务...")
+            mode == ServiceLifecyclePolicy.CommandMode.RUN_COUPON ->
+                buildForegroundNotification("准备执行售后服务券巡检...", title = "领克售后券巡检中")
+            mode == ServiceLifecyclePolicy.CommandMode.RUN_DEPARTURE ->
+                buildForegroundNotification("准备执行预约出行车控...", title = "领克预约出行执行中")
+            activeJobs.get() > 0 ->
+                buildForegroundNotification("准备执行领克每日任务...")
+            else ->
+                buildKeepAliveNotification(keepAlive.scheduleSummary)
         }
         startForegroundCompat(initialNotification)
 
@@ -131,7 +164,9 @@ class AutomationForegroundService : Service() {
                 isKeepAliveActive = keepAlive.enabled
                 return ServiceLifecyclePolicy.startStickyMode(keepAlive.enabled)
             }
-            ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW -> {
+            ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW,
+            ServiceLifecyclePolicy.CommandMode.RUN_COUPON,
+            ServiceLifecyclePolicy.CommandMode.RUN_DEPARTURE -> {
                 isKeepAliveActive = keepAlive.enabled
             }
         }
@@ -141,33 +176,49 @@ class AutomationForegroundService : Service() {
         val forceRun = intent?.getBooleanExtra(EXTRA_FORCE_RUN, false) ?: false
         val signOnly = intent?.getBooleanExtra(EXTRA_SIGN_ONLY, false) ?: false
 
-        val options = WorkflowRunOptions(
-            forceRun = forceRun,
-            signOnlyOverride = signOnly,
-            sendNotifications = true,
-            triggeredByAlarm = triggeredByAlarm,
-            isRetryRun = isRetry
-        )
-
         activeJobs.incrementAndGet()
         isWorkflowActive = true
         serviceScope.launch {
             val wakeLock = acquireGuardedWakeLock()
             try {
-                if (triggeredByAlarm && !isRetry) {
-                    runCatching { AutomationServiceHooks.onAlarmStartedReschedule?.invoke(applicationContext) }
-                }
-                val runner = AutomationServiceHooks.runWorkflow
-                val record = runner?.invoke(applicationContext, options) { stage ->
-                    updateNotification("当前阶段：$stage")
-                }
-                if (record != null && record.status == "failed" && triggeredByAlarm && !isRetry) {
-                    val nonRetryable = ServiceLifecyclePolicy.isNonRetryableError(record.error)
-                    if (!nonRetryable) {
-                        runCatching {
-                            AutomationServiceHooks.onTransientFailureRetry?.invoke(applicationContext, options, record)
+                when (mode) {
+                    ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW -> {
+                        val options = WorkflowRunOptions(
+                            forceRun = forceRun,
+                            signOnlyOverride = signOnly,
+                            sendNotifications = true,
+                            triggeredByAlarm = triggeredByAlarm,
+                            isRetryRun = isRetry
+                        )
+                        if (triggeredByAlarm && !isRetry) {
+                            runCatching { AutomationServiceHooks.onAlarmStartedReschedule?.invoke(applicationContext) }
+                        }
+                        val runner = AutomationServiceHooks.runWorkflow
+                        val record = runner?.invoke(applicationContext, options) { stage ->
+                            updateNotification("当前阶段：$stage")
+                        }
+                        if (record != null && record.status == "failed" && triggeredByAlarm && !isRetry) {
+                            val nonRetryable = ServiceLifecyclePolicy.isNonRetryableError(record.error)
+                            if (!nonRetryable) {
+                                runCatching {
+                                    AutomationServiceHooks.onTransientFailureRetry?.invoke(applicationContext, options, record)
+                                }
+                            }
                         }
                     }
+                    ServiceLifecyclePolicy.CommandMode.RUN_COUPON -> {
+                        updateNotification("正在巡检售后服务券...", title = "领克售后券巡检中")
+                        runCatching {
+                            AutomationServiceHooks.runCouponScan?.invoke(applicationContext)
+                        }
+                    }
+                    ServiceLifecyclePolicy.CommandMode.RUN_DEPARTURE -> {
+                        updateNotification("正在执行预约出行准备...", title = "领克预约出行执行中")
+                        runCatching {
+                            AutomationServiceHooks.runDeparturePlan?.invoke(applicationContext)
+                        }
+                    }
+                    else -> Unit
                 }
             } finally {
                 runCatching {
@@ -192,8 +243,11 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        val cloudLinked = runCatching {
+            AutomationServiceHooks.isCloudLinkedMode?.invoke(applicationContext) ?: false
+        }.getOrDefault(false)
         val keepAlive = queryKeepAliveStatus()
-        if (keepAlive.enabled) {
+        if (!cloudLinked && keepAlive.enabled) {
             runCatching { AutomationServiceHooks.onAlarmStartedReschedule?.invoke(applicationContext) }
         }
         super.onTaskRemoved(rootIntent)
@@ -242,10 +296,13 @@ class AutomationForegroundService : Service() {
         )
     }
 
-    private fun buildForegroundNotification(text: String): Notification =
+    private fun buildForegroundNotification(
+        text: String,
+        title: String = "领克自动签到运行中"
+    ): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("领克自动签到运行中")
+            .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(launchMainPendingIntent())
             .setOngoing(true)
@@ -264,9 +321,9 @@ class AutomationForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
 
-    private fun updateNotification(text: String) {
+    private fun updateNotification(text: String, title: String = "领克自动签到运行中") {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        nm.notify(NOTIFICATION_ID, buildForegroundNotification(text))
+        nm.notify(NOTIFICATION_ID, buildForegroundNotification(text, title = title))
     }
 
     private fun ensureChannels() {
@@ -296,6 +353,8 @@ class AutomationForegroundService : Service() {
 
     companion object {
         const val ACTION_RUN_DAILY = "io.github.lkyauto.lynkco.action.RUN_DAILY"
+        const val ACTION_RUN_COUPON = "io.github.lkyauto.lynkco.action.RUN_COUPON"
+        const val ACTION_RUN_DEPARTURE = "io.github.lkyauto.lynkco.action.RUN_DEPARTURE"
         const val ACTION_SYNC_KEEP_ALIVE = "io.github.lkyauto.lynkco.action.SYNC_KEEP_ALIVE"
         const val EXTRA_TRIGGERED_BY_ALARM = "extra_triggered_by_alarm"
         const val EXTRA_IS_RETRY = "extra_is_retry"
@@ -314,6 +373,14 @@ class AutomationForegroundService : Service() {
         @Volatile
         var isWorkflowActive: Boolean = false
             private set
+
+        fun stopImmediately(context: Context) {
+            val appCtx = context.applicationContext
+            isKeepAliveActive = false
+            runCatching {
+                appCtx.stopService(Intent(appCtx, AutomationForegroundService::class.java))
+            }
+        }
 
         fun syncKeepAlive(context: Context, enabled: Boolean): Boolean {
             val appCtx = context.applicationContext

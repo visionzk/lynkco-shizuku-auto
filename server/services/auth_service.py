@@ -202,9 +202,7 @@ class AuthService:
             )
 
     def is_invite_required(self, *, conn: sqlite3.Connection | None = None) -> bool:
-        """`public` 模式强制要求邀请码；`self_hosted` 读取系统设置或回退配置默认值。"""
-        if self.config.run_mode == "public":
-            return True
+        """读取系统设置中的邀请码开关；未配置时回退到启动配置默认值（public 默认开启、self_hosted 默认关闭）。"""
         raw = self.db.get_setting("require_invite_code", "", conn=conn)
         if not raw:
             return bool(self.config.require_invite_code)

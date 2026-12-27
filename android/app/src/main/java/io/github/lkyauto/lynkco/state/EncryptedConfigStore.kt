@@ -12,12 +12,37 @@ class EncryptedConfigStore(
         ignoreUnknownKeys = true
         encodeDefaults = true
         prettyPrint = true
+        coerceInputValues = true
     }
+
+    @Volatile
+    private var cachedConfig: AppConfig? = null
+
+    @Volatile
+    private var cachedExists: Boolean = false
+
+    @Volatile
+    private var cachedLastMod: Long = 0L
+
+    @Volatile
+    private var cachedLength: Long = 0L
 
     @Synchronized
     fun load(): AppConfig {
-        if (!file.exists() || file.length() == 0L) {
-            return AppConfig()
+        val exists = file.exists()
+        val lastMod = if (exists) file.lastModified() else 0L
+        val length = if (exists) file.length() else 0L
+        val hit = cachedConfig
+        if (hit != null && exists == cachedExists && lastMod == cachedLastMod && length == cachedLength) {
+            return hit
+        }
+        if (!exists || length == 0L) {
+            val empty = AppConfig()
+            cachedConfig = empty
+            cachedExists = exists
+            cachedLastMod = lastMod
+            cachedLength = length
+            return empty
         }
         val stored = runCatching {
             json.decodeFromString<AppConfig>(file.readText(Charsets.UTF_8))
@@ -34,9 +59,19 @@ class EncryptedConfigStore(
             protocolNativeAppCode = decryptField(stored.protocolNativeAppCode),
             protocolLoginAppCode = decryptField(stored.protocolLoginAppCode),
             protocolManualRefreshToken = decryptField(stored.protocolManualRefreshToken),
-            protocolManualToken = decryptField(stored.protocolManualToken)
+            protocolManualToken = decryptField(stored.protocolManualToken),
+            gricSecret = decryptField(stored.gricSecret),
+            lynkcoAppsecret = decryptField(stored.lynkcoAppsecret),
+            gricExtractGithubPat = decryptField(stored.gricExtractGithubPat),
+            cloudDeviceToken = decryptField(stored.cloudDeviceToken),
+            cloudVaultToken = decryptField(stored.cloudVaultToken),
+            emailPassword = decryptField(stored.emailPassword)
         )
         registerSecrets(decrypted)
+        cachedConfig = decrypted
+        cachedExists = true
+        cachedLastMod = lastMod
+        cachedLength = length
         return decrypted
     }
 
@@ -53,10 +88,20 @@ class EncryptedConfigStore(
             protocolNativeAppCode = encryptField(config.protocolNativeAppCode),
             protocolLoginAppCode = encryptField(config.protocolLoginAppCode),
             protocolManualRefreshToken = encryptField(config.protocolManualRefreshToken),
-            protocolManualToken = encryptField(config.protocolManualToken)
+            protocolManualToken = encryptField(config.protocolManualToken),
+            gricSecret = encryptField(config.gricSecret),
+            lynkcoAppsecret = encryptField(config.lynkcoAppsecret),
+            gricExtractGithubPat = encryptField(config.gricExtractGithubPat),
+            cloudDeviceToken = encryptField(config.cloudDeviceToken),
+            cloudVaultToken = encryptField(config.cloudVaultToken),
+            emailPassword = encryptField(config.emailPassword)
         )
         val encoded = json.encodeToString(encrypted)
         atomicWriteText(file, encoded)
+        cachedConfig = config
+        cachedExists = true
+        cachedLastMod = file.lastModified()
+        cachedLength = file.length()
     }
 
     @Synchronized
@@ -79,7 +124,13 @@ class EncryptedConfigStore(
                 config.protocolNativeAppCode,
                 config.protocolLoginAppCode,
                 config.protocolManualRefreshToken,
-                config.protocolManualToken
+                config.protocolManualToken,
+                config.gricSecret,
+                config.lynkcoAppsecret,
+                config.gricExtractGithubPat,
+                config.cloudDeviceToken,
+                config.cloudVaultToken,
+                config.emailPassword
             )
         )
     }

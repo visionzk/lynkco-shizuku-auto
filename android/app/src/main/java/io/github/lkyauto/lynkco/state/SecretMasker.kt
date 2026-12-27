@@ -11,10 +11,10 @@ object SecretMasker {
     private val BARK_URL_REGEX = Regex("""(https?://[^/\s]*day\.app/)([^/\s?]+)""")
     private val QUERY_SECRET_REGEX = Regex("""(?i)([?&](?:access_token|key|token|secret)=)([^&\s]+)""")
     private val HOOK_PATH_REGEX = Regex("""(/hook/)([^/\s?]+)""")
-    private val BEARER_REGEX = Regex("""\bbearer[0-9A-Za-z._-]{6,}""", RegexOption.IGNORE_CASE)
+    private val BEARER_REGEX = Regex("""(\bbearer\s*)[0-9A-Za-z._-]{6,}""", RegexOption.IGNORE_CASE)
     private val APPCODE_REGEX = Regex("""\bAPPCODE\s+[0-9A-Za-z._-]{6,}""", RegexOption.IGNORE_CASE)
     private val KV_SECRET_REGEX = Regex(
-        """(?<![A-Za-z0-9_])(["']?(?:token|accessToken|access_token|refreshToken|refresh_token|cepToken|svcToken|svcsid|appSecret|app_secret|nativeAppSecret|native_app_secret|nativeAppCode|loginAppCode|passToken|pass_token|captchaOutput|captcha_output|x-ca-signature|password)["']?\s*[:=]\s*["']?)([^"',\s{}\[\]]+)""",
+        """(?<![A-Za-z0-9_])(["']?(?:token|accessToken|access_token|refreshToken|refresh_token|cepToken|svcToken|svcsid|appSecret|app_secret|nativeAppSecret|native_app_secret|nativeAppCode|loginAppCode|passToken|pass_token|captchaOutput|captcha_output|x-ca-signature|password|authorization|gricSecret|gric_secret|lynkcoAppsecret|lynkco_appsecret|gricJwt|gric_jwt|accessCode|access_code|pinCode|pin_code|githubPat|github_pat|x-signature|x-vehicle-identifier|cloudDeviceToken|cloud_device_token|cloudVaultToken|cloud_vault_token|emailPassword|email_password|x-cloudcheck-vault)["']?\s*[:=]\s*["']?)([^"',\s{}\[\]]+)""",
         RegexOption.IGNORE_CASE
     )
     private val SAFE_LITERAL_VALUES = setOf("***", "null", "true", "false", "None", "True", "False")
@@ -29,7 +29,10 @@ object SecretMasker {
         if (trimmed.length >= 4 && !SCHEME_ONLY_REGEX.matches(trimmed)) {
             target.add(trimmed)
             if (trimmed.lowercase().startsWith("bearer") && trimmed.length > 12) {
-                target.add(trimmed.substring(6))
+                val stripped = trimmed.substring(6).trimStart()
+                if (stripped.length >= 4) {
+                    target.add(stripped)
+                }
             }
         }
     }
@@ -79,7 +82,7 @@ object SecretMasker {
         out = BARK_URL_REGEX.replace(out, "$1***")
         out = QUERY_SECRET_REGEX.replace(out, "$1***")
         out = HOOK_PATH_REGEX.replace(out, "$1***")
-        out = BEARER_REGEX.replace(out, "bearer***")
+        out = BEARER_REGEX.replace(out, "$1***")
         out = APPCODE_REGEX.replace(out, "APPCODE ***")
         out = KV_SECRET_REGEX.replace(out) { m ->
             val prefix = m.groupValues[1]

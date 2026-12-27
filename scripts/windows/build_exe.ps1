@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.1.16",
-    [string]$TagName = "win-v1.1.16",
+    [string]$Version = "2.0.0",
+    [string]$TagName = "win-v2.0.0",
     [string]$VenvPath = ".venv-winbuild",
     [string]$PipIndexUrl = "",
     [switch]$SkipSmokeTest,
@@ -77,6 +77,8 @@ try {
         "--add-data", "deploy/windows/cloudcheck_tray.png;deploy/windows",
         "--add-data", "deploy/windows/cloudcheck.ico;deploy/windows",
         "--collect-submodules", "cryptography",
+        "--collect-submodules", "webauthn",
+        "--collect-submodules", "cbor2",
         "--collect-all", "webview",
         "--collect-all", "pythonnet",
         "--collect-all", "clr_loader",
@@ -88,6 +90,10 @@ try {
         "--hidden-import", "uvicorn.protocols.http.h11_impl",
         "--hidden-import", "uvicorn.lifespan.on",
         "--hidden-import", "pystray._win32",
+        "--hidden-import", "server.qr_svg",
+        "--hidden-import", "server.services.mobile_link",
+        "--hidden-import", "server.services.mobile_pair",
+        "--hidden-import", "server.services.webauthn_service",
         "--hidden-import", "src.lynkco.vehicle",
         "--hidden-import", "src.lynkco.gric_seal",
         "--hidden-import", "server.services.gric_extract",

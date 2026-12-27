@@ -1,14 +1,18 @@
 package io.github.lkyauto.lynkco.protocol
 
+import io.github.lkyauto.lynkco.state.ALLOWED_COUPON_INTERVAL_HOURS
 import io.github.lkyauto.lynkco.state.AppConfig
 import io.github.lkyauto.lynkco.state.BarkMethod
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 import java.time.OffsetDateTime
 
 data class ProtocolImportOutcome(
@@ -18,7 +22,11 @@ data class ProtocolImportOutcome(
 )
 
 object ProtocolConfigImporter {
+    const val MAX_IMPORT_BYTES = 32 * 1024
+    const val MAX_EXPORT_BYTES = 16 * 1024
+
     private val json = Json { ignoreUnknownKeys = true }
+    private val prettyJson = Json { prettyPrint = true }
 
     fun importJson(
         rawJson: String,
@@ -29,6 +37,9 @@ object ProtocolConfigImporter {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) {
             throw IllegalArgumentException("导入内容为空，请先复制签名密钥或迁移 JSON")
+        }
+        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_BYTES) {
+            throw IllegalArgumentException("导入内容超过安全上限（最大 32 KB）")
         }
         val rootElement: JsonElement = runCatching { json.parseToJsonElement(trimmed) }
             .getOrElse { throw IllegalArgumentException("导入内容不是合法 JSON：${it.message}") }
@@ -79,6 +90,18 @@ object ProtocolConfigImporter {
             labels += "loginAppCode"
         }
 
+        val gricSecret = pickString("gricSecret", "GEELY_GRIC_SECRET", bundledKey = "gricSecret")
+        if (gricSecret.isNotEmpty()) {
+            nextCfg = nextCfg.copy(gricSecret = gricSecret)
+            labels += "gricSecret"
+        }
+
+        val lynkcoAppsecret = pickString("lynkcoAppsecret", "GEELY_LYNKCO_APPSECRET", bundledKey = "lynkcoAppsecret")
+        if (lynkcoAppsecret.isNotEmpty()) {
+            nextCfg = nextCfg.copy(lynkcoAppsecret = lynkcoAppsecret)
+            labels += "lynkcoAppsecret"
+        }
+
         val deviceId = pickString("deviceId", "LYNKCO_DEVICE_ID")
         if (deviceId.isNotEmpty()) {
             nextCfg = nextCfg.copy(protocolManualDeviceId = deviceId)
@@ -100,7 +123,8 @@ object ProtocolConfigImporter {
                 source = "import",
                 updatedAtIso = nowIso,
                 authInvalid = false,
-                authInvalidReason = ""
+                authInvalidReason = "",
+                loggedOut = false
             )
             labels += "RefreshToken"
         }
@@ -115,7 +139,8 @@ object ProtocolConfigImporter {
                     source = "import",
                     updatedAtIso = nowIso,
                     authInvalid = false,
-                    authInvalidReason = ""
+                    authInvalidReason = "",
+                    loggedOut = false
                 )
             }
             labels += "静态 Token"
@@ -127,8 +152,20 @@ object ProtocolConfigImporter {
         }
 
         parseInt(root["energyDelaySec"])?.let { sec ->
-            nextCfg = nextCfg.copy(protocolEnergyDelaySec = sec.coerceIn(0, 30))
+            nextCfg = nextCfg.copy(protocolEnergyDelaySec = sec.coerceIn(0, 300))
             labels += "积分复查延迟"
+        }
+
+        parseBoolean(root["autoClaimAftersaleCoupon"] ?: root["aftersaleCouponAutoEnabled"])?.let { autoCoupon ->
+            nextCfg = nextCfg.copy(aftersaleCouponAutoEnabled = autoCoupon)
+            labels += "售后券自动巡检"
+        }
+
+        parseInt(root["aftersaleCouponIntervalHours"])?.let { hours ->
+            if (hours in ALLOWED_COUPON_INTERVAL_HOURS) {
+                nextCfg = nextCfg.copy(aftersaleCouponIntervalHours = hours)
+                labels += "售后券巡检周期"
+            }
         }
 
         // Shared push channels: fill ONLY when currently blank on Android so existing Android settings are never clobbered
@@ -181,6 +218,59 @@ object ProtocolConfigImporter {
             updatedState = nextState,
             updatedLabels = labels
         )
+    }
+
+    fun exportMigrationJson(config: AppConfig, state: ProtocolRuntimeState): String {
+        val refreshToken = if (state.loggedOut) {
+            ""
+        } else {
+            state.refreshToken.trim()
+                .ifEmpty { config.protocolManualRefreshToken.trim() }
+                .let { if (it.isNotEmpty()) GatewaySigner.normalizeBearerToken(it) else "" }
+        }
+        val deviceId = if (state.loggedOut) {
+            ""
+        } else {
+            state.deviceId.trim().ifEmpty { config.protocolManualDeviceId.trim() }
+        }
+        if (refreshToken.isEmpty() || deviceId.isEmpty()) {
+            throw IllegalStateException("当前未登录或缺少 RefreshToken / DeviceId，无法导出迁移 JSON")
+        }
+
+        val obj = buildJsonObject {
+            put("refreshToken", refreshToken)
+            put("deviceId", deviceId)
+            put("doShare", config.protocolDoShare)
+            put("energyDelaySec", config.protocolEnergyDelaySec.coerceIn(0, 300))
+
+            if (config.barkKey.isNotBlank()) {
+                put("barkKey", config.barkKey.trim())
+                if (config.barkGroup.isNotBlank()) {
+                    put("barkGroup", config.barkGroup.trim())
+                }
+                put("barkMethod", config.barkMethod.name.lowercase())
+                if (config.barkTtl > 0) {
+                    put("barkTtl", config.barkTtl)
+                }
+                if (config.barkIcon.isNotBlank()) {
+                    put("barkIcon", config.barkIcon.trim())
+                }
+            }
+            if (config.feishuWebhook.isNotBlank()) {
+                put("feishuWebhook", config.feishuWebhook.trim())
+            }
+            if (config.dingtalkWebhook.isNotBlank()) {
+                put("dingtalkWebhook", config.dingtalkWebhook.trim())
+            }
+            if (config.wecomWebhook.isNotBlank()) {
+                put("wecomWebhook", config.wecomWebhook.trim())
+            }
+        }
+        val exported = prettyJson.encodeToString(obj)
+        if (exported.toByteArray(Charsets.UTF_8).size > MAX_EXPORT_BYTES) {
+            throw IllegalStateException("导出的迁移 JSON 超过安全体积限制（16 KB）")
+        }
+        return exported
     }
 
     private fun parseBundledSecrets(element: JsonElement?): JsonObject? {

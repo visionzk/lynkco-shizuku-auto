@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.lkyauto.lynkco.BuildConfig
 import io.github.lkyauto.lynkco.ota.OtaUpdatePolicy
+import io.github.lkyauto.lynkco.protocol.ProbeSessionState
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import io.github.lkyauto.lynkco.state.ShareMode
 
@@ -45,6 +46,28 @@ fun DashboardScreen(
     val isProtocol = uiState.config.executionMode == ExecutionMode.PROTOCOL_API
     var showSwitchConfirm by remember { mutableStateOf(false) }
     var showGeetestDialog by remember { mutableStateOf(false) }
+    var showLogoutConfirm by remember { mutableStateOf(false) }
+
+    if (showLogoutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLogoutConfirm = false },
+            title = { Text("登出领克账号？") },
+            text = {
+                Text("将清空本机保存的领克 Token、RefreshToken、DeviceId、GRIC JWT 及本地车辆快照/车控日志（不影响您的签名密钥、Shizuku 配置、推送配置和运行历史）。确定登出？")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showLogoutConfirm = false
+                    viewModel.logoutLynkco()
+                }) {
+                    Text("确认登出")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutConfirm = false }) { Text("取消") }
+            }
+        )
+    }
 
     if (showGeetestDialog) {
         GeetestLoginDialog(
@@ -295,13 +318,155 @@ fun DashboardScreen(
         }
 
         // Live progress indicator
-        if (uiState.isRunning || uiState.protocolBusy) {
+        if (uiState.isRunning || uiState.protocolBusy || uiState.couponBusy) {
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (uiState.isRunning) "自动化任务执行中..." else "正在请求领克接口...", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        when {
+                            uiState.isRunning -> "自动化任务执行中..."
+                            uiState.couponBusy -> "正在扫描售后服务免费券..."
+                            else -> "正在请求领克接口..."
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     if (uiState.liveStage.isNotBlank()) {
                         Text("当前阶段：${uiState.liveStage}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+
+        // Lynk & Co Session Probe & Logout Card
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val pState = uiState.protocolState
+                val probe = uiState.sessionProbe
+                val sessionBadge = when {
+                    pState.loggedOut || !uiState.protocolHasCredentials -> "○ 未登录 / 已登出"
+                    pState.authInvalid -> "✗ 登录态已失效"
+                    probe?.state == ProbeSessionState.VALID -> "✓ 登录态正常"
+                    probe?.state == ProbeSessionState.CHECK_FAILED -> "⚠ 检测暂不可用"
+                    else -> "● 凭据已保存（待检测）"
+                }
+                val sessionColor = when {
+                    pState.loggedOut || !uiState.protocolHasCredentials -> MaterialTheme.colorScheme.onSurfaceVariant
+                    pState.authInvalid -> MaterialTheme.colorScheme.error
+                    probe?.state == ProbeSessionState.VALID -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.secondary
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("领克协议连接态", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(sessionBadge, style = MaterialTheme.typography.labelMedium, color = sessionColor, fontWeight = FontWeight.SemiBold)
+                }
+                if (probe != null) {
+                    Text(
+                        "${probe.message}（${probe.checkedAtIso.take(19).replace('T', ' ')}）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        "只读探测单接口校验是否被官方 App 顶下线，绝不主动互踢。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = !uiState.protocolBusy && !uiState.isRunning,
+                        onClick = { viewModel.probeLynkcoSession() }
+                    ) {
+                        Text("检测登录态")
+                    }
+                    if (uiState.protocolHasCredentials && !pState.loggedOut) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            enabled = !uiState.protocolBusy && !uiState.isRunning,
+                            onClick = { showLogoutConfirm = true }
+                        ) {
+                            Text("登出领克", color = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        Button(
+                            modifier = Modifier.weight(1f),
+                            enabled = !uiState.protocolBusy,
+                            onClick = {
+                                if (!uiState.protocolHasSignSecrets) {
+                                    onNavigateSettings()
+                                } else {
+                                    showGeetestDialog = true
+                                }
+                            }
+                        ) {
+                            Text("登录领克")
+                        }
+                    }
+                }
+            }
+        }
+
+        // After-sale Free Coupon Summary Card
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val pState = uiState.protocolState
+                val couponState = pState.aftersaleCouponState
+                val scheduleLabel = if (uiState.config.aftersaleCouponAutoEnabled) {
+                    val hrs = uiState.config.aftersaleCouponIntervalHours
+                    if (hrs >= 24 && hrs % 24 == 0) "每 ${hrs / 24} 天自动巡检" else "每 ${hrs} 小时自动巡检"
+                } else {
+                    "未开启自动巡检"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("售后服务免费券", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        scheduleLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (uiState.config.aftersaleCouponAutoEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    "累计已领 ${couponState.totalClaimedCount} 张 · 仅领取「售后服务」免费券，绝不消耗 Co 积分",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (pState.lastCouponCheckAtIso.isNotBlank()) {
+                    Text(
+                        "最近巡检（${pState.lastCouponCheckAtIso.take(19).replace('T', ' ')}）：${pState.lastCouponCheckSummary.ifBlank { pState.lastCouponCheckStatus }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                uiState.lastCouponScan?.let { scan ->
+                    Text(
+                        "本次明细：在架 ${scan.counts.total} 张 · 免费可领 ${scan.counts.claimableFree} · 已领 ${scan.counts.alreadyClaimed + scan.alreadyClaimedOnSubmit.size} · 跳过付费 ${scan.counts.skippedPaid} · 本次新领 ${scan.claimed.size}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = !uiState.couponBusy && !uiState.isRunning,
+                        onClick = { viewModel.checkAftersaleCoupons() }
+                    ) {
+                        Text("只读体检")
+                    }
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        enabled = !uiState.couponBusy && !uiState.isRunning,
+                        onClick = { viewModel.claimAftersaleCoupons() }
+                    ) {
+                        Text("扫描领取")
                     }
                 }
             }

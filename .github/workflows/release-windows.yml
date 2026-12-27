@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. win-v1.1.16)"
+        description: "Release tag name (e.g. win-v2.0.0)"
         required: true
         type: string
       release_notes:
@@ -66,7 +66,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag_name }}
         run: |
           $Tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
-          if (-not $Tag -or $Tag -eq "master") { $Tag = "win-v1.0.0" }
+          if (-not $Tag -or $Tag -eq "master") { $Tag = "win-v2.0.0" }
           $Ver = $Tag -replace '^win-v', ''
           "TAG=$Tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "VER=$Ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

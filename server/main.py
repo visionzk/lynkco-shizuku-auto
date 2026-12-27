@@ -29,7 +29,15 @@ from server.crypto import CryptoBox
 from server.db import Database
 from server.invite_crypto import InviteCryptoManager
 from server.rate_limit import SlidingWindowLimiter
-from server.routers import CSRF_COOKIE_NAME, is_trusted_proxy_peer
+from server.routers import (
+    ADMIN_COOKIE_NAME,
+    BEARER_DEVICE_PREFIX,
+    CSRF_COOKIE_NAME,
+    USER_COOKIE_NAME,
+    _allowed_origins,
+    _parse_origin_tuple,
+    is_trusted_proxy_peer,
+)
 from server.routers import account as account_router
 from server.routers import admin as admin_router
 from server.routers import auth as auth_router
@@ -40,9 +48,12 @@ from server.services.app_secrets import AppSecretsService
 from server.services.auth_service import AuthService
 from server.services.errors import ServiceError
 from server.services.gric_extract import GricExtractService
+from server.services.mobile_link import MobileLinkService
+from server.services.mobile_pair import MobilePairService
 from server.services.ota_service import OtaUpdateService
 from server.services.scheduler import StaggeredScheduler
 from server.services.task_executor import TaskExecutor
+from server.services.webauthn_service import WebAuthnService
 from server.version import APP_VERSION
 from src.lynkco.common import _redact_log_record, redact_text
 
@@ -59,6 +70,13 @@ def _resolve_static_dir() -> Path:
 STATIC_DIR = _resolve_static_dir()
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_CSRF_EXEMPT_PATHS = frozenset(
+    {
+        "/api/public/mobile-pair/claim",
+        "/api/public/mobile-link/claim",
+        "/api/public/mobile-link/reauth",
+    }
+)
 _GEETEST_DOMAINS = (
     "https://captcha4.geely.com "
     "https://static.geetest.com "
@@ -82,57 +100,6 @@ _CONTENT_SECURITY_POLICY = (
 
 _LAZY_APP_LOCK = threading.Lock()
 _LAZY_APP: FastAPI | None = None
-
-
-def _parse_origin_tuple(raw: str) -> tuple[str, str, int] | None:
-    cleaned = (raw or "").strip()
-    if not cleaned or cleaned.lower() == "null":
-        return None
-    try:
-        parsed = urlparse(cleaned)
-    except ValueError:
-        return None
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme not in ("http", "https") or not host:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    return scheme, host, int(port)
-
-
-def _allowed_origins(request: Request, config: ServerConfig) -> set[tuple[str, str, int]]:
-    allowed: set[tuple[str, str, int]] = set()
-    req_origin = _parse_origin_tuple(str(request.base_url))
-    if req_origin is not None:
-        allowed.add(req_origin)
-
-    peer_host = request.client.host if request.client else ""
-    trusted_proxy = is_trusted_proxy_peer(peer_host)
-    raw_host_hdr = (
-        request.headers.get("x-forwarded-host") if trusted_proxy else None
-    ) or request.headers.get("host", "")
-    host_hdr = raw_host_hdr.split(",", 1)[0].strip()
-    if host_hdr:
-        proto = (
-            request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
-            if trusted_proxy
-            else ""
-        )
-        scheme = proto if proto in ("http", "https") else request.url.scheme.lower()
-        parsed_host = _parse_origin_tuple(f"{scheme}://{host_hdr}")
-        if parsed_host is not None:
-            allowed.add(parsed_host)
-
-    if config.public_base_url:
-        pub_origin = _parse_origin_tuple(config.public_base_url)
-        if pub_origin is not None:
-            allowed.add(pub_origin)
-    return allowed
 
 
 def _is_valid_csrf_cookie(crypto: CryptoBox, cookie_val: str) -> bool:
@@ -203,6 +170,7 @@ def create_app(
         session_factory=session_factory,
         clock=clock,
     )
+    mobile_pair_svc = MobilePairService(secrets_svc, clock=clock)
     ota_svc = OtaUpdateService(
         cfg,
         db,
@@ -217,6 +185,16 @@ def create_app(
         secrets_svc,
         limiter,
         invite_crypto=invite_crypto,
+        clock=clock,
+    )
+    mobile_link_svc = MobileLinkService(
+        db,
+        crypto,
+        auth_svc,
+        clock=clock,
+    )
+    webauthn_svc = WebAuthnService(
+        db,
         clock=clock,
     )
     account_svc = AccountService(
@@ -286,6 +264,9 @@ def create_app(
     app_instance.state.limiter = limiter
     app_instance.state.secrets_svc = secrets_svc
     app_instance.state.gric_extract_svc = gric_extract_svc
+    app_instance.state.mobile_pair_svc = mobile_pair_svc
+    app_instance.state.mobile_link_svc = mobile_link_svc
+    app_instance.state.webauthn_svc = webauthn_svc
     app_instance.state.admin_alert = admin_alert
     app_instance.state.ota_svc = ota_svc
     app_instance.state.version = APP_VERSION
@@ -306,7 +287,7 @@ def create_app(
         if method in _MUTATING_METHODS:
             origin_hdr = request.headers.get("origin")
             referer_hdr = request.headers.get("referer")
-            allowed = _allowed_origins(request, cfg)
+            allowed = _allowed_origins(request, getattr(request.app.state, "config", cfg))
             if origin_hdr is not None:
                 parsed_origin = _parse_origin_tuple(origin_hdr)
                 if parsed_origin is None or parsed_origin not in allowed:
@@ -322,9 +303,19 @@ def create_app(
                         content={"code": "csrf_origin_mismatch", "message": "请求来源校验失败（Referer 不匹配）"},
                     )
 
+            auth_hdr = (request.headers.get("authorization") or "").strip()
+            bearer_only = (
+                auth_hdr.startswith(f"Bearer {BEARER_DEVICE_PREFIX}")
+                and USER_COOKIE_NAME not in request.cookies
+                and ADMIN_COOKIE_NAME not in request.cookies
+            )
             cookie_csrf = request.cookies.get(CSRF_COOKIE_NAME) or ""
             header_csrf = request.headers.get("x-csrf-token") or ""
-            if not crypto.verify_csrf_token(cookie_csrf, header_csrf):
+            if (
+                not bearer_only
+                and request.url.path not in _CSRF_EXEMPT_PATHS
+                and not crypto.verify_csrf_token(cookie_csrf, header_csrf)
+            ):
                 return JSONResponse(
                     status_code=403,
                     content={"code": "csrf_invalid", "message": "CSRF 安全令牌缺失或无效，请刷新页面后重试"},
@@ -332,17 +323,24 @@ def create_app(
 
         response = await call_next(request)
         if method in ("GET", "HEAD") and not request.url.path.startswith("/static/"):
-            existing_csrf = request.cookies.get(CSRF_COOKIE_NAME) or ""
-            if not _is_valid_csrf_cookie(crypto, existing_csrf):
-                response.set_cookie(
-                    key=CSRF_COOKIE_NAME,
-                    value=crypto.issue_csrf_token(),
-                    max_age=7 * 24 * 3600,
-                    httponly=False,
-                    samesite="lax",
-                    secure=cfg.cookie_secure,
-                    path="/",
-                )
+            auth_hdr_get = (request.headers.get("authorization") or "").strip()
+            bearer_only_get = (
+                auth_hdr_get.startswith(f"Bearer {BEARER_DEVICE_PREFIX}")
+                and USER_COOKIE_NAME not in request.cookies
+                and ADMIN_COOKIE_NAME not in request.cookies
+            )
+            if not bearer_only_get:
+                existing_csrf = request.cookies.get(CSRF_COOKIE_NAME) or ""
+                if not _is_valid_csrf_cookie(crypto, existing_csrf):
+                    response.set_cookie(
+                        key=CSRF_COOKIE_NAME,
+                        value=crypto.issue_csrf_token(),
+                        max_age=7 * 24 * 3600,
+                        httponly=False,
+                        samesite="lax",
+                        secure=cfg.cookie_secure,
+                        path="/",
+                    )
         return response
 
     @app_instance.middleware("http")

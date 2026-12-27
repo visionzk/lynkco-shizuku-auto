@@ -16,7 +16,7 @@ import random
 import sqlite3
 from typing import Any, Callable
 
-from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
+from server.config import SHANGHAI_TZ, ServerConfig, _check_not_cloud_metadata_host, now_shanghai
 from server.crypto import (
     USER_VAULT_DATA_PREFIX,
     CryptoBox,
@@ -63,11 +63,13 @@ from src.lynkco.notify import (
     BARK_DEFAULT_GROUP,
     BARK_DEFAULT_METHOD,
     BARK_DEFAULT_TTL,
+    merge_email_smtp_config,
     send_notifications_for_account,
+    summarize_email_smtp_config,
 )
 from src.lynkco.vehicle import list_remote_control_actions
 
-_NOTIFY_CHANNELS = ("bark", "feishu", "dingtalk", "wecom")
+_NOTIFY_CHANNELS = ("bark", "feishu", "dingtalk", "wecom", "email")
 _NOTIFY_SECRET_KEYS = ("barkKey", "feishuWebhook", "dingtalkWebhook", "wecomWebhook")
 
 
@@ -231,6 +233,11 @@ class AccountService:
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 register_secret_value(val)
+        email_cfg = data.get("email")
+        if isinstance(email_cfg, dict):
+            email_pwd = email_cfg.get("password")
+            if isinstance(email_pwd, str) and email_pwd.strip():
+                register_secret_value(email_pwd)
         return dict(data)
 
     def _encrypt_notify_config(self, account_id: str, notify_cfg: dict[str, Any]) -> str:
@@ -350,11 +357,13 @@ class AccountService:
     ) -> dict[str, Any]:
         account_id = str(row["id"])
         notify_cfg = self._decrypt_notify_config(account_id, str(row.get("notify_config_enc") or ""))
+        email_summary = summarize_email_smtp_config(notify_cfg.get("email"))
         notify_channels = {
             "bark": bool(str(notify_cfg.get("barkKey") or "").strip()),
             "feishu": bool(str(notify_cfg.get("feishuWebhook") or "").strip()),
             "dingtalk": bool(str(notify_cfg.get("dingtalkWebhook") or "").strip()),
             "wecom": bool(str(notify_cfg.get("wecomWebhook") or "").strip()),
+            "email": bool(email_summary["configured"]),
         }
         raw_ttl = notify_cfg.get("barkTtl")
         bark_ttl = BARK_DEFAULT_TTL if raw_ttl is None else int(raw_ttl)
@@ -557,6 +566,9 @@ class AccountService:
             "refresh_expires_in_sec": _calc_expires_in_sec(row.get("refresh_expire_at"), now_ts),
             "server_now_ts": int(now_ts),
             "notify_channels": notify_channels,
+            "notify": {
+                "email": email_summary,
+            },
             "bark_group": str(notify_cfg.get("barkGroup") or BARK_DEFAULT_GROUP),
             "bark_method": str(notify_cfg.get("barkMethod") or BARK_DEFAULT_METHOD),
             "bark_ttl": bark_ttl,
@@ -966,8 +978,36 @@ class AccountService:
                     val = req.wecom_webhook.strip()
                     register_secret_value(val)
                     notify_cfg["wecomWebhook"] = validate_webhook_url("wecom", val)
+
+                email_changed, new_email_cfg = merge_email_smtp_config(
+                    notify_cfg.get("email") if isinstance(notify_cfg.get("email"), dict) else None,
+                    preset=req.email_preset,
+                    host=req.email_host,
+                    port=req.email_port,
+                    security=req.email_security,
+                    username=req.email_username,
+                    password=req.email_password,
+                    recipients=req.email_recipients,
+                    clear=bool(req.clear_email),
+                    run_mode=self.config.run_mode,
+                    host_checker=_check_not_cloud_metadata_host,
+                )
+                if email_changed:
+                    if new_email_cfg is None:
+                        notify_cfg.pop("email", None)
+                    else:
+                        notify_cfg["email"] = new_email_cfg
             except ValueError as exc:
-                raise ServiceError(400, "invalid_notify_config", redact_text(str(exc))) from None
+                err_secrets = (
+                    (req.email_password.strip(),)
+                    if isinstance(req.email_password, str) and req.email_password.strip()
+                    else ()
+                )
+                raise ServiceError(
+                    400,
+                    "invalid_notify_config",
+                    redact_text(str(exc), extra_secrets=err_secrets),
+                ) from None
 
             new_notify_enc = self._encrypt_notify_config(account_id, notify_cfg)
             clear_retry_after = req.paused is False
@@ -1457,23 +1497,39 @@ class AccountService:
             },
         }
 
-    def test_notify(self, account_id: str, *, session: Any = None) -> dict[str, Any]:
+    def test_notify(
+        self,
+        account_id: str,
+        *,
+        session: Any = None,
+        smtp_factory: Any = None,
+        dns_resolver: Any = None,
+    ) -> dict[str, Any]:
         """向用户当前已配置渠道发送脱敏测试推送，返回脱敏后的逐渠道状态。"""
         row = self._require_account(account_id)
         notify_cfg = self._decrypt_notify_config(
             account_id,
             str(row.get("notify_config_enc") or ""),
         )
-        extra_secrets = tuple(
+        secret_list = [
             str(notify_cfg.get(k) or "").strip()
             for k in _NOTIFY_SECRET_KEYS
             if str(notify_cfg.get(k) or "").strip()
-        )
+        ]
+        email_cfg = notify_cfg.get("email")
+        if isinstance(email_cfg, dict):
+            email_pwd = str(email_cfg.get("password") or "").strip()
+            if email_pwd:
+                secret_list.append(email_pwd)
+        extra_secrets = tuple(secret_list)
         raw_results = send_notifications_for_account(
             "轻云签 · 测试推送",
             f"- 账号：{row['display_label']}\n- 这是一条测试通知，说明当前推送渠道配置正常。",
             notify_cfg,
             bark_base_url=self.config.self_hosted_bark_base_url or None,
+            run_mode=self.config.run_mode,
+            smtp_factory=smtp_factory,
+            dns_resolver=dns_resolver,
             session=session,
         )
 

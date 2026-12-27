@@ -87,7 +87,19 @@ class TestServerCore(unittest.TestCase):
                 }
             )
 
-        # public 模式强制 require_invite_code=True 与 cookie_secure=True（即使试图关闭）
+        # public 模式默认开启 require_invite_code=True（允许显式关闭），但强制 cookie_secure=True
+        pub_default_cfg = load_server_config(
+            {
+                "RUN_MODE": "public",
+                "SERVER_MASTER_KEY": _make_hex_key(0x33),
+                "SERVER_ADMIN_TOKEN": valid_admin,
+                "SERVER_DATA_DIR": str(self.tmp_path / "pub_default"),
+                "PUBLIC_BASE_URL": "https://lynkco.example.com/",
+            }
+        )
+        self.assertTrue(pub_default_cfg.require_invite_code)
+        self.assertTrue(pub_default_cfg.cookie_secure)
+
         pub_cfg = load_server_config(
             {
                 "RUN_MODE": "public",
@@ -101,7 +113,7 @@ class TestServerCore(unittest.TestCase):
         )
         self.assertEqual(pub_cfg.run_mode, "public")
         self.assertEqual(len(pub_cfg.master_key_bytes), 32)
-        self.assertTrue(pub_cfg.require_invite_code)
+        self.assertFalse(pub_cfg.require_invite_code)
         self.assertTrue(pub_cfg.cookie_secure)
         self.assertEqual(pub_cfg.max_accounts, 50)
         self.assertEqual(pub_cfg.manual_cooldown_sec, 180)

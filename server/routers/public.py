@@ -13,7 +13,15 @@ from server.legal import (
     REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
     get_legal_document,
 )
+from server.models import (
+    PublicMobileLinkClaimRequest,
+    PublicMobileLinkReauthRequest,
+    PublicMobilePairClaimRequest,
+)
+from server.routers import resolve_client_ip, resolve_suggested_mobile_link_base_url
+from server.services.errors import ServiceError
 from server.version import APP_VERSION
+from src.lynkco.common import redact_text
 
 router = APIRouter(prefix="/api", tags=["public"])
 
@@ -96,3 +104,108 @@ def get_health(request: Request) -> JSONResponse:
             "secrets_ready": secrets_ready,
         },
     )
+
+
+@router.post("/public/mobile-pair/claim")
+def claim_mobile_pair(
+    req: PublicMobilePairClaimRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """手机端凭一次性 X25519 公钥与 HMAC 证明认领配对密钥（5 分钟单次有效、IP 限流 15 次/分钟）。"""
+    st = request.app.state
+    client_ip = resolve_client_ip(request)
+    allowed, retry_after = st.limiter.check_and_hit(
+        f"mobile_pair_claim:{client_ip}",
+        limit=15,
+        window_sec=60,
+    )
+    if not allowed:
+        raise ServiceError(
+            429,
+            "rate_limited",
+            f"配对认领过于频繁，请在 {retry_after} 秒后重试",
+        )
+    try:
+        return st.mobile_pair_svc.claim_online_pairing(
+            pair_id=req.pair_id,
+            client_pub_key=req.client_pub_key,
+            proof=req.proof,
+        )
+    except KeyError as exc:
+        raise ServiceError(404, "mobile_pair_not_found", redact_text(str(exc.args[0] if exc.args else exc))) from None
+    except PermissionError as exc:
+        raise ServiceError(403, "mobile_pair_forbidden", redact_text(str(exc))) from None
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_mobile_pair_claim", redact_text(str(exc))) from None
+
+
+@router.post("/public/mobile-link/claim")
+def claim_mobile_link(
+    req: PublicMobileLinkClaimRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """移动端凭一次性 X25519 公钥与 HMAC 证明认领 `cclink://v1` 联动令牌（豁免 CSRF，IP 限流 15 次/分钟）。"""
+    st = request.app.state
+    client_ip = resolve_client_ip(request)
+    allowed, retry_after = st.limiter.check_and_hit(
+        f"mobile_link_claim:{client_ip}",
+        limit=15,
+        window_sec=60,
+    )
+    if not allowed:
+        raise ServiceError(
+            429,
+            "rate_limited",
+            f"联动认领过于频繁，请在 {retry_after} 秒后重试",
+        )
+    try:
+        return st.mobile_link_svc.claim_link_session(
+            session_id=req.session_id,
+            proof=req.proof,
+            client_pub_x25519=req.client_pub_x25519,
+            device_name=req.device_name,
+            client_ip=client_ip,
+        )
+    except KeyError as exc:
+        raise ServiceError(404, "mobile_link_not_found", redact_text(str(exc.args[0] if exc.args else exc))) from None
+    except PermissionError as exc:
+        raise ServiceError(403, "mobile_link_forbidden", redact_text(str(exc))) from None
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_mobile_link_claim", redact_text(str(exc))) from None
+
+
+@router.post("/public/mobile-link/reauth")
+def reauth_mobile_link(
+    req: PublicMobileLinkReauthRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """移动端改密/吊销后凭账号密码重新验证并经 X25519 `CCSEAL1.` 信封换发新 `ccm_` 与 `vault_token`（豁免 CSRF）。"""
+    st = request.app.state
+    client_ip = resolve_client_ip(request)
+    allowed, retry_after = st.limiter.check_and_hit(
+        f"mobile_link_reauth:{client_ip}",
+        limit=20,
+        window_sec=60,
+    )
+    if not allowed:
+        raise ServiceError(
+            429,
+            "rate_limited",
+            f"重新验证过于频繁，请在 {retry_after} 秒后重试",
+        )
+    base_url = resolve_suggested_mobile_link_base_url(
+        request,
+        st,
+        only_when_pub_empty_or_loopback=True,
+    )
+    try:
+        return st.mobile_link_svc.reauth_mobile_device(
+            identifier=req.identifier,
+            password=req.password,
+            device_name=req.device_name,
+            client_pub_x25519=req.client_pub_x25519,
+            client_ip=client_ip,
+            base_url=base_url,
+        )
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_mobile_link_reauth", redact_text(str(exc))) from None

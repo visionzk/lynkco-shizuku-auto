@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 7,
-  "versionName": "1.1.1",
+  "versionCode": 10,
+  "versionName": "2.0.0",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-20T10:11:31Z",
-  "releaseNotes": "Android v1.1.1 正式版（Release 签名 · 修复 OEM 机型与双开环境锁屏误判）\n\n核心修复：\n1. 修复 Shizuku 控屏模式在部分 OEM ROM、应用双开或工作资料环境下，因 dumpsys trust 残留或副用户 deviceLocked=1 导致亮屏解锁态仍被误判为锁屏（reason=trust_device_locked）的问题，避免解锁复检误触发 PIN 跨天安全熔断（感谢社区用户 @wanna-eric 反馈与实测验证）。\n2. checkLockStatus() 改为优先直接采信系统 API（KeyguardManager + PowerManager，天然按当前用户隔离），系统 API 可用时直接返回，减少 3 次 Shizuku dumpsys 跨进程调用。\n3. 同步收紧 Android dumpsys 兜底路径及 Python/Termux 端 dumpsys trust 解析逻辑，仅采信当前/主用户（(current) 或 id=0）状态，过滤副用户与历史日志干扰。\n\n升级说明：\n- 已安装 v1.1.0（Release 永久签名）的用户可直接在应用内「检查在线更新」一键无损 OTA 覆盖升级，保留全部配置与凭据。\n- 若仍在使用 v1.0.0–v1.0.4（Debug 签名），首次升级需先卸载旧版后再安装本版。",
-  "apkFile": "lynkco-shizuku-auto-v1.1.1-arm64.apk",
-  "sha256": "f7c6eb99874d12501c9120cfa7b9b4114db55a06eaeb2a61d46bf095fd288889",
-  "bytes": 17590669,
+  "publishedAtIso": "2026-12-27T15:17:03+08:00",
+  "releaseNotes": "Android v2.0.0 正式版（Release 签名 · CloudCheck 2.0 端云一体架构与极简控车 UI）\n\n核心更新：\n1. 端云联动零顶号（cclink://v1）：服务器或 Windows 桌面端登录一次，手机扫码即同步账号状态、实时车况、行程与远控，切入云端模式自动停用本地闹钟与后台服务，杜绝多端互踢。\n2. 全新 Mist Studio 灰白素笺主题、黑线白底云朵新图标（含 Android 13+ 单色图标）、2.7s 纯矢量开屏动画与液态玻璃分体式动态 Dock（最多 4 项，支持按住平滑磁吸拖拽、触觉微震与边缘弹性过载回弹，未开 GRIC 自动收起胶囊）。\n3. 领克全系纯黑线矢量车模（01 / 02 / 03 / 05 / 06 / 07 / 08 / 09 / 10 / 900，兼容 Z10 / Z20 映射）与旗舰 SUV 俯视底盘：首页默认自动识别绑定车辆，仅绑定多台车时开放首页切换，手动覆盖收拢至设置页折叠项；自定义封面优先拉起系统相册（Photo Picker → 原生相册 → 文件兜底）；首页 4 项快捷控车默认锁车 / 解锁 / 空调 / 双闪寻车，支持长按自由替换（15 项真实车控）与拖拽调整位置。\n4. 全新开箱功能定制引导与 30 秒强制阅读免责风险条款（Mist Studio 风格、防返回绕过，详述单设备互斥、物理远控、平台风控、Shizuku 控屏及自部署密钥安全风险）；新增纯 Kotlin JDK SMTP 邮箱推送（QQ / Outlook / 自定义）、高危远控生物识别锁与 5 步 Shizuku 实时探测清单。\n5. 按运行模式（Shizuku / 协议 API / 端云联动）与功能开关（GRIC / 远程车控 / 服务）动态裁剪首页、服务页与设置页入口（Shizuku 模式隐藏售后领券、协议查验与非 Shizuku 设置项）；全链路 120fps 性能优化（移除背景 120Hz 静默空转重绘、设置页升级 LazyColumn 懒加载、消除 Dock 离屏高斯模糊与逐帧 Path 分配及拖拽期整栏重组、全量加密配置/规则内存文件戳缓存与冷启动懒加载）。\n6. 保持老用户 v1.1.15 零重配无损 OTA 覆盖升级（签名、应用 ID、Keystore 别名与合规版本号均不变）。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.0-arm64.apk",
+  "sha256": "4cc5041bb0bb7b817c610461d127fd726352f948cf1414cebca7181dc4797e0d",
+  "bytes": 19854770,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v1.1.1/lynkco-shizuku-auto-v1.1.1-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.0/lynkco-shizuku-auto-v2.0.0-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.1.1/lynkco-shizuku-auto-v1.1.1-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.0/lynkco-shizuku-auto-v2.0.0-arm64.apk"
     }
   ]
 }

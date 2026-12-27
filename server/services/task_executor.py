@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable
 import weakref
 
+from loguru import logger
 import requests
 
 from server.config import ServerConfig, now_shanghai, today_shanghai_str
@@ -701,6 +702,12 @@ def _collect_account_secrets(
             if val:
                 register_secret_value(val)
                 items.append(val)
+        email_cfg = notify_cfg.get("email")
+        if isinstance(email_cfg, Mapping):
+            email_pwd = str(email_cfg.get("password") or "").strip()
+            if email_pwd:
+                register_secret_value(email_pwd)
+                items.append(email_pwd)
     return tuple(dict.fromkeys(items))
 
 
@@ -729,6 +736,8 @@ class TaskExecutor:
         self._loop_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
         ] = weakref.WeakKeyDictionary()
+        self._rc_refresh_guard = threading.Lock()
+        self._last_rc_snapshot_refresh_ts: dict[str, float] = {}
 
     def _get_account_lock(self, account_id: str) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -929,6 +938,7 @@ class TaskExecutor:
                     notify_cfg,
                     bark_base_url=self.config.self_hosted_bark_base_url or None,
                     level=level,
+                    run_mode=self.config.run_mode,
                     session=sess,
                 ),
                 observe_gateway=False,
@@ -4003,7 +4013,7 @@ class TaskExecutor:
         *,
         session_id: str,
     ) -> dict[str, Any]:
-        """按 `session_id` 单次轮询远程车控指令异步执行状态。"""
+        """按 `session_id` 单次轮询远程车控指令异步执行状态；终端成功时按 5s 去重自动内部补刷车况快照。"""
         _, clean_res, _ = await self._run_gric_account_operation(
             account_id,
             action_label="轮询远程车控状态",
@@ -4020,6 +4030,32 @@ class TaskExecutor:
                 now_ts=ts,
             ),
         )
+        is_terminal_success = (
+            clean_res.get("ok") is not False
+            and (
+                clean_res.get("command_status") == "success"
+                or clean_res.get("success") is True
+            )
+        )
+        if is_terminal_success:
+            now_ts = float(self._now_dt().timestamp())
+            should_refresh = False
+            with self._rc_refresh_guard:
+                last_ts = self._last_rc_snapshot_refresh_ts.get(account_id)
+                if last_ts is None or (now_ts - last_ts) >= 5.0:
+                    self._last_rc_snapshot_refresh_ts[account_id] = now_ts
+                    should_refresh = True
+            if should_refresh:
+                try:
+                    await self.run_vehicle_snapshot(
+                        account_id,
+                        trigger_source="remote_control_post_poll",
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "远控成功后内部补刷车况快照失败（已忽略，不影响控车结果）: {}",
+                        redact_text(str(exc)),
+                    )
         return clean_res
 
     async def save_and_sync_departure_plan(

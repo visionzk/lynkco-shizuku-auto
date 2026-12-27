@@ -841,6 +841,57 @@ def _parse_lock_state(val: Any) -> bool | None:
     return None
 
 
+_GEAR_WORD_MAP: dict[str, str] = {
+    "PARK": "P",
+    "PARKING": "P",
+    "REVERSE": "R",
+    "NEUTRAL": "N",
+    "DRIVE": "D",
+    "SPORT": "S",
+    "MANUAL": "M",
+    "LOW": "L",
+    "BRAKE": "B",
+}
+
+
+def _normalize_gear_label(val: Any) -> str | None:
+    """将上游挡位值归一化为大写短标签（如 P/R/N/D），无效/占位值返回 None。"""
+    raw = _safe_str(val).upper()
+    if not raw:
+        return None
+    if raw.startswith("GEAR_"):
+        raw = raw[5:].strip()
+    if raw in ("NONE", "NULL", "UNKNOWN", "INVALID", "NA", "N/A", "-", "--", "-1", "255"):
+        return None
+    if raw in _GEAR_WORD_MAP:
+        return _GEAR_WORD_MAP[raw]
+    if len(raw) <= 4 and raw.isalnum() and any(ch.isalpha() for ch in raw):
+        return raw
+    return None
+
+
+def _extract_speed_kmh(
+    running: Mapping[str, Any] | None,
+    safety: Mapping[str, Any] | None,
+    basic: Mapping[str, Any] | None,
+    vs: Mapping[str, Any] | None,
+) -> float | None:
+    """仅从实时车况节提取非负合理区间 [0, 350] km/h 的车速（avgSpeedKmh 仅采信 running 节）。"""
+    for section, keys in (
+        (running, ("vehicleSpeed", "speed", "avgSpeedKmh")),
+        (safety, ("vehicleSpeed", "speed")),
+        (basic, ("vehicleSpeed", "speed")),
+        (vs, ("vehicleSpeed", "speed")),
+    ):
+        if not isinstance(section, Mapping):
+            continue
+        for key in keys:
+            num = _safe_float(section.get(key))
+            if num is not None and 0.0 <= num <= 350.0:
+                return num
+    return None
+
+
 def _first_present(mapping: Mapping[str, Any] | None, *keys: str) -> Any:
     if not isinstance(mapping, Mapping):
         return None
@@ -2146,6 +2197,25 @@ def parse_gric_vehicle_status(
                 engine_running = False
 
     electric_park_brake = _safe_bool(_first_present(safety, "electricParkBrakeStatus"))
+    speed_kmh = _extract_speed_kmh(running, safety, basic, vs)
+    gear_label = _normalize_gear_label(
+        _first_not_none(
+            _first_present(running, "gearPosition", "gear", "shiftPosition"),
+            _first_present(safety, "gearPosition", "gear", "shiftPosition"),
+            _first_present(basic, "gearPosition", "gear", "shiftPosition"),
+            _first_present(vs, "gearPosition", "gear", "shiftPosition"),
+        )
+    )
+    if speed_kmh is not None:
+        is_driving: bool | None = speed_kmh > 0.5
+    elif gear_label in ("P", "N"):
+        is_driving = False
+    elif engine_running is True and electric_park_brake is False:
+        is_driving = True
+    elif engine_running is False or electric_park_brake is True:
+        is_driving = False
+    else:
+        is_driving = None
     slide_door_left = _safe_str(_first_present(safety, "slideDoorLeft")) or None
     slide_door_right = _safe_str(_first_present(safety, "slideDoorRight")) or None
 
@@ -2217,6 +2287,9 @@ def parse_gric_vehicle_status(
             "central_locked": central_locked,
             "engine_running": engine_running,
             "electric_park_brake": electric_park_brake,
+            "speed_kmh": speed_kmh,
+            "gear_label": gear_label,
+            "is_driving": is_driving,
             "doors_open_count": doors_open_count,
             "windows_open_count": windows_open_count,
             "trunk_open": _is_open_state(str(raw_trunk)) if raw_trunk is not None else None,

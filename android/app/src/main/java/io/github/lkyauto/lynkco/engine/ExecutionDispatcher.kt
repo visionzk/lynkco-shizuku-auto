@@ -13,8 +13,18 @@ class ExecutionDispatcher(
         options: WorkflowRunOptions = WorkflowRunOptions(),
         onStageProgress: (String) -> Unit = {}
     ): RunRecord {
-        val mode = configStore.load().executionMode
-        return when (mode) {
+        val cfg = configStore.load()
+        if (cfg.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            val nowIso = java.time.OffsetDateTime.now().toString()
+            return RunRecord(
+                runId = "cloud_blocked_${System.currentTimeMillis()}",
+                startedAtIso = nowIso,
+                status = "skipped",
+                engineMode = cfg.executionMode.name,
+                error = "当前处于云端联动模式，已禁止本机直连执行防顶号"
+            )
+        }
+        return when (cfg.executionMode) {
             ExecutionMode.SHIZUKU_UI -> runShizuku(options, onStageProgress)
             ExecutionMode.PROTOCOL_API -> runProtocol(options, onStageProgress)
         }

@@ -1,0 +1,1118 @@
+package io.github.lkyauto.lynkco.protocol
+
+import io.github.lkyauto.lynkco.notify.NotificationDispatcher
+import io.github.lkyauto.lynkco.state.ConnectionMode
+import io.github.lkyauto.lynkco.state.EncryptedConfigStore
+import io.github.lkyauto.lynkco.state.LynkCoClock
+import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_VERSION
+import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+import io.github.lkyauto.lynkco.state.SecretMasker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.Clock
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.roundToLong
+
+data class RemoteControlUiState(
+    val disclaimerAccepted: Boolean = false,
+    val disclaimerCountdownRemainingSec: Int = REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+    val disclaimerCanAccept: Boolean = false,
+    val enabledByUser: Boolean = false,
+    val actions: List<RemoteControlActionSpec> = RemoteControlEngine.listActions(),
+    val isExecuting: Boolean = false,
+    val isPolling: Boolean = false,
+    val isSavingPlan: Boolean = false,
+    val isRunningPlan: Boolean = false,
+    val lastResult: RemoteControlResult? = null,
+    val pendingSessionId: String = "",
+    val auditLogs: List<RemoteControlAuditEntry> = emptyList(),
+    val departurePlan: DeparturePlanConfig = DeparturePlanConfig(),
+    val lastDepartureRunResult: DepartureRunResult? = null,
+    val cooldownRemainingSec: Int = 0,
+    val dailyCountUsed: Int = 0,
+    val dailyCountLimit: Int = RemoteControlController.MAX_DAILY_MANUAL_CONTROLS,
+    val statusMessage: String = "",
+    val errorMessage: String = ""
+)
+
+data class DeparturePlanSaveResult(
+    val ok: Boolean,
+    val plan: DeparturePlanConfig,
+    val nativeSynced: Boolean,
+    val localFallbackActive: Boolean,
+    val message: String
+)
+
+data class PlannedComfortAction(
+    val action: String,
+    val params: Map<String, Any>,
+    val label: String
+)
+
+class RemoteControlController(
+    private val gricApiClient: GricApiClient,
+    private val remoteControlEngine: RemoteControlEngine,
+    private val configStore: EncryptedConfigStore,
+    private val stateStore: ProtocolStateStore,
+    private val vehicleCacheStore: VehicleCacheStore,
+    private val notificationDispatcher: NotificationDispatcher? = null,
+    private val onDepartureScheduleChanged: (DeparturePlanConfig) -> Unit = {},
+    private val clock: Clock = Clock.system(LynkCoClock.CHINA_ZONE),
+    private val sleepFn: suspend (Long) -> Unit = { delay(it) },
+    private val localDateZone: ZoneId = ZoneId.systemDefault()
+) {
+    private val _uiState = MutableStateFlow(RemoteControlUiState())
+    val uiState: StateFlow<RemoteControlUiState> = _uiState.asStateFlow()
+
+    private val execMutex = Mutex()
+    private val planMutex = Mutex()
+    private var countdownJob: Job? = null
+
+    @Volatile
+    private var activeCountdownTargetWaitSec: Int = 0
+
+    @Volatile
+    private var cloudDisclaimerSynced: Boolean = false
+
+    @Volatile
+    private var cloudDisclaimerAccepted: Boolean = false
+
+    @Volatile
+    private var cloudEnabledByUser: Boolean? = null
+
+    @Volatile
+    private var lastManualControlAtMs: Long = 0L
+    private val dailyManualCounts = linkedMapOf<String, Int>()
+
+    fun resetCloudDisclaimerState() {
+        countdownJob?.cancel()
+        activeCountdownTargetWaitSec = 0
+        cloudDisclaimerSynced = false
+        cloudDisclaimerAccepted = false
+        cloudEnabledByUser = null
+    }
+
+    fun loadState() {
+        val config = configStore.load()
+        val cache = vehicleCacheStore.load()
+        val todayStr = LynkCoClock.today(clock).toString()
+        val seededToday = cache.remoteControlLogs.count { it.executedAtIso.startsWith(todayStr) }
+        val usedToday = maxOf(dailyManualCounts[todayStr] ?: 0, seededToday)
+        dailyManualCounts[todayStr] = usedToday
+
+        if (config.connectionMode == ConnectionMode.CLOUD_LINKED) {
+            // Never derive CLOUD_LINKED disclaimer acceptance from local STANDALONE_LOCAL config!
+            if (activeCountdownTargetWaitSec == REMOTE_CONTROL_DISCLAIMER_WAIT_SEC) {
+                countdownJob?.cancel()
+                activeCountdownTargetWaitSec = 0
+            }
+            val accepted = cloudDisclaimerSynced && cloudDisclaimerAccepted
+            _uiState.update { cur ->
+                val activeCloudTimer = countdownJob?.isActive == true &&
+                    activeCountdownTargetWaitSec > 0 &&
+                    activeCountdownTargetWaitSec != REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+                val rem = when {
+                    accepted -> 0
+                    activeCloudTimer -> cur.disclaimerCountdownRemainingSec
+                    cloudDisclaimerSynced && cur.disclaimerCountdownRemainingSec == 0 -> 0
+                    else -> CLOUD_DISCLAIMER_WAIT_SEC
+                }
+                cur.copy(
+                    disclaimerAccepted = accepted,
+                    disclaimerCountdownRemainingSec = rem,
+                    disclaimerCanAccept = accepted || (cloudDisclaimerSynced && rem <= 0),
+                    enabledByUser = cloudEnabledByUser ?: config.remoteControlEnabledByUser,
+                    auditLogs = cache.remoteControlLogs,
+                    departurePlan = if (cloudDisclaimerSynced) cur.departurePlan else config.departurePlan,
+                    dailyCountUsed = if (cloudDisclaimerSynced) cur.dailyCountUsed else usedToday,
+                    cooldownRemainingSec = computeCooldownRemainingSec()
+                )
+            }
+            return
+        }
+
+        // STANDALONE_LOCAL mode: clear any stale cloud disclaimer cache
+        cloudDisclaimerSynced = false
+        cloudDisclaimerAccepted = false
+        cloudEnabledByUser = null
+        if (activeCountdownTargetWaitSec > 0 && activeCountdownTargetWaitSec != REMOTE_CONTROL_DISCLAIMER_WAIT_SEC) {
+            countdownJob?.cancel()
+            activeCountdownTargetWaitSec = 0
+        }
+        val accepted = config.remoteControlDisclaimerVersion == REMOTE_CONTROL_DISCLAIMER_VERSION
+
+        _uiState.update { cur ->
+            val rem = when {
+                accepted -> 0
+                activeCountdownTargetWaitSec == REMOTE_CONTROL_DISCLAIMER_WAIT_SEC -> cur.disclaimerCountdownRemainingSec
+                else -> REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+            }
+            cur.copy(
+                disclaimerAccepted = accepted,
+                disclaimerCountdownRemainingSec = rem,
+                disclaimerCanAccept = accepted || (activeCountdownTargetWaitSec == REMOTE_CONTROL_DISCLAIMER_WAIT_SEC && rem <= 0),
+                enabledByUser = config.remoteControlEnabledByUser,
+                auditLogs = cache.remoteControlLogs,
+                departurePlan = config.departurePlan,
+                dailyCountUsed = usedToday,
+                cooldownRemainingSec = computeCooldownRemainingSec()
+            )
+        }
+    }
+
+    fun startDisclaimerCountdown(scope: CoroutineScope) {
+        val config = configStore.load()
+        if (config.connectionMode != ConnectionMode.CLOUD_LINKED &&
+            config.remoteControlDisclaimerVersion == REMOTE_CONTROL_DISCLAIMER_VERSION
+        ) {
+            countdownJob?.cancel()
+            activeCountdownTargetWaitSec = 0
+            _uiState.update {
+                it.copy(
+                    disclaimerAccepted = true,
+                    disclaimerCountdownRemainingSec = 0,
+                    disclaimerCanAccept = true
+                )
+            }
+            return
+        }
+        if (countdownJob?.isActive == true &&
+            activeCountdownTargetWaitSec == REMOTE_CONTROL_DISCLAIMER_WAIT_SEC &&
+            _uiState.value.disclaimerCountdownRemainingSec in 1..REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+        ) {
+            return
+        }
+        countdownJob?.cancel()
+        activeCountdownTargetWaitSec = REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+        _uiState.update {
+            it.copy(
+                disclaimerAccepted = false,
+                disclaimerCountdownRemainingSec = REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                disclaimerCanAccept = false
+            )
+        }
+        countdownJob = scope.launch {
+            var remaining = REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+            while (remaining > 0) {
+                sleepFn(1_000L)
+                remaining -= 1
+                _uiState.update { cur ->
+                    cur.copy(
+                        disclaimerCountdownRemainingSec = remaining,
+                        disclaimerCanAccept = remaining <= 0
+                    )
+                }
+            }
+        }
+    }
+
+    fun acceptDisclaimer(): Boolean {
+        val current = _uiState.value
+        if (!current.disclaimerCanAccept && current.disclaimerCountdownRemainingSec > 0) {
+            _uiState.update {
+                it.copy(errorMessage = "请完整阅读全部风险条款（剩余 ${current.disclaimerCountdownRemainingSec} 秒）")
+            }
+            return false
+        }
+        countdownJob?.cancel()
+        activeCountdownTargetWaitSec = 0
+        val nowIso = nowIso()
+        configStore.update { cfg ->
+            cfg.copy(
+                remoteControlDisclaimerVersion = REMOTE_CONTROL_DISCLAIMER_VERSION,
+                remoteControlDisclaimerAcceptedAtIso = nowIso,
+                remoteControlEnabledByUser = true,
+                featureRemoteControlEnabled = true
+            )
+        }
+        _uiState.update {
+            it.copy(
+                disclaimerAccepted = true,
+                disclaimerCountdownRemainingSec = 0,
+                disclaimerCanAccept = true,
+                enabledByUser = true,
+                errorMessage = "",
+                statusMessage = "已确认远程车控免责条款并启用车控功能"
+            )
+        }
+        return true
+    }
+
+    fun setEnabledByUser(enabled: Boolean): Boolean {
+        val config = configStore.load()
+        if (enabled && config.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION) {
+            _uiState.update {
+                it.copy(errorMessage = "请先阅读并确认远程车控免责条款")
+            }
+            return false
+        }
+        configStore.update { applyRemoteControlSafetySwitchToConfig(it, enabled) }
+        _uiState.update {
+            it.copy(
+                enabledByUser = enabled,
+                errorMessage = "",
+                statusMessage = if (enabled) "已开启远程车控开关" else "已关闭远程车控开关"
+            )
+        }
+        return true
+    }
+
+    suspend fun executeAction(
+        action: String,
+        params: Map<String, Any?> = emptyMap(),
+        pinCode: String = ""
+    ): RemoteControlResult = execMutex.withLock {
+        val cleanedPin = pinCode.trim()
+        if (cleanedPin.isNotEmpty()) {
+            SecretMasker.register(cleanedPin)
+        }
+
+        val nowMs = clock.instant().toEpochMilli()
+        val nowIsoStr = nowIso()
+        val todayStr = LocalDate.now(clock.withZone(localDateZone)).toString()
+
+        fun failLocal(msg: String): RemoteControlResult {
+            val safeMsg = redactPin(msg, cleanedPin)
+            val res = RemoteControlResult(
+                ok = false,
+                action = action,
+                actionLabel = RemoteControlEngine.REMOTE_CONTROL_ACTIONS[action]?.label ?: action,
+                commandStatus = "failed",
+                message = safeMsg,
+                executedAtIso = nowIsoStr
+            )
+            _uiState.update {
+                it.copy(
+                    isExecuting = false,
+                    lastResult = res,
+                    errorMessage = safeMsg,
+                    cooldownRemainingSec = computeCooldownRemainingSec()
+                )
+            }
+            return res
+        }
+
+        val config = configStore.load()
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            return failLocal("当前处于云端联动模式，已禁止本机直连控车防顶号")
+        }
+        if (config.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION) {
+            return failLocal("请先完成远程车控免责条款确认")
+        }
+        if (!config.remoteControlEnabledByUser) {
+            return failLocal("远程车控开关已关闭，请先开启")
+        }
+        if (config.gricSecret.isBlank()) {
+            return failLocal("未配置 GRIC 车联密钥（gricSecret）")
+        }
+        val state = stateStore.load()
+        if (state.loggedOut || state.authInvalid) {
+            return failLocal("领克登录态已失效或已登出，请先重新登录")
+        }
+
+        // Validate action & params before consuming cooldown or quota
+        try {
+            RemoteControlEngine.validateParams(action, params)
+        } catch (e: IllegalArgumentException) {
+            return failLocal(e.message ?: "参数校验失败")
+        }
+
+        val cooldownRem = computeCooldownRemainingSec(nowMs)
+        if (cooldownRem > 0) {
+            return failLocal("操作过于频繁，请在 ${cooldownRem} 秒后再试")
+        }
+
+        val cache = vehicleCacheStore.load()
+        val seededToday = cache.remoteControlLogs.count { it.executedAtIso.startsWith(todayStr) }
+        val currentUsed = maxOf(dailyManualCounts[todayStr] ?: 0, seededToday)
+        if (currentUsed >= MAX_DAILY_MANUAL_CONTROLS) {
+            return failLocal("今日手动远程车控次数已达上限（$MAX_DAILY_MANUAL_CONTROLS 次/日）")
+        }
+
+        _uiState.update { it.copy(isExecuting = true, errorMessage = "", statusMessage = "正在下发车控指令…") }
+
+        val selectedVehicle = currentCachedVehicle(cache)
+        val result = remoteControlEngine.execute(
+            gricSecret = config.gricSecret,
+            action = action,
+            params = params,
+            pinCode = cleanedPin,
+            lynkcoAppsecret = config.lynkcoAppsecret,
+            vehicle = selectedVehicle,
+            pollResult = true,
+            pollAttempts = 3,
+            pollIntervalMs = 2_000L
+        )
+
+        lastManualControlAtMs = clock.instant().toEpochMilli()
+        val nextUsed = currentUsed + 1
+        dailyManualCounts[todayStr] = nextUsed
+
+        val safeMsg = redactPin(result.message, cleanedPin)
+        val safeResult = result.copy(message = safeMsg)
+
+        val auditEntry = RemoteControlAuditEntry(
+            action = safeResult.action,
+            actionLabel = safeResult.actionLabel,
+            serviceId = safeResult.serviceId,
+            sessionId = safeResult.sessionId,
+            commandStatus = safeResult.commandStatus,
+            ok = safeResult.ok,
+            message = safeMsg.take(200),
+            vinMasked = GricCrypto.maskVin(safeResult.vin),
+            executedAtIso = safeResult.executedAtIso.ifEmpty { nowIsoStr }
+        )
+        vehicleCacheStore.appendRemoteControlLog(auditEntry)
+        val updatedLogs = vehicleCacheStore.load().remoteControlLogs
+
+        val pendingSid = if (safeResult.commandStatus == "processing" && safeResult.sessionId.isNotEmpty()) {
+            safeResult.sessionId
+        } else {
+            ""
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                isExecuting = false,
+                lastResult = safeResult,
+                pendingSessionId = pendingSid,
+                auditLogs = updatedLogs,
+                dailyCountUsed = nextUsed,
+                cooldownRemainingSec = computeCooldownRemainingSec(),
+                statusMessage = if (safeResult.ok) safeMsg else "",
+                errorMessage = if (!safeResult.ok) safeMsg else ""
+            )
+        }
+        return safeResult
+    }
+
+    suspend fun pollPendingStatus(sessionId: String): RemoteControlResult {
+        val cleanedSid = sessionId.trim()
+        require(cleanedSid.isNotEmpty()) { "sessionId 不能为空" }
+        val config = configStore.load()
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            val res = RemoteControlResult(
+                ok = false,
+                sessionId = cleanedSid,
+                commandStatus = "failed",
+                message = "当前处于云端联动模式，已禁止本机直连轮询防顶号",
+                executedAtIso = nowIso()
+            )
+            _uiState.update { it.copy(errorMessage = res.message, lastResult = res) }
+            return res
+        }
+        if (config.gricSecret.isBlank()) {
+            val res = RemoteControlResult(
+                ok = false,
+                sessionId = cleanedSid,
+                commandStatus = "failed",
+                message = "未配置 GRIC 密钥",
+                executedAtIso = nowIso()
+            )
+            _uiState.update { it.copy(errorMessage = res.message, lastResult = res) }
+            return res
+        }
+
+        _uiState.update { it.copy(isPolling = true, errorMessage = "") }
+        val cache = vehicleCacheStore.load()
+        val selectedVehicle = currentCachedVehicle(cache)
+        val polled = remoteControlEngine.pollStatus(
+            gricSecret = config.gricSecret,
+            sessionId = cleanedSid,
+            lynkcoAppsecret = config.lynkcoAppsecret,
+            vehicle = selectedVehicle
+        )
+        val stillPending = polled.commandStatus == "processing"
+        _uiState.update { cur ->
+            cur.copy(
+                isPolling = false,
+                lastResult = polled,
+                pendingSessionId = if (stillPending) cleanedSid else "",
+                statusMessage = if (polled.ok) polled.message else "",
+                errorMessage = if (!polled.ok) polled.message else ""
+            )
+        }
+        return polled
+    }
+
+    suspend fun saveDeparturePlan(rawPlan: DeparturePlanConfig): DeparturePlanSaveResult = planMutex.withLock {
+        val normalized = validateAndNormalizePlan(rawPlan)
+        val config = configStore.load()
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            return DeparturePlanSaveResult(
+                ok = false,
+                plan = config.departurePlan,
+                nativeSynced = false,
+                localFallbackActive = false,
+                message = "当前处于云端联动模式，已禁止本机直连保存预约出行防顶号"
+            )
+        }
+        val prevPlan = config.departurePlan
+        val nowIsoStr = nowIso()
+
+        var plan = prevPlan.copy(
+            enabled = normalized.enabled,
+            mode = normalized.mode,
+            time = normalized.time,
+            days = normalized.days,
+            acEnabled = normalized.acEnabled,
+            acMode = normalized.acMode,
+            temperature = normalized.temperature,
+            durationMin = normalized.durationMin,
+            batteryWarm = normalized.batteryWarm,
+            seatHeatDriverLevel = normalized.seatHeatDriverLevel,
+            seatHeatPassengerLevel = normalized.seatHeatPassengerLevel,
+            seatVentDriverLevel = normalized.seatVentDriverLevel,
+            seatVentPassengerLevel = normalized.seatVentPassengerLevel,
+            steeringHeat = normalized.steeringHeat,
+            defrost = normalized.defrost,
+            cabinVentilation = normalized.cabinVentilation,
+            notifyOnRun = normalized.notifyOnRun
+        )
+        if (prevPlan.time != plan.time) {
+            plan = plan.copy(lastLocalRunDate = "")
+        }
+
+        _uiState.update { it.copy(isSavingPlan = true, errorMessage = "") }
+
+        var nativeSynced = false
+        val summaryMsg: String
+        val tryNativeWrite = (plan.enabled && plan.mode in setOf("native_fallback", "native_only")) ||
+            (!plan.enabled && (prevPlan.nativeStatus == "synced" || plan.mode in setOf("native_fallback", "native_only")))
+
+        val vehicle = currentCachedVehicle(vehicleCacheStore.load())
+
+        if (!plan.enabled) {
+            plan = plan.copy(localFallbackActive = false)
+            if (tryNativeWrite && config.gricSecret.isNotBlank()) {
+                val res = runCatching {
+                    gricApiClient.setTravelPlan(
+                        vehicle = vehicle,
+                        plan = plan.copy(
+                            enabled = false,
+                            days = plan.days.ifEmpty { listOf(1) },
+                            acEnabled = false,
+                            batteryWarm = false
+                        ),
+                        gricSecret = config.gricSecret,
+                        lynkcoAppsecret = config.lynkcoAppsecret
+                    )
+                }.getOrElse { exc ->
+                    GricTravelPlanResult(false, SecretMasker.redact(exc.message ?: exc.toString()).take(180), "", "")
+                }
+                plan = plan.copy(
+                    nativeSyncedAtIso = nowIsoStr,
+                    nativeStatus = if (res.ok) "disabled" else "failed",
+                    nativeMessage = SecretMasker.redact(res.message).take(180)
+                )
+            } else {
+                plan = plan.copy(
+                    nativeStatus = "idle",
+                    nativeMessage = "已关闭预约出行"
+                )
+            }
+            summaryMsg = "预约出行已关闭"
+        } else if (plan.mode == "cloud_only") {
+            val hasComfort = plan.hasAnyLocalComfortAction()
+            plan = plan.copy(
+                nativeStatus = "skipped",
+                nativeMessage = "已选择本地定时模式，由本机按时启动空调/加热/通风",
+                nativeSyncedAtIso = "",
+                localFallbackActive = hasComfort
+            )
+            summaryMsg = "已启用本地定时出发准备（${plan.time}），不调用原车预约接口"
+        } else {
+            val res = if (config.gricSecret.isNotBlank()) {
+                runCatching {
+                    gricApiClient.setTravelPlan(
+                        vehicle = vehicle,
+                        plan = plan,
+                        gricSecret = config.gricSecret,
+                        lynkcoAppsecret = config.lynkcoAppsecret
+                    )
+                }.getOrElse { exc ->
+                    GricTravelPlanResult(false, SecretMasker.redact(exc.message ?: exc.toString()).take(180), "", "")
+                }
+            } else {
+                GricTravelPlanResult(false, "未配置 GRIC 密钥", "", "")
+            }
+
+            if (res.ok) {
+                nativeSynced = true
+                plan = plan.copy(
+                    nativeSyncedAtIso = nowIsoStr,
+                    nativeStatus = "synced",
+                    nativeMessage = SecretMasker.redact(res.message.ifEmpty { "原车预约出行已同步" }).take(180),
+                    localFallbackActive = false
+                )
+                summaryMsg = "原车预约出行已同步（${plan.time}），无需本地兜底"
+            } else {
+                val errTxt = SecretMasker.redact(res.message.ifEmpty { "原车预约出行接口不可用" }).take(180)
+                if (plan.mode == "native_fallback") {
+                    if (plan.hasAnyLocalComfortAction()) {
+                        plan = plan.copy(
+                            nativeSyncedAtIso = nowIsoStr,
+                            nativeStatus = "failed",
+                            nativeMessage = errTxt,
+                            localFallbackActive = true
+                        )
+                        summaryMsg = "原车接口不可用（$errTxt），已自动切换为本地定时启动空调/加热/通风兜底"
+                    } else {
+                        plan = plan.copy(
+                            nativeSyncedAtIso = nowIsoStr,
+                            nativeStatus = "failed",
+                            nativeMessage = errTxt,
+                            localFallbackActive = false
+                        )
+                        summaryMsg = "原车接口不可用（$errTxt），且当前仅勾选了原车电池预热，无本地可执行的空调/加热/通风项，无法启用本地兜底"
+                    }
+                } else {
+                    plan = plan.copy(
+                        nativeSyncedAtIso = nowIsoStr,
+                        nativeStatus = "failed",
+                        nativeMessage = errTxt,
+                        localFallbackActive = false
+                    )
+                    summaryMsg = "原车预约出行同步失败：$errTxt"
+                }
+            }
+        }
+
+        configStore.update { it.copy(departurePlan = plan) }
+        onDepartureScheduleChanged(plan)
+
+        val saveOk = !plan.enabled || nativeSynced || plan.localFallbackActive
+        _uiState.update { cur ->
+            cur.copy(
+                isSavingPlan = false,
+                departurePlan = plan,
+                statusMessage = if (saveOk) summaryMsg else "",
+                errorMessage = if (!saveOk) summaryMsg else ""
+            )
+        }
+        return DeparturePlanSaveResult(
+            ok = saveOk,
+            plan = plan,
+            nativeSynced = nativeSynced,
+            localFallbackActive = plan.localFallbackActive,
+            message = summaryMsg
+        )
+    }
+
+    suspend fun runDeparturePlanActions(
+        scheduled: Boolean,
+        ignoreManualCooldownForSequence: Boolean = true,
+        interActionDelayMs: Long = 1_500L
+    ): DepartureRunResult = execMutex.withLock {
+        val nowIsoStr = nowIso()
+        val todayStr = LocalDate.now(clock.withZone(localDateZone)).toString()
+
+        fun skip(msg: String): DepartureRunResult {
+            val res = DepartureRunResult(
+                ok = false,
+                status = "skipped",
+                summary = msg,
+                executedAtIso = nowIsoStr,
+                actionResults = emptyList()
+            )
+            _uiState.update { it.copy(isRunningPlan = false, lastDepartureRunResult = res, statusMessage = msg) }
+            return res
+        }
+
+        val initialConfig = configStore.load()
+        if (initialConfig.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            return skip("当前处于云端联动模式，已禁止本机执行预约出行防顶号")
+        }
+        if (initialConfig.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION) {
+            return skip("未完成远程车控免责确认，跳过预约出行执行")
+        }
+        if (!initialConfig.remoteControlEnabledByUser) {
+            return skip("用户已关闭远程车控开关，跳过预约出行执行")
+        }
+        if (initialConfig.gricSecret.isBlank()) {
+            return skip("未配置 gricSecret，跳过预约出行执行")
+        }
+        val initialState = stateStore.load()
+        if (initialState.loggedOut || initialState.authInvalid) {
+            return skip("领克账号已登出或鉴权失效，跳过预约出行执行")
+        }
+
+        var plan = initialConfig.departurePlan
+        if (scheduled) {
+            if (!plan.enabled || !plan.localFallbackActive) {
+                return skip("未启用本地预约出行兜底，跳过执行")
+            }
+            if (plan.lastLocalRunDate == todayStr) {
+                return skip("今日预约出行已执行，幂等跳过")
+            }
+        } else if (!ignoreManualCooldownForSequence) {
+            val rem = computeCooldownRemainingSec()
+            if (rem > 0) {
+                return skip("操作过于频繁，请在 ${rem} 秒后再试")
+            }
+        }
+
+        val actions = buildDepartureComfortActions(plan)
+        if (actions.isEmpty()) {
+            val msg = "当前预约出行未勾选任何本地可执行舒适控制动作"
+            if (scheduled) {
+                val updated = plan.copy(
+                    lastLocalRunAtIso = nowIsoStr,
+                    lastLocalRunStatus = "skipped",
+                    lastLocalRunSummary = msg
+                )
+                configStore.update { it.copy(departurePlan = updated) }
+            }
+            return skip(msg)
+        }
+
+        // Atomically claim today's run date BEFORE dispatching any vehicle command
+        if (scheduled) {
+            plan = plan.copy(
+                lastLocalRunDate = todayStr,
+                lastLocalRunAtIso = nowIsoStr,
+                lastLocalRunStatus = "running"
+            )
+            configStore.update { it.copy(departurePlan = plan) }
+        }
+
+        _uiState.update { it.copy(isRunningPlan = true, errorMessage = "", statusMessage = "正在执行预约出行控制…") }
+
+        val cache = vehicleCacheStore.load()
+        val selectedVehicle = currentCachedVehicle(cache)
+        val results = mutableListOf<RemoteControlResult>()
+        var okCount = 0
+        var failCount = 0
+
+        for ((idx, item) in actions.withIndex()) {
+            if (idx > 0) {
+                val liveConfig = configStore.load()
+                val liveState = stateStore.load()
+                if (!liveConfig.remoteControlEnabledByUser ||
+                    liveConfig.remoteControlDisclaimerVersion != REMOTE_CONTROL_DISCLAIMER_VERSION ||
+                    liveState.loggedOut ||
+                    liveState.authInvalid
+                ) {
+                    failCount += 1
+                    results.add(
+                        RemoteControlResult(
+                            ok = false,
+                            action = item.action,
+                            actionLabel = item.label,
+                            commandStatus = "failed",
+                            message = "安全开关已关闭或鉴权失效，中止后续动作",
+                            executedAtIso = nowIso()
+                        )
+                    )
+                    break
+                }
+                if (interActionDelayMs > 0L) {
+                    sleepFn(interActionDelayMs)
+                }
+            }
+
+            val cfg = configStore.load()
+            val res = remoteControlEngine.execute(
+                gricSecret = cfg.gricSecret,
+                action = item.action,
+                params = item.params,
+                lynkcoAppsecret = cfg.lynkcoAppsecret,
+                vehicle = selectedVehicle,
+                pollResult = false
+            )
+            val tagged = res.copy(actionLabel = item.label)
+            results.add(tagged)
+            if (tagged.ok) okCount += 1 else failCount += 1
+
+            vehicleCacheStore.appendRemoteControlLog(
+                RemoteControlAuditEntry(
+                    action = tagged.action,
+                    actionLabel = tagged.actionLabel,
+                    serviceId = tagged.serviceId,
+                    sessionId = tagged.sessionId,
+                    commandStatus = tagged.commandStatus,
+                    ok = tagged.ok,
+                    message = SecretMasker.redact(tagged.message).take(200),
+                    vinMasked = GricCrypto.maskVin(tagged.vin),
+                    executedAtIso = tagged.executedAtIso.ifEmpty { nowIsoStr }
+                )
+            )
+        }
+
+        val runStatus = when {
+            okCount == actions.size && failCount == 0 -> "ok"
+            okCount > 0 -> "partial"
+            else -> "failed"
+        }
+        val detailStr = results.joinToString("；") { r ->
+            if (r.ok) "${r.actionLabel}: ✓" else "${r.actionLabel}: ✗(${r.message})"
+        }
+        val summaryText = SecretMasker.redact("预约出行准备（$okCount/${actions.size} 成功）：$detailStr").take(280)
+
+        val latestCfg = configStore.update { cur ->
+            val p = cur.departurePlan
+            cur.copy(
+                departurePlan = p.copy(
+                    lastLocalRunDate = if (scheduled) todayStr else p.lastLocalRunDate,
+                    lastLocalRunAtIso = nowIsoStr,
+                    lastLocalRunStatus = runStatus,
+                    lastLocalRunSummary = summaryText
+                )
+            )
+        }
+
+        val dispatcher = notificationDispatcher
+        if (latestCfg.departurePlan.notifyOnRun && dispatcher != null) {
+            val tag = when (runStatus) {
+                "ok" -> "完成"
+                "partial" -> "部分完成"
+                else -> "未成功"
+            }
+            runCatching {
+                dispatcher.dispatch(
+                    config = latestCfg,
+                    title = "领克预约出行准备$tag",
+                    body = "触发方式：${if (scheduled) "定时兜底" else "手动试跑"}\n计划时刻：${latestCfg.departurePlan.time}\n执行汇总：$summaryText"
+                )
+            }
+        }
+
+        val runResult = DepartureRunResult(
+            ok = okCount > 0,
+            status = runStatus,
+            summary = summaryText,
+            executedAtIso = nowIsoStr,
+            actionResults = results
+        )
+        val updatedLogs = vehicleCacheStore.load().remoteControlLogs
+        _uiState.update { cur ->
+            cur.copy(
+                isRunningPlan = false,
+                departurePlan = latestCfg.departurePlan,
+                lastDepartureRunResult = runResult,
+                auditLogs = updatedLogs,
+                statusMessage = if (runResult.ok) summaryText else "",
+                errorMessage = if (!runResult.ok) summaryText else ""
+            )
+        }
+        return runResult
+    }
+
+    companion object {
+        const val MANUAL_COOLDOWN_MS = 10_000L
+        const val MAX_DAILY_MANUAL_CONTROLS = 30
+        const val CLOUD_DISCLAIMER_WAIT_SEC = 50
+
+        fun buildDepartureComfortActions(plan: DeparturePlanConfig): List<PlannedComfortAction> {
+            val dur = plan.durationMin.coerceIn(5, 30)
+            val temp = ((plan.temperature.coerceIn(15.5, 30.0) * 10.0).roundToLong() / 10.0)
+            val actions = mutableListOf<PlannedComfortAction>()
+            if (plan.acEnabled) {
+                when (plan.acMode) {
+                    "rapid_warm" -> actions.add(
+                        PlannedComfortAction("rapid_warm", mapOf("enable" to true, "durationMin" to dur), "极速升温")
+                    )
+                    "rapid_cool" -> actions.add(
+                        PlannedComfortAction("rapid_cool", mapOf("enable" to true, "durationMin" to dur), "极速降温")
+                    )
+                    else -> actions.add(
+                        PlannedComfortAction(
+                            "climate_start",
+                            mapOf("temperature" to temp, "durationMin" to dur),
+                            "远程空调 ${String.format(Locale.US, "%.1f", temp)}°C"
+                        )
+                    )
+                }
+            }
+            if (plan.seatHeatDriverLevel > 0) {
+                actions.add(
+                    PlannedComfortAction(
+                        "seat_heat",
+                        mapOf("seat" to "driver", "level" to plan.seatHeatDriverLevel, "durationMin" to dur),
+                        "主驾座椅加热 ${plan.seatHeatDriverLevel}档"
+                    )
+                )
+            }
+            if (plan.seatHeatPassengerLevel > 0) {
+                actions.add(
+                    PlannedComfortAction(
+                        "seat_heat",
+                        mapOf("seat" to "passenger", "level" to plan.seatHeatPassengerLevel, "durationMin" to dur),
+                        "副驾座椅加热 ${plan.seatHeatPassengerLevel}档"
+                    )
+                )
+            }
+            if (plan.seatVentDriverLevel > 0) {
+                actions.add(
+                    PlannedComfortAction(
+                        "seat_ventilation",
+                        mapOf("seat" to "driver", "level" to plan.seatVentDriverLevel, "durationMin" to dur),
+                        "主驾座椅通风 ${plan.seatVentDriverLevel}档"
+                    )
+                )
+            }
+            if (plan.seatVentPassengerLevel > 0) {
+                actions.add(
+                    PlannedComfortAction(
+                        "seat_ventilation",
+                        mapOf("seat" to "passenger", "level" to plan.seatVentPassengerLevel, "durationMin" to dur),
+                        "副驾座椅通风 ${plan.seatVentPassengerLevel}档"
+                    )
+                )
+            }
+            if (plan.steeringHeat) {
+                actions.add(
+                    PlannedComfortAction("steering_heat", mapOf("enable" to true, "durationMin" to dur), "方向盘加热")
+                )
+            }
+            if (plan.defrost) {
+                actions.add(
+                    PlannedComfortAction("defrost", mapOf("enable" to true, "durationMin" to dur), "前风挡除霜")
+                )
+            }
+            if (plan.cabinVentilation) {
+                actions.add(
+                    PlannedComfortAction("cabin_ventilation", mapOf("enable" to true, "durationMin" to dur), "座舱通风")
+                )
+            }
+            return actions
+        }
+
+        fun validateAndNormalizePlan(plan: DeparturePlanConfig): DeparturePlanConfig {
+            val mode = plan.mode.trim().lowercase(Locale.US)
+            require(mode in VALID_DEPARTURE_MODES) { "不支持的预约策略模式：$mode" }
+            val acMode = plan.acMode.trim().lowercase(Locale.US)
+            require(acMode in VALID_DEPARTURE_AC_MODES) { "不支持的空调模式：$acMode" }
+
+            val timeParts = plan.time.trim().split(':')
+            require(
+                timeParts.size == 2 &&
+                    timeParts[0].length == 2 &&
+                    timeParts[1].length == 2 &&
+                    timeParts[0].all { it.isDigit() } &&
+                    timeParts[1].all { it.isDigit() }
+            ) { "time 格式须为 HH:MM：${plan.time}" }
+            val hour = timeParts[0].toInt()
+            val minute = timeParts[1].toInt()
+            require(hour in 0..23 && minute in 0..59) { "time 时刻越界：${plan.time}" }
+            val formattedTime = String.format(Locale.US, "%02d:%02d", hour, minute)
+
+            require(plan.days.all { it in 1..7 }) { "星期选项须为 1..7 的整数" }
+            val days = plan.days.distinct().sorted()
+
+            require(!plan.temperature.isNaN() && !plan.temperature.isInfinite() && plan.temperature in 15.5..30.0) {
+                "temperature 须在 15.5 ~ 30.0°C 之间"
+            }
+            val temp = (plan.temperature * 10.0).roundToLong() / 10.0
+            require(plan.durationMin in 5..30) { "durationMin 须为 5 ~ 30 的整数" }
+            require(plan.seatHeatDriverLevel in 0..3) { "主驾座椅加热档位须为 0..3" }
+            require(plan.seatHeatPassengerLevel in 0..3) { "副驾座椅加热档位须为 0..3" }
+            require(plan.seatVentDriverLevel in 0..3) { "主驾座椅通风档位须为 0..3" }
+            require(plan.seatVentPassengerLevel in 0..3) { "副驾座椅通风档位须为 0..3" }
+            require(!(plan.seatHeatDriverLevel > 0 && plan.seatVentDriverLevel > 0)) {
+                "主驾座椅不能同时开启加热和通风"
+            }
+            require(!(plan.seatHeatPassengerLevel > 0 && plan.seatVentPassengerLevel > 0)) {
+                "副驾座椅不能同时开启加热和通风"
+            }
+
+            val normalized = plan.copy(
+                mode = mode,
+                acMode = acMode,
+                time = formattedTime,
+                days = days,
+                temperature = temp
+            )
+            if (normalized.enabled) {
+                require(normalized.days.isNotEmpty()) { "启用预约出行时至少须选择一个重复星期（1..7）" }
+                val hasLocal = normalized.hasAnyLocalComfortAction()
+                val hasNative = normalized.acEnabled || normalized.batteryWarm
+                if (mode == "cloud_only") {
+                    require(hasLocal) {
+                        "仅本地定时模式不支持单独原车电池预热，请至少开启一项空调、座椅加热/通风、方向盘加热、除霜或座舱通风"
+                    }
+                } else {
+                    require(hasLocal || hasNative) {
+                        "启用预约出行时请至少开启一项空调、电池预热、加热、通风或除霜功能"
+                    }
+                }
+            }
+            return normalized
+        }
+    }
+
+    fun startExternalDisclaimerCountdown(
+        scope: CoroutineScope,
+        waitSec: Int,
+        alreadyAccepted: Boolean = false
+    ) {
+        cloudDisclaimerSynced = true
+        if (alreadyAccepted || waitSec <= 0) {
+            countdownJob?.cancel()
+            activeCountdownTargetWaitSec = 0
+            cloudDisclaimerAccepted = alreadyAccepted
+            _uiState.update {
+                it.copy(
+                    disclaimerAccepted = alreadyAccepted,
+                    disclaimerCountdownRemainingSec = 0,
+                    disclaimerCanAccept = true
+                )
+            }
+            return
+        }
+        if (countdownJob?.isActive == true &&
+            activeCountdownTargetWaitSec == waitSec &&
+            _uiState.value.disclaimerCountdownRemainingSec in 1..waitSec
+        ) {
+            return
+        }
+        countdownJob?.cancel()
+        activeCountdownTargetWaitSec = waitSec
+        cloudDisclaimerAccepted = false
+        _uiState.update {
+            it.copy(
+                disclaimerAccepted = false,
+                disclaimerCountdownRemainingSec = waitSec,
+                disclaimerCanAccept = false
+            )
+        }
+        countdownJob = scope.launch {
+            var remaining = waitSec
+            while (remaining > 0) {
+                sleepFn(1_000L)
+                remaining -= 1
+                _uiState.update { cur ->
+                    cur.copy(
+                        disclaimerCountdownRemainingSec = remaining,
+                        disclaimerCanAccept = remaining <= 0
+                    )
+                }
+            }
+        }
+    }
+
+    fun applyExternalDisclaimerState(
+        accepted: Boolean,
+        enabledByUser: Boolean,
+        dailyUsed: Int? = null,
+        dailyLimit: Int? = null,
+        departurePlan: DeparturePlanConfig? = null
+    ) {
+        cloudDisclaimerSynced = true
+        cloudDisclaimerAccepted = accepted
+        cloudEnabledByUser = enabledByUser
+        if (accepted) {
+            countdownJob?.cancel()
+            activeCountdownTargetWaitSec = 0
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                disclaimerAccepted = accepted,
+                disclaimerCountdownRemainingSec = if (accepted) 0 else cur.disclaimerCountdownRemainingSec,
+                disclaimerCanAccept = accepted || cur.disclaimerCountdownRemainingSec <= 0,
+                enabledByUser = enabledByUser,
+                dailyCountUsed = dailyUsed ?: cur.dailyCountUsed,
+                dailyCountLimit = dailyLimit ?: cur.dailyCountLimit,
+                departurePlan = departurePlan ?: cur.departurePlan
+            )
+        }
+    }
+
+    fun setExternalFlags(
+        isExecuting: Boolean? = null,
+        isPolling: Boolean? = null,
+        isSavingPlan: Boolean? = null,
+        isRunningPlan: Boolean? = null
+    ) {
+        _uiState.update { cur ->
+            cur.copy(
+                isExecuting = isExecuting ?: cur.isExecuting,
+                isPolling = isPolling ?: cur.isPolling,
+                isSavingPlan = isSavingPlan ?: cur.isSavingPlan,
+                isRunningPlan = isRunningPlan ?: cur.isRunningPlan
+            )
+        }
+    }
+
+    fun applyExternalControlResult(
+        result: RemoteControlResult,
+        recordAudit: Boolean = true,
+        dailyUsed: Int? = null,
+        dailyLimit: Int? = null
+    ) {
+        if (recordAudit) {
+            runCatching {
+                vehicleCacheStore.appendRemoteControlLog(
+                    RemoteControlAuditEntry(
+                        action = result.action,
+                        actionLabel = result.actionLabel,
+                        serviceId = result.serviceId,
+                        sessionId = result.sessionId,
+                        commandStatus = result.commandStatus,
+                        ok = result.ok,
+                        message = SecretMasker.redact(result.message).take(200),
+                        vinMasked = GricCrypto.maskVin(result.vin),
+                        executedAtIso = result.executedAtIso.ifEmpty { nowIso() }
+                    )
+                )
+            }
+        }
+        val logs = runCatching { vehicleCacheStore.load().remoteControlLogs }.getOrDefault(_uiState.value.auditLogs)
+        val pendingSid = if (result.commandStatus == "processing" && result.sessionId.isNotBlank()) {
+            result.sessionId
+        } else {
+            ""
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                isExecuting = false,
+                isPolling = false,
+                lastResult = result,
+                pendingSessionId = pendingSid,
+                auditLogs = logs,
+                dailyCountUsed = dailyUsed ?: cur.dailyCountUsed,
+                dailyCountLimit = dailyLimit ?: cur.dailyCountLimit,
+                statusMessage = if (result.ok) result.message else "",
+                errorMessage = if (!result.ok) result.message else ""
+            )
+        }
+    }
+
+    private fun computeCooldownRemainingSec(nowMs: Long = clock.instant().toEpochMilli()): Int {
+        val last = lastManualControlAtMs
+        if (last <= 0L) return 0
+        val elapsed = nowMs - last
+        if (elapsed >= MANUAL_COOLDOWN_MS || elapsed < 0L) return 0
+        return ((MANUAL_COOLDOWN_MS - elapsed + 999L) / 1_000L).toInt()
+    }
+
+    private fun currentCachedVehicle(cache: VehicleCacheData): GricVehicleSummary? {
+        val snap = cache.lastVehicleSnapshot ?: return null
+        return snap.gricVehicleDetail
+            ?: snap.gricVehicles.firstOrNull { it.defaultCarFlag }
+            ?: snap.gricVehicles.firstOrNull()
+    }
+
+    private fun nowIso(): String =
+        DateTimeFormatter.ISO_OFFSET_DATE_TIME
+            .withZone(LynkCoClock.CHINA_ZONE)
+            .format(clock.instant())
+
+    private fun redactPin(text: String, pinCode: String): String {
+        var out = SecretMasker.redact(text)
+        if (pinCode.isNotEmpty() && pinCode in out) {
+            out = out.replace(pinCode, "***")
+        }
+        return out
+    }
+}

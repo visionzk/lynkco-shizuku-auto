@@ -24,8 +24,8 @@ android {
         applicationId = "io.github.lkyauto.lynkco"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.1.1"
+        versionCode = 10
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -113,6 +113,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.biometric:biometric:1.1.0")
 
     // Shizuku API v13 (AIDL UserService, zero Shizuku.newProcess)
     implementation("dev.rikka.shizuku:api:13.1.5")
@@ -120,6 +121,12 @@ dependencies {
 
     // Bundled Offline Chinese OCR (zero Google Play Services dependency)
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+
+    // Offline QR Code scanning & decoding (CameraX + ZXing core)
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
 
     // HTTP, JSON, Coroutines
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

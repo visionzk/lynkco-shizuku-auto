@@ -160,6 +160,28 @@ def _validate_http_url(url: str, *, env_name: str) -> str:
     return cleaned.rstrip("/")
 
 
+def validate_desktop_external_url(url: str, *, env_name: str = "DESKTOP_EXTERNAL_URL") -> str:
+    """校验桌面端可选外网访问地址（http/https，允许 Tailscale/反向代理，阻断云元数据主机）。"""
+    if not isinstance(url, str):
+        raise ValueError(f"{env_name} 必须为字符串")
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    if any(ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{env_name} 包含非法控制字符")
+    normalized = _validate_http_url(cleaned, env_name=env_name)
+    parsed = urlparse(normalized)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{env_name} 端口号非法") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{env_name} 端口号超出范围")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"{env_name} 不允许包含查询参数或片段")
+    return normalized
+
+
 def _env_str(source: Mapping[str, str], name: str, default: str = "") -> str:
     raw = source.get(name)
     if isinstance(raw, str) and raw.strip():
@@ -237,6 +259,9 @@ class ServerConfig:
     manual_daily_limit: int
     scheduler_poll_interval_sec: int
     invite_ed25519_private_key: str = ""
+    desktop_lan_access: bool = False
+    desktop_external_url: str = ""
+    desktop_port: int = 8100
 
 
 def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
@@ -266,7 +291,7 @@ def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
     public_base_url = _validate_http_url(raw_public_url, env_name="PUBLIC_BASE_URL")
 
     is_public = run_mode == "public"
-    require_invite_code = True if is_public else _env_bool(source, "REQUIRE_INVITE_CODE", False)
+    require_invite_code = _env_bool(source, "REQUIRE_INVITE_CODE", is_public)
     cookie_secure = True if is_public else _env_bool(source, "COOKIE_SECURE", False)
     max_accounts = _env_int(
         source,
@@ -312,6 +337,16 @@ def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
     )
 
     invite_ed25519_private_key = _env_str(source, "INVITE_ED25519_PRIVATE_KEY")
+    desktop_lan_access = _env_bool(source, "DESKTOP_LAN_ACCESS", False)
+    raw_desktop_external = _env_str(source, "DESKTOP_EXTERNAL_URL")
+    desktop_external_url = (
+        validate_desktop_external_url(raw_desktop_external, env_name="DESKTOP_EXTERNAL_URL")
+        if raw_desktop_external
+        else ""
+    )
+    desktop_port = _env_int(source, "DESKTOP_PORT", 8100, min_value=1)
+    if desktop_port > 65535:
+        raise ValueError(f"环境变量 DESKTOP_PORT 不能大于 65535：{desktop_port}")
 
     for secret_val in (
         raw_master_key,
@@ -341,4 +376,7 @@ def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
         manual_daily_limit=manual_daily_limit,
         scheduler_poll_interval_sec=scheduler_poll_interval_sec,
         invite_ed25519_private_key=invite_ed25519_private_key,
+        desktop_lan_access=desktop_lan_access,
+        desktop_external_url=desktop_external_url,
+        desktop_port=desktop_port,
     )

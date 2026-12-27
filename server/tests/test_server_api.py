@@ -798,7 +798,7 @@ class TestServerAPI(unittest.TestCase):
             self.assertEqual(r_lock.status_code, 429)
             self.assertTrue(r_lock.headers.get("Retry-After"))
 
-            # 从另一 IP 登录成功，检验 public 拒绝关闭邀请码及邀请码 CRUD
+            # 从另一 IP 登录成功，检验 public 默认开启邀请码、支持动态关闭与重开及邀请码 CRUD
             other_ip_headers = {**headers, "X-Real-IP": "203.0.113.88"}
             self.assertEqual(
                 client.post(
@@ -808,14 +808,24 @@ class TestServerAPI(unittest.TestCase):
                 ).status_code,
                 200,
             )
-            self.assertEqual(
-                client.put(
-                    "/api/admin/settings",
-                    json={"require_invite_code": False},
-                    headers=other_ip_headers,
-                ).status_code,
-                400,
+            self.assertTrue(client.get("/api/public/info").json()["require_invite_code"])
+            r_pub_off = client.put(
+                "/api/admin/settings",
+                json={"require_invite_code": False},
+                headers=other_ip_headers,
             )
+            self.assertEqual(r_pub_off.status_code, 200, r_pub_off.text)
+            self.assertFalse(r_pub_off.json()["settings"]["require_invite_code"])
+            self.assertFalse(client.get("/api/public/info").json()["require_invite_code"])
+
+            r_pub_on = client.patch(
+                "/api/admin/settings",
+                json={"require_invite_code": True},
+                headers=other_ip_headers,
+            )
+            self.assertEqual(r_pub_on.status_code, 200, r_pub_on.text)
+            self.assertTrue(r_pub_on.json()["settings"]["require_invite_code"])
+            self.assertTrue(client.get("/api/public/info").json()["require_invite_code"])
 
             created = client.post(
                 "/api/admin/invites",

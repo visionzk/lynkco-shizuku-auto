@@ -584,10 +584,10 @@ class TestOtaAdminApi(unittest.TestCase):
                 {
                     "schemaVersion": 1,
                     "target": "server",
-                    "version": "1.9.0",
-                    "tag": "server-v1.9.0",
+                    "version": "9.9.0",
+                    "tag": "server-v9.9.0",
                     "releaseNotes": "新版本测试",
-                    "artifactFile": "cloudcheck-server-server-v1.9.0.tar.gz",
+                    "artifactFile": "cloudcheck-server-server-v9.9.0.tar.gz",
                     "sha256": "c" * 64,
                     "bytes": 2048,
                     "mirrors": [{"id": "cnb", "name": "CNB", "url": "https://cnb.example.test/p.tar.gz"}],
@@ -599,12 +599,12 @@ class TestOtaAdminApi(unittest.TestCase):
         chk = self.client.post("/api/admin/ota/check", json={"channel": "auto"}, headers=headers)
         self.assertEqual(chk.status_code, 200, chk.text)
         self.assertTrue(chk.json()["update_available"])
-        self.assertEqual(chk.json()["latest_version"], "1.9.0")
+        self.assertEqual(chk.json()["latest_version"], "9.9.0")
 
         # Docker 只读容器阻止原地 apply -> 403
         denied = self.client.post(
             "/api/admin/ota/apply",
-            json={"auto_restart": True, "expected_version": "1.9.0"},
+            json={"auto_restart": True, "expected_version": "9.9.0"},
             headers=headers,
         )
         self.assertEqual(denied.status_code, 403)
@@ -615,14 +615,14 @@ class TestOtaAdminApi(unittest.TestCase):
 
     def test_docker_overlay_api_apply_allowed_when_enabled(self) -> None:
         headers = self._admin_login()
-        tar_path = self.tmp / "docker-api-v1.9.1.tar.gz"
+        tar_path = self.tmp / "docker-api-v9.9.1.tar.gz"
         sha, sz = _make_tarball(
             tar_path,
             {
                 "src/__init__.py": b"",
-                "src/lynkco/common.py": b"VAL = '1.9.1'\n",
-                "server/main.py": b"VER = '1.9.1'\n",
-                "server/version.py": b'APP_VERSION = "1.9.1"\n',
+                "src/lynkco/common.py": b"VAL = '9.9.1'\n",
+                "server/main.py": b"VER = '9.9.1'\n",
+                "server/version.py": b'APP_VERSION = "9.9.1"\n',
                 "requirements-server.txt": b"fastapi==0.168.1\n",
             },
         )
@@ -638,8 +638,8 @@ class TestOtaAdminApi(unittest.TestCase):
                     {
                         "schemaVersion": 1,
                         "target": "server",
-                        "version": "1.9.1",
-                        "tag": "server-v1.9.1",
+                        "version": "9.9.1",
+                        "tag": "server-v9.9.1",
                         "releaseNotes": "Docker 热更新测试",
                         "artifactFile": tar_path.name,
                         "sha256": sha,
@@ -667,7 +667,7 @@ class TestOtaAdminApi(unittest.TestCase):
 
             apply_res = self.client.post(
                 "/api/admin/ota/apply",
-                json={"auto_restart": True, "expected_version": "1.9.1"},
+                json={"auto_restart": True, "expected_version": "9.9.1"},
                 headers=headers,
             )
             self.assertEqual(apply_res.status_code, 200, apply_res.text)

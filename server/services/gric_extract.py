@@ -27,11 +27,15 @@ from server.db import Database
 from server.services.app_secrets import AppSecretsService
 from src.lynkco.common import env_value, redact_text, register_secret_value
 from src.lynkco.gric_seal import (
+    DEFAULT_GITHUB_OAUTH_CLIENT_ID,
     fingerprint_public_key,
     generate_ephemeral_keypair,
+    resolve_github_oauth_client_id,
     unseal_gric_payload,
 )
 
+DEFAULT_GITHUB_API_BASE = "https://api.github.com"
+DEFAULT_GITHUB_OAUTH_BASE = "https://github.com"
 DEFAULT_GITHUB_REPO = "zimiaonei/lynkco-shizuku-auto"
 DEFAULT_GITHUB_REF = "master"
 WORKFLOW_FILENAME = "extract-gric-secret.yml"
@@ -40,8 +44,28 @@ _SETTINGS_KEY = "gric_extract_gh_config_enc"
 _MAX_ARTIFACT_ZIP_BYTES = 256 * 1024
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _REF_RE = re.compile(r"^[A-Za-z0-9_./-]{1,128}$")
+_OAUTH_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
+_DEFAULT_DEVICE_SCOPE = "public_repo workflow"
 _VALID_SYSIMG_APIS = frozenset({"31", "30", "34", "33"})
 DEFAULT_SYSIMG_API = "31"
+
+
+def _gh_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _validate_sysimg_and_apk(sysimg_api: str, apk_version: str) -> tuple[str, str]:
+    api_val = str(sysimg_api or DEFAULT_SYSIMG_API).strip()
+    if api_val not in _VALID_SYSIMG_APIS:
+        raise ValueError("sysimg_api 仅支持 31 / 30 / 34 / 33")
+    ver_val = str(apk_version or "").strip()
+    if ver_val and not re.fullmatch(r"v?\d+\.\d+\.\d+", ver_val, flags=re.IGNORECASE):
+        raise ValueError("apk_version 格式非法（示例：4.3.3）")
+    return api_val, ver_val
 
 
 def _parse_iso_ts(raw: Any) -> float:
@@ -94,6 +118,7 @@ class GricExtractService:
         self.clock = clock
         self._lock = threading.Lock()
         self._session: dict[str, Any] | None = None
+        self._ephemeral_gh_token: str = ""
 
     def set_result_callback(self, callback: Callable[[str], None] | None) -> None:
         """注册桌面托盘/本地通知回调，在后台自动提取结束时推送脱敏状态。"""
@@ -103,11 +128,30 @@ class GricExtractService:
     def _build_http_session(self) -> Any:
         return self._session_factory() if self._session_factory is not None else None
 
+    def _open_http_session(self, session: Any = None) -> tuple[Any, bool]:
+        injected = session if session is not None else self._build_http_session()
+        own_sess = injected is None
+        sess = injected if injected is not None else requests.Session()
+        if hasattr(sess, "trust_env"):
+            sess.trust_env = False
+        return sess, own_sess
+
+    def _wipe_session_secrets_locked(self, sess: dict[str, Any] | None = None) -> None:
+        target = sess if sess is not None else self._session
+        if target is self._session or self._session is None:
+            self._ephemeral_gh_token = ""
+        if target is not None:
+            target["priv_raw"] = b""
+            target["ephemeral_gh_token"] = ""
+            target["device_code"] = ""
+
     def stop_background_poller(self) -> None:
         """停止后台轮询线程（用于优雅退出与单测清理）。"""
         with self._lock:
             evt = self._bg_stop_event
             th = self._bg_thread
+            if self._session is None or self._session.get("state") not in ("queued", "in_progress"):
+                self._wipe_session_secrets_locked(self._session)
         evt.set()
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=0.5)
@@ -127,16 +171,18 @@ class GricExtractService:
                         if (
                             s is None
                             or s.get("job_nonce") != job_nonce
-                            or s.get("mode") != "auto"
+                            or s.get("mode") not in ("auto", "device_flow")
                             or s.get("state") not in ("queued", "in_progress")
                         ):
                             if s is not None and s.get("job_nonce") == job_nonce and s.get("state") == "expired":
                                 expired_msg = str(s.get("message") or "")
                                 run_url = str(s.get("run_url") or "")
                             else:
+                                self._wipe_session_secrets_locked(s)
                                 return
                             should_notify_expired = True
                         else:
+                            mode = str(s.get("mode") or "")
                             expired_msg = ""
                             run_url = ""
                             should_notify_expired = False
@@ -149,7 +195,10 @@ class GricExtractService:
                         )
                         return
 
-                    self._poll_auto_session(session=self._build_http_session())
+                    if mode == "device_flow":
+                        self._poll_device_workflow_session(session=self._build_http_session())
+                    else:
+                        self._poll_auto_session(session=self._build_http_session())
                     with self._lock:
                         s_after = self._session
                         if (
@@ -157,6 +206,7 @@ class GricExtractService:
                             or s_after.get("job_nonce") != job_nonce
                             or s_after.get("state") not in ("queued", "in_progress")
                         ):
+                            self._wipe_session_secrets_locked(s_after)
                             return
 
             th = threading.Thread(
@@ -273,6 +323,7 @@ class GricExtractService:
             "has_github_pat": bool(cfg["github_pat"]),
             "pat_in_db": bool(db_cfg["github_pat"]),
             "pat_source": pat_source,
+            "has_github_oauth_client_id": bool(resolve_github_oauth_client_id()),
             "workflow_url": self._workflow_url(cfg["github_repo"]),
         }
 
@@ -326,9 +377,16 @@ class GricExtractService:
     def _clear_expired_locked(self, now_ts: float) -> None:
         if self._session is None:
             return
-        if self._session.get("state") in ("awaiting_paste", "queued", "in_progress"):
+        state = self._session.get("state")
+        if state == "awaiting_device_auth":
+            dev_exp = float(self._session.get("device_expires_at") or self._session.get("expires_at") or 0)
+            if now_ts >= dev_exp:
+                self._wipe_session_secrets_locked(self._session)
+                self._session["state"] = "expired"
+                self._session["message"] = "GitHub 设备授权超时未确认，已自动清理临时会话，请重新发起。"
+        elif state in ("awaiting_paste", "queued", "in_progress"):
             if now_ts >= float(self._session.get("expires_at") or 0):
-                self._session["priv_raw"] = b""
+                self._wipe_session_secrets_locked(self._session)
                 self._session["state"] = "expired"
                 self._session["message"] = "提取会话已超过 30 分钟有效期，已自动销毁内存私钥，请重新发起。"
 
@@ -337,6 +395,8 @@ class GricExtractService:
             return None
         s = self._session
         rem = max(0, int(float(s.get("expires_at") or 0) - now_ts))
+        dev_exp = float(s.get("device_expires_at") or 0)
+        dev_rem = max(0, int(dev_exp - now_ts)) if dev_exp else 0
         return {
             "state": str(s.get("state") or "idle"),
             "mode": str(s.get("mode") or ""),
@@ -349,8 +409,15 @@ class GricExtractService:
             "run_id": s.get("run_id"),
             "run_url": str(s.get("run_url") or ""),
             "workflow_url": str(s.get("workflow_url") or ""),
+            "user_code": str(s.get("user_code") or ""),
+            "verification_uri": str(s.get("verification_uri") or ""),
+            "device_expires_in_sec": dev_rem,
+            "poll_interval_sec": int(s.get("poll_interval_sec") or 0),
+            "target_repo": str(s.get("target_repo") or ""),
             "expires_in_sec": rem,
-            "bg_polling": bool(s.get("mode") == "auto" and s.get("state") in ("queued", "in_progress")),
+            "bg_polling": bool(
+                s.get("mode") in ("auto", "device_flow") and s.get("state") in ("queued", "in_progress")
+            ),
             "message": str(s.get("message") or ""),
         }
 
@@ -363,10 +430,13 @@ class GricExtractService:
         wf_url = self._workflow_url(cfg["github_repo"])
         with self._lock:
             self._bg_stop_event.set()
+            self._wipe_session_secrets_locked(self._session)
             self._session = {
                 "state": "awaiting_paste",
                 "mode": "manual",
                 "priv_raw": priv_raw,
+                "ephemeral_gh_token": "",
+                "device_code": "",
                 "sealed_pub_key": pub_b64,
                 "pub_key_fingerprint": fingerprint_public_key(pub_b64),
                 "job_nonce": job_nonce,
@@ -389,6 +459,36 @@ class GricExtractService:
                 "session": self._public_session_dict_locked(now_ts),
             }
 
+    @staticmethod
+    def _dispatch_workflow_request(
+        sess: Any,
+        *,
+        repo: str,
+        ref: str,
+        token: str,
+        pub_b64: str,
+        job_nonce: str,
+        sysimg_api: str,
+        apk_version: str,
+    ) -> None:
+        resp = sess.post(
+            f"{DEFAULT_GITHUB_API_BASE}/repos/{repo}/actions/workflows/{WORKFLOW_FILENAME}/dispatches",
+            headers=_gh_headers(token),
+            json={
+                "ref": ref,
+                "inputs": {
+                    "sealed_pub_key": pub_b64,
+                    "job_nonce": job_nonce,
+                    "sysimg_api": sysimg_api,
+                    "apk_version": apk_version,
+                },
+            },
+            timeout=20,
+        )
+        if int(getattr(resp, "status_code", 0)) not in (200, 204):
+            snippet = redact_text(str(getattr(resp, "text", ""))[:180], extra_secrets=(token,))
+            raise RuntimeError(f"派发 GitHub Actions 失败（HTTP {resp.status_code}）: {snippet}")
+
     def start_auto_extract(
         self,
         *,
@@ -397,12 +497,7 @@ class GricExtractService:
         session: Any = None,
     ) -> dict[str, Any]:
         """L2 一键模式：派发 GitHub Actions 提取工作流并启动后台自动轮询回收。"""
-        api_val = str(sysimg_api or DEFAULT_SYSIMG_API).strip()
-        if api_val not in _VALID_SYSIMG_APIS:
-            raise ValueError("sysimg_api 仅支持 31 / 30 / 34 / 33")
-        ver_val = str(apk_version or "").strip()
-        if ver_val and not re.fullmatch(r"v?\d+\.\d+\.\d+", ver_val, flags=re.IGNORECASE):
-            raise ValueError("apk_version 格式非法（示例：4.3.3）")
+        api_val, ver_val = _validate_sysimg_and_apk(sysimg_api, apk_version)
 
         cfg, _ = self._effective_gh_config()
         pat = cfg["github_pat"]
@@ -415,42 +510,32 @@ class GricExtractService:
         ref = cfg["github_ref"]
         wf_url = self._workflow_url(repo)
 
-        own_sess = session is None
-        sess = session if session is not None else requests.Session()
-        if hasattr(sess, "trust_env"):
-            sess.trust_env = False
+        sess, own_sess = self._open_http_session(session)
         try:
-            resp = sess.post(
-                f"https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILENAME}/dispatches",
-                headers={
-                    "Authorization": f"Bearer {pat}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-                json={
-                    "ref": ref,
-                    "inputs": {
-                        "sealed_pub_key": pub_b64,
-                        "job_nonce": job_nonce,
-                        "sysimg_api": api_val,
-                        "apk_version": ver_val,
-                    },
-                },
-                timeout=20,
+            self._dispatch_workflow_request(
+                sess,
+                repo=repo,
+                ref=ref,
+                token=pat,
+                pub_b64=pub_b64,
+                job_nonce=job_nonce,
+                sysimg_api=api_val,
+                apk_version=ver_val,
             )
-            if int(getattr(resp, "status_code", 0)) not in (200, 204):
-                snippet = redact_text(str(getattr(resp, "text", ""))[:180], extra_secrets=(pat,))
-                raise RuntimeError(f"派发 GitHub Actions 失败（HTTP {resp.status_code}）: {snippet}")
         finally:
             if own_sess and hasattr(sess, "close"):
                 sess.close()
 
         now_ts = self._now_ts()
         with self._lock:
+            self._bg_stop_event.set()
+            self._wipe_session_secrets_locked(self._session)
             self._session = {
                 "state": "queued",
                 "mode": "auto",
                 "priv_raw": priv_raw,
+                "ephemeral_gh_token": "",
+                "device_code": "",
                 "sealed_pub_key": pub_b64,
                 "pub_key_fingerprint": fingerprint_public_key(pub_b64),
                 "job_nonce": job_nonce,
@@ -498,12 +583,12 @@ class GricExtractService:
         with self._lock:
             if self._session and self._session.get("job_nonce") == job_nonce:
                 self._bg_stop_event.set()
-                self._session["priv_raw"] = b""
+                self._wipe_session_secrets_locked(self._session)
                 self._session["state"] = "completed"
                 self._session["apk_version"] = apk_ver
                 self._session["verified_by"] = verified_by
                 self._session["message"] = "gricSecret 已通过端到端解密校验并加密入库，内存私钥已销毁。"
-                auto_completed = self._session.get("mode") == "auto"
+                auto_completed = self._session.get("mode") in ("auto", "device_flow")
                 run_url_val = str(self._session.get("run_url") or "")
                 pub_sess = self._public_session_dict_locked(now_ts)
             else:
@@ -526,43 +611,444 @@ class GricExtractService:
         }
 
     def cancel_session(self) -> dict[str, Any]:
-        """清空内存中的临时会话与私钥。"""
+        """清空内存中的临时会话、一次性私钥及临时 GitHub 令牌。"""
         with self._lock:
             self._bg_stop_event.set()
-            if self._session is not None:
-                self._session["priv_raw"] = b""
+            self._wipe_session_secrets_locked(self._session)
             self._session = None
         return {"ok": True, "config": self.get_config_status(), "session": None}
 
-    def _poll_auto_session(self, session: Any = None) -> None:
+    def cancel_device_flow(self) -> dict[str, Any]:
+        """取消 GitHub Device Flow 会话并立即擦除内存临时令牌与私钥。"""
+        return self.cancel_session()
+
+    def start_device_flow(
+        self,
+        client_id: str = "",
+        sysimg_api: str = DEFAULT_SYSIMG_API,
+        *,
+        apk_version: str = "",
+        upstream_repo: str = "",
+        github_ref: str = "",
+        scope: str = _DEFAULT_DEVICE_SCOPE,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        """零 PAT GitHub OAuth Device Flow：申请一次性设备授权码，临时令牌仅存内存绝不落盘。"""
+        api_val, ver_val = _validate_sysimg_and_apk(sysimg_api, apk_version)
+        cfg, _ = self._effective_gh_config()
+        repo = str(upstream_repo or cfg["github_repo"]).strip()
+        if not _REPO_RE.fullmatch(repo) or ".." in repo:
+            raise ValueError("upstream_repo 格式非法（须为 owner/repo）")
+        ref = str(github_ref or cfg["github_ref"]).strip()
+        if not _REF_RE.fullmatch(ref) or ".." in ref:
+            raise ValueError("github_ref 分支名格式非法")
+
+        effective_client_id = resolve_github_oauth_client_id(client_id)
+        if not effective_client_id:
+            return {
+                "ok": False,
+                "code": "missing_client_id",
+                "needs_client_id": True,
+                "fallback_mode": "manual",
+                "message": (
+                    "尚未配置 GitHub OAuth Client ID（GRIC_GITHUB_OAUTH_CLIENT_ID）。"
+                    "请填入已开启 Device Flow 的 OAuth Client ID，或直接使用「L1 免 Token 免授权模式」手动提取。"
+                ),
+                "config": self.get_config_status(),
+                "session": None,
+            }
+        if not _OAUTH_CLIENT_ID_RE.fullmatch(effective_client_id):
+            raise ValueError("GitHub OAuth Client ID 格式非法（示例：Iv23li... 或 Ov23li...）")
+
+        with self._lock:
+            self._bg_stop_event.set()
+            self._wipe_session_secrets_locked(self._session)
+            self._session = None
+
+        sess, own_sess = self._open_http_session(session)
+        try:
+            form_data = {"client_id": effective_client_id}
+            if str(scope or "").strip():
+                form_data["scope"] = str(scope).strip()
+            try:
+                resp = sess.post(
+                    f"{DEFAULT_GITHUB_OAUTH_BASE}/login/device/code",
+                    headers={"Accept": "application/json"},
+                    data=form_data,
+                    timeout=20,
+                )
+            except requests.RequestException as exc:
+                safe_err = redact_text(str(exc))[:160]
+                raise RuntimeError(f"连接 GitHub 申请设备授权码失败：{safe_err}") from None
+            status_code = int(getattr(resp, "status_code", 0))
+            try:
+                obj = resp.json() if hasattr(resp, "json") else {}
+            except Exception:
+                obj = {}
+            if not isinstance(obj, Mapping):
+                obj = {}
+            if not (200 <= status_code < 300):
+                err_desc = redact_text(
+                    str(obj.get("error_description") or getattr(resp, "text", "") or f"HTTP {status_code}")[:160]
+                )
+                raise RuntimeError(f"申请 GitHub 设备授权码失败：{err_desc}")
+
+            device_code = str(obj.get("device_code") or "").strip()
+            user_code = str(obj.get("user_code") or "").strip()
+            verification_uri = str(obj.get("verification_uri") or "").strip() or f"{DEFAULT_GITHUB_OAUTH_BASE}/login/device"
+            try:
+                expires_in = max(60, min(3600, int(obj.get("expires_in") or 900)))
+            except (TypeError, ValueError):
+                expires_in = 900
+            try:
+                interval = max(2, min(60, int(obj.get("interval") or 5)))
+            except (TypeError, ValueError):
+                interval = 5
+            if not device_code or not user_code:
+                err_desc = redact_text(str(obj.get("error_description") or "请确认 Client ID 已开启 Device Flow"))
+                raise RuntimeError(f"GitHub 未返回有效设备授权码：{err_desc}")
+            register_secret_value(device_code)
+        finally:
+            if own_sess and hasattr(sess, "close"):
+                sess.close()
+
+        now_ts = self._now_ts()
+        wf_url = self._workflow_url(repo)
+        with self._lock:
+            self._ephemeral_gh_token = ""
+            self._session = {
+                "state": "awaiting_device_auth",
+                "mode": "device_flow",
+                "client_id": effective_client_id,
+                "device_code": device_code,
+                "user_code": user_code,
+                "verification_uri": verification_uri,
+                "device_expires_at": now_ts + expires_in,
+                "poll_interval_sec": interval,
+                "ephemeral_gh_token": "",
+                "priv_raw": b"",
+                "sealed_pub_key": "",
+                "pub_key_fingerprint": "",
+                "job_nonce": "",
+                "sysimg_api": api_val,
+                "apk_version": ver_val,
+                "verified_by": "",
+                "run_id": None,
+                "run_url": "",
+                "upstream_repo": repo,
+                "target_repo": "",
+                "workflow_url": wf_url,
+                "github_repo": repo,
+                "github_ref": ref,
+                "created_ts": now_ts,
+                "expires_at": now_ts + max(SESSION_TTL_SEC, expires_in),
+                "notified": False,
+                "message": f"请复制授权码 {user_code} 并前往 {verification_uri} 完成授权确认；确认后将自动 Fork 并提取密钥。",
+            }
+            pub_sess = self._public_session_dict_locked(now_ts)
+        return {
+            "ok": True,
+            "config": self.get_config_status(),
+            "session": pub_sess,
+            "device_auth": {
+                "user_code": user_code,
+                "verification_uri": verification_uri,
+                "expires_in": expires_in,
+                "interval": interval,
+            },
+        }
+
+    def _resolve_and_prepare_fork(self, sess: Any, *, upstream_repo: str, token: str) -> str:
+        headers = _gh_headers(token)
+        r_repo = sess.get(f"{DEFAULT_GITHUB_API_BASE}/repos/{upstream_repo}", headers=headers, timeout=15)
+        if int(getattr(r_repo, "status_code", 0)) == 200:
+            perms = (r_repo.json() or {}).get("permissions") or {}
+            if perms.get("push") is True or perms.get("admin") is True:
+                return upstream_repo
+
+        r_user = sess.get(f"{DEFAULT_GITHUB_API_BASE}/user", headers=headers, timeout=15)
+        if int(getattr(r_user, "status_code", 0)) != 200:
+            raise RuntimeError(f"读取 GitHub 当前账号失败（HTTP {getattr(r_user, 'status_code', 0)}）")
+        login = str((r_user.json() or {}).get("login") or "").strip()
+        if not login:
+            raise RuntimeError("GitHub 未返回用户名 login")
+
+        repo_name = upstream_repo.split("/", 1)[1]
+        expected_fork = f"{login}/{repo_name}"
+        r_check = sess.get(f"{DEFAULT_GITHUB_API_BASE}/repos/{expected_fork}", headers=headers, timeout=15)
+        if int(getattr(r_check, "status_code", 0)) == 200:
+            target_repo = expected_fork
+        else:
+            r_fork = sess.post(
+                f"{DEFAULT_GITHUB_API_BASE}/repos/{upstream_repo}/forks",
+                headers=headers,
+                json={"default_branch_only": True},
+                timeout=20,
+            )
+            if int(getattr(r_fork, "status_code", 0)) not in (200, 201, 202):
+                snippet = redact_text(str(getattr(r_fork, "text", ""))[:180], extra_secrets=(token,))
+                raise RuntimeError(f"自动 Fork 仓库失败（HTTP {getattr(r_fork, 'status_code', 0)}）：{snippet}")
+            fork_full = str((r_fork.json() or {}).get("full_name") or "").strip()
+            target_repo = fork_full if _REPO_RE.fullmatch(fork_full) else expected_fork
+
+            ready = False
+            for attempt in range(10):
+                r_ready = sess.get(f"{DEFAULT_GITHUB_API_BASE}/repos/{target_repo}", headers=headers, timeout=15)
+                if int(getattr(r_ready, "status_code", 0)) == 200:
+                    ready = True
+                    break
+                if attempt < 9:
+                    time.sleep(min(2.0, max(0.02, self._bg_poll_interval_sec)))
+            if not ready:
+                raise RuntimeError("Fork 仓库仍在创建中，请稍候 10 秒重试")
+
+        try:
+            sess.put(
+                f"{DEFAULT_GITHUB_API_BASE}/repos/{target_repo}/actions/permissions",
+                headers=headers,
+                json={"enabled": True, "allowed_actions": "all"},
+                timeout=15,
+            )
+        except Exception:
+            pass
+        return target_repo
+
+    def poll_device_flow(self, *, session: Any = None) -> dict[str, Any]:
+        """推进 GitHub Device Flow 状态机：授权轮询 -> 自动 Fork -> 派发提取 -> 下载解包 -> 擦除临时 Token。"""
         now_ts = self._now_ts()
         with self._lock:
             self._clear_expired_locked(now_ts)
             s = self._session
-            if s is None or s.get("mode") != "auto" or s.get("state") not in ("queued", "in_progress"):
+            if s is None or s.get("mode") != "device_flow":
+                return {
+                    "ok": True,
+                    "config": self.get_config_status(),
+                    "session": self._public_session_dict_locked(now_ts),
+                }
+            target_session = s
+            state = str(s.get("state") or "")
+            client_id = str(s.get("client_id") or "")
+            device_code = str(s.get("device_code") or "")
+            upstream_repo = str(s.get("upstream_repo") or s.get("github_repo") or DEFAULT_GITHUB_REPO)
+            github_ref = str(s.get("github_ref") or DEFAULT_GITHUB_REF)
+            sysimg_api = str(s.get("sysimg_api") or DEFAULT_SYSIMG_API)
+            apk_version = str(s.get("apk_version") or "")
+            cur_interval = int(s.get("poll_interval_sec") or 5)
+
+        if state == "awaiting_device_auth":
+            sess, own_sess = self._open_http_session(session)
+            access_token = ""
+            priv_raw = b""
+            dispatched_ok = False
+            dispatched_nonce = ""
+            try:
+                resp = sess.post(
+                    f"{DEFAULT_GITHUB_OAUTH_BASE}/login/oauth/access_token",
+                    headers={"Accept": "application/json"},
+                    data={
+                        "client_id": client_id,
+                        "device_code": device_code,
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    },
+                    timeout=20,
+                )
+                try:
+                    obj = resp.json() if hasattr(resp, "json") else {}
+                except Exception:
+                    obj = None
+                if not isinstance(obj, Mapping):
+                    with self._lock:
+                        if self._session is target_session:
+                            self._wipe_session_secrets_locked(target_session)
+                            target_session["state"] = "failed"
+                            target_session["message"] = f"GitHub 授权响应非 JSON（HTTP {getattr(resp, 'status_code', 0)}）"
+                else:
+                    raw_token = str(obj.get("access_token") or "").strip()
+                    if raw_token:
+                        register_secret_value(raw_token)
+                        access_token = raw_token
+                        superseded = False
+                        with self._lock:
+                            if self._session is target_session:
+                                self._ephemeral_gh_token = access_token
+                                target_session["ephemeral_gh_token"] = access_token
+                                target_session["device_code"] = ""
+                                target_session["state"] = "preparing_fork"
+                                target_session["message"] = "授权成功（临时令牌仅存内存），正在检查并准备提取仓库..."
+                            else:
+                                self._wipe_session_secrets_locked(target_session)
+                                superseded = True
+
+                        if not superseded:
+                            target_repo = self._resolve_and_prepare_fork(
+                                sess,
+                                upstream_repo=upstream_repo,
+                                token=access_token,
+                            )
+                            priv_raw, pub_b64 = generate_ephemeral_keypair()
+                            job_nonce = std_secrets.token_hex(8)
+                            self._dispatch_workflow_request(
+                                sess,
+                                repo=target_repo,
+                                ref=github_ref,
+                                token=access_token,
+                                pub_b64=pub_b64,
+                                job_nonce=job_nonce,
+                                sysimg_api=sysimg_api,
+                                apk_version=apk_version,
+                            )
+                            now_dispatch = self._now_ts()
+                            wf_url = self._workflow_url(target_repo)
+                            with self._lock:
+                                if self._session is target_session:
+                                    target_session["state"] = "queued"
+                                    target_session["priv_raw"] = priv_raw
+                                    target_session["sealed_pub_key"] = pub_b64
+                                    target_session["pub_key_fingerprint"] = fingerprint_public_key(pub_b64)
+                                    target_session["job_nonce"] = job_nonce
+                                    target_session["target_repo"] = target_repo
+                                    target_session["github_repo"] = target_repo
+                                    target_session["workflow_url"] = wf_url
+                                    target_session["created_ts"] = now_dispatch
+                                    target_session["expires_at"] = now_dispatch + SESSION_TTL_SEC
+                                    target_session["message"] = (
+                                        f"已在 {target_repo} 派发云端提取任务，正在自动轮询（完成后立即销毁临时授权令牌）..."
+                                    )
+                                    dispatched_ok = True
+                                    dispatched_nonce = job_nonce
+                                else:
+                                    self._wipe_session_secrets_locked(target_session)
+                    else:
+                        err = str(obj.get("error") or "").strip()
+                        if err == "authorization_pending":
+                            pass
+                        elif err == "slow_down":
+                            raw_next = obj.get("interval")
+                            try:
+                                next_iv = max(5, min(120, int(raw_next))) if raw_next is not None else min(120, cur_interval + 5)
+                            except (TypeError, ValueError):
+                                next_iv = min(120, cur_interval + 5)
+                            with self._lock:
+                                if self._session is target_session:
+                                    target_session["poll_interval_sec"] = next_iv
+                        elif err == "expired_token":
+                            with self._lock:
+                                if self._session is target_session:
+                                    self._wipe_session_secrets_locked(target_session)
+                                    target_session["state"] = "expired"
+                                    target_session["message"] = "设备授权码已过期，请重新发起授权。"
+                        elif err == "access_denied":
+                            with self._lock:
+                                if self._session is target_session:
+                                    self._wipe_session_secrets_locked(target_session)
+                                    target_session["state"] = "failed"
+                                    target_session["message"] = "您已在 GitHub 页面取消授权。"
+                        else:
+                            desc = str(obj.get("error_description") or err or f"未知授权错误（HTTP {getattr(resp, 'status_code', 0)}）")
+                            safe_msg = redact_text(desc, extra_secrets=(device_code,))
+                            with self._lock:
+                                if self._session is target_session:
+                                    self._wipe_session_secrets_locked(target_session)
+                                    target_session["state"] = "failed"
+                                    target_session["message"] = safe_msg
+            except requests.RequestException as exc:
+                safe_err = redact_text(str(exc), extra_secrets=(access_token, device_code))[:200]
+                with self._lock:
+                    if self._session is target_session:
+                        if access_token:
+                            self._wipe_session_secrets_locked(target_session)
+                            target_session["state"] = "failed"
+                            target_session["message"] = safe_err
+                        else:
+                            target_session["message"] = f"轮询 GitHub 授权状态暂遇波动：{safe_err}"
+            except Exception as exc:
+                safe_err = redact_text(str(exc), extra_secrets=(access_token, device_code))[:200]
+                with self._lock:
+                    if self._session is target_session:
+                        self._wipe_session_secrets_locked(target_session)
+                        target_session["state"] = "failed"
+                        target_session["message"] = safe_err
+            finally:
+                if own_sess and hasattr(sess, "close"):
+                    sess.close()
+                if not dispatched_ok and (access_token or priv_raw):
+                    with self._lock:
+                        self._wipe_session_secrets_locked(target_session)
+                priv_raw = b""
+                access_token = ""
+
+            if dispatched_ok and dispatched_nonce:
+                self._start_bg_poller(dispatched_nonce)
+        elif state in ("queued", "in_progress"):
+            self._poll_device_workflow_session(session=session)
+        else:
+            with self._lock:
+                if self._session is target_session:
+                    self._wipe_session_secrets_locked(target_session)
+
+        now_end = self._now_ts()
+        with self._lock:
+            self._clear_expired_locked(now_end)
+            pub_sess = self._public_session_dict_locked(now_end)
+        return {
+            "ok": True,
+            "config": self.get_config_status(),
+            "session": pub_sess,
+        }
+
+    def _poll_device_workflow_session(self, session: Any = None) -> None:
+        with self._lock:
+            now_ts = self._now_ts()
+            self._clear_expired_locked(now_ts)
+            s = self._session
+            if s is None or s.get("mode") != "device_flow" or s.get("state") not in ("queued", "in_progress"):
+                self._wipe_session_secrets_locked(s)
+                return
+            token = str(self._ephemeral_gh_token or s.get("ephemeral_gh_token") or "")
+            job_nonce = str(s.get("job_nonce") or "")
+        if not token:
+            with self._lock:
+                if self._session and self._session.get("job_nonce") == job_nonce:
+                    self._wipe_session_secrets_locked(self._session)
+                    self._session["state"] = "failed"
+                    self._session["message"] = "内存中的 GitHub 临时授权令牌已失效，请重新发起 Device Flow。"
+            return
+        try:
+            self._poll_workflow_session(expected_mode="device_flow", token=token, session=session)
+        finally:
+            token = ""
+            with self._lock:
+                s_after = self._session
+                if s_after is None or s_after.get("state") not in ("queued", "in_progress"):
+                    self._wipe_session_secrets_locked(s_after)
+
+    def _poll_auto_session(self, session: Any = None) -> None:
+        cfg, _ = self._effective_gh_config()
+        pat = cfg["github_pat"]
+        if not pat:
+            return
+        self._poll_workflow_session(expected_mode="auto", token=pat, session=session)
+
+    def _poll_workflow_session(self, *, expected_mode: str, token: str, session: Any = None) -> None:
+        now_ts = self._now_ts()
+        with self._lock:
+            self._clear_expired_locked(now_ts)
+            s = self._session
+            if s is None or s.get("mode") != expected_mode or s.get("state") not in ("queued", "in_progress"):
                 return
             repo = str(s["github_repo"])
             created_ts = float(s["created_ts"])
             job_nonce = str(s["job_nonce"])
             run_id = s.get("run_id")
 
-        cfg, _ = self._effective_gh_config()
-        pat = cfg["github_pat"]
-        if not pat:
+        if not token:
             return
-        headers = {
-            "Authorization": f"Bearer {pat}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        own_sess = session is None
-        sess = session if session is not None else requests.Session()
-        if hasattr(sess, "trust_env"):
-            sess.trust_env = False
+        headers = _gh_headers(token)
+        sess, own_sess = self._open_http_session(session)
         try:
             if run_id is None:
                 r = sess.get(
-                    f"https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILENAME}/runs",
+                    f"{DEFAULT_GITHUB_API_BASE}/repos/{repo}/actions/workflows/{WORKFLOW_FILENAME}/runs",
                     params={"event": "workflow_dispatch", "per_page": 10},
                     headers=headers,
                     timeout=15,
@@ -587,7 +1073,7 @@ class GricExtractService:
                                 if run_status == "completed":
                                     self._session["state"] = "in_progress" if conclusion == "success" else "failed"
                                     if conclusion != "success":
-                                        self._session["priv_raw"] = b""
+                                        self._wipe_session_secrets_locked(self._session)
                                         failed_msg = f"云端提取任务结束（{conclusion or 'failed'}），请查看运行日志。"
                                         self._session["message"] = failed_msg
                                 else:
@@ -612,7 +1098,7 @@ class GricExtractService:
                     return
             else:
                 rr = sess.get(
-                    f"https://api.github.com/repos/{repo}/actions/runs/{run_id}",
+                    f"{DEFAULT_GITHUB_API_BASE}/repos/{repo}/actions/runs/{run_id}",
                     headers=headers,
                     timeout=15,
                 )
@@ -628,7 +1114,7 @@ class GricExtractService:
                         run_url_val = str(item.get("html_url") or self._session.get("run_url") or "")
                         self._session["run_url"] = run_url_val
                         if run_status == "completed" and conclusion != "success":
-                            self._session["priv_raw"] = b""
+                            self._wipe_session_secrets_locked(self._session)
                             self._session["state"] = "failed"
                             failed_msg = f"云端提取任务失败（{conclusion or 'failed'}），请点击链接查看诊断日志。"
                             self._session["message"] = failed_msg
@@ -652,7 +1138,7 @@ class GricExtractService:
             # 运行成功：拉取加密 Artifact 并自动解密入库
             art_name = f"gric-sealed-{job_nonce}"
             ar = sess.get(
-                f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts",
+                f"{DEFAULT_GITHUB_API_BASE}/repos/{repo}/actions/runs/{run_id}/artifacts",
                 headers=headers,
                 timeout=15,
             )
@@ -672,7 +1158,7 @@ class GricExtractService:
                 run_url_val = ""
                 with self._lock:
                     if self._session and self._session.get("job_nonce") == job_nonce:
-                        self._session["priv_raw"] = b""
+                        self._wipe_session_secrets_locked(self._session)
                         self._session["state"] = "failed"
                         self._session["message"] = err_msg
                         run_url_val = str(self._session.get("run_url") or "")
@@ -685,7 +1171,7 @@ class GricExtractService:
                 return
 
             dl = sess.get(
-                f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}/zip",
+                f"{DEFAULT_GITHUB_API_BASE}/repos/{repo}/actions/artifacts/{artifact_id}/zip",
                 headers=headers,
                 timeout=30,
             )
@@ -702,19 +1188,36 @@ class GricExtractService:
             sealed = str((obj or {}).get("sealed_envelope") or "").strip()
             if not sealed:
                 return
-            self.unseal_and_save(sealed)
+            try:
+                self.unseal_and_save(sealed)
+            except ValueError as exc:
+                err_msg = redact_text(str(exc), extra_secrets=(token,))[:200]
+                run_url_val = ""
+                with self._lock:
+                    if self._session and self._session.get("job_nonce") == job_nonce:
+                        self._wipe_session_secrets_locked(self._session)
+                        self._session["state"] = "failed"
+                        self._session["message"] = err_msg
+                        run_url_val = str(self._session.get("run_url") or "")
+                self._emit_terminal_notice(
+                    job_nonce=job_nonce,
+                    ok=False,
+                    message=err_msg,
+                    run_url=run_url_val,
+                )
+                return
 
             # 尽力删除临时密文 Artifact（失败不影响入库结果）
             try:
                 sess.delete(
-                    f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}",
+                    f"{DEFAULT_GITHUB_API_BASE}/repos/{repo}/actions/artifacts/{artifact_id}",
                     headers=headers,
                     timeout=10,
                 )
             except Exception:
                 pass
         except Exception as exc:
-            safe_err = redact_text(str(exc), extra_secrets=(pat,))[:160]
+            safe_err = redact_text(str(exc), extra_secrets=(token,))[:160]
             with self._lock:
                 if self._session and self._session.get("job_nonce") == job_nonce:
                     if self._session.get("state") in ("queued", "in_progress"):

@@ -73,6 +73,9 @@ class ProtocolWorkflowEngine(
         }
         try {
             val config = configStore.load()
+            if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+                throw IllegalStateException("当前处于云端联动模式，已拦截本机协议直连查验防顶号")
+            }
             val secrets = protocolStateStore.resolveSecrets(config)
             if (!secrets.hasRequiredSignSecrets()) {
                 throw ProtocolConfigMissingException("未配置签名密钥，请先一键提取或手动粘贴 LYNKCO_APP_SECRETS")
@@ -125,6 +128,16 @@ class ProtocolWorkflowEngine(
 
     private suspend fun runLocked(options: WorkflowRunOptions): RunRecord {
         val config = configStore.load()
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            val now = nowIso()
+            return RunRecord(
+                runId = "cloud_blocked_${clockDate()}_${nowMillis()}",
+                startedAtIso = now,
+                status = "skipped",
+                engineMode = ExecutionMode.PROTOCOL_API.name,
+                error = "当前处于云端联动模式，已禁止本机协议执行防顶号"
+            )
+        }
         val effectiveDoShare = !options.signOnlyOverride && config.protocolDoShare
         val today = clockDate()
         val runId = "proto_${today}_${nowMillis()}"
@@ -252,7 +265,7 @@ class ProtocolWorkflowEngine(
             }
 
             enterState("SETTLE_METRICS")
-            val delaySec = config.protocolEnergyDelaySec.coerceIn(0, 30)
+            val delaySec = config.protocolEnergyDelaySec.coerceIn(0, 300)
             if (delaySec > 0 && (!alreadySigned || (effectiveDoShare && shareOk))) {
                 delayFn(delaySec * 1_000L)
             }
@@ -385,6 +398,9 @@ class ProtocolWorkflowEngine(
         var activeState = resolved.state
         if (resolved.mutated) {
             protocolStateStore.save(activeState)
+        }
+        if (resolved.decision == "logged_out") {
+            throw ProtocolConfigMissingException("当前已手动登出领克账号，请重新登录领克账号或导入迁移 JSON")
         }
 
         val now = nowMillis()

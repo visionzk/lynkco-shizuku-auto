@@ -26,7 +26,16 @@ data class ProtocolRuntimeState(
     val lastContinueDays: Int? = null,
     val lastPointAfter: String = "",
     val lastGrowthAfter: String = "",
-    val lastGrowthLevel: String = ""
+    val lastGrowthLevel: String = "",
+    val loggedOut: Boolean = false,
+    val gricJwt: String = "",
+    val gricJwtExpireAtSec: Long = 0L,
+    val lastCouponCheckAtIso: String = "",
+    val lastCouponCheckStatus: String = "",
+    val lastCouponCheckSummary: String = "",
+    val aftersaleCouponState: AftersaleCouponState = AftersaleCouponState(),
+    val lastVehicleCheckAtIso: String = "",
+    val lastVehicleCheckStatus: String = ""
 )
 
 data class ResolvedProtocolSecrets(
@@ -59,12 +68,37 @@ class ProtocolStateStore(
         ignoreUnknownKeys = true
         encodeDefaults = true
         prettyPrint = true
+        coerceInputValues = true
     }
+
+    @Volatile
+    private var cachedState: ProtocolRuntimeState? = null
+
+    @Volatile
+    private var cachedExists: Boolean = false
+
+    @Volatile
+    private var cachedLastMod: Long = 0L
+
+    @Volatile
+    private var cachedLength: Long = 0L
 
     @Synchronized
     fun load(): ProtocolRuntimeState {
-        if (!file.exists() || file.length() == 0L) {
-            return ProtocolRuntimeState()
+        val exists = file.exists()
+        val lastMod = if (exists) file.lastModified() else 0L
+        val length = if (exists) file.length() else 0L
+        val hit = cachedState
+        if (hit != null && exists == cachedExists && lastMod == cachedLastMod && length == cachedLength) {
+            return hit
+        }
+        if (!exists || length == 0L) {
+            val empty = ProtocolRuntimeState()
+            cachedState = empty
+            cachedExists = exists
+            cachedLastMod = lastMod
+            cachedLength = length
+            return empty
         }
         val stored = runCatching {
             json.decodeFromString<ProtocolRuntimeState>(file.readText(Charsets.UTF_8))
@@ -73,9 +107,14 @@ class ProtocolStateStore(
         }
         val decrypted = stored.copy(
             token = decryptField(stored.token),
-            refreshToken = decryptField(stored.refreshToken)
+            refreshToken = decryptField(stored.refreshToken),
+            gricJwt = decryptField(stored.gricJwt)
         )
         registerRuntimeSecrets(decrypted)
+        cachedState = decrypted
+        cachedExists = true
+        cachedLastMod = lastMod
+        cachedLength = length
         return decrypted
     }
 
@@ -84,9 +123,14 @@ class ProtocolStateStore(
         registerRuntimeSecrets(state)
         val encrypted = state.copy(
             token = encryptField(state.token),
-            refreshToken = encryptField(state.refreshToken)
+            refreshToken = encryptField(state.refreshToken),
+            gricJwt = encryptField(state.gricJwt)
         )
         EncryptedConfigStore.atomicWriteText(file, json.encodeToString(encrypted))
+        cachedState = state
+        cachedExists = true
+        cachedLastMod = file.lastModified()
+        cachedLength = file.length()
     }
 
     @Synchronized
@@ -98,6 +142,10 @@ class ProtocolStateStore(
 
     @Synchronized
     fun clearAll() {
+        cachedState = null
+        cachedExists = false
+        cachedLastMod = 0L
+        cachedLength = 0L
         SecretMasker.clearScope(SecretMasker.PROTOCOL_STATE_SCOPE)
         if (file.exists()) {
             file.delete()
@@ -140,10 +188,25 @@ class ProtocolStateStore(
                 source = "config",
                 updatedAtIso = nowIso,
                 authInvalid = false,
-                authInvalidReason = ""
+                authInvalidReason = "",
+                loggedOut = false,
+                gricJwt = "",
+                gricJwtExpireAtSec = 0L
             )
             mutated = true
             decision = "config_override"
+        } else if (state.loggedOut) {
+            return ResolvedProtocolCredentials(
+                state = state,
+                mutated = false,
+                decision = "logged_out",
+                refreshToken = "",
+                deviceId = state.deviceId,
+                stateToken = "",
+                token = "",
+                tokenExpireAt = null,
+                refreshExpireAt = null
+            )
         } else {
             var nextDecision = "state"
             if (state.refreshToken.isBlank() && cfgRt.isNotEmpty()) {
@@ -200,7 +263,8 @@ class ProtocolStateStore(
             source = "refresh",
             updatedAtIso = nowIso,
             authInvalid = false,
-            authInvalidReason = ""
+            authInvalidReason = "",
+            loggedOut = false
         )
     }
 
@@ -233,7 +297,8 @@ class ProtocolStateStore(
             source = source,
             updatedAtIso = nowIso,
             authInvalid = false,
-            authInvalidReason = ""
+            authInvalidReason = "",
+            loggedOut = false
         )
     }
 
@@ -251,7 +316,7 @@ class ProtocolStateStore(
     private fun registerRuntimeSecrets(state: ProtocolRuntimeState) {
         SecretMasker.replaceScope(
             SecretMasker.PROTOCOL_STATE_SCOPE,
-            listOf(state.token, state.refreshToken)
+            listOf(state.token, state.refreshToken, state.gricJwt)
         )
     }
 

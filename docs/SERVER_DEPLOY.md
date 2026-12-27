@@ -189,7 +189,7 @@ sudo systemctl status cloudcheck.service --no-pager
 
 ## 四、方案三：Windows 独立窗口桌面版（`.exe` · Edge WebView2 + 托盘常驻）
 
-无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.1.5-win64.exe` 直接双击即可运行：
+无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v2.0.0-win64.exe` 直接双击即可运行：
 
 - **独立桌面窗口**：基于 Windows 原生 Edge WebView2（`pywebview`），`1180×780` 独立应用窗口并持久化登录 Cookie 到便携目录 `data/webview_data`；若本机缺少 WebView2 Runtime 或传入 `--browser`，自动优雅降级为默认浏览器模式。
 - **便携数据目录**：优先级为 `--data-dir` > `.exe` 同级目录（若可写） > `%LOCALAPPDATA%\CloudCheck`。
@@ -202,10 +202,19 @@ sudo systemctl status cloudcheck.service --no-pager
 - **支持 CLI 参数**：`--silent`（兼容别名 `--minimized`）、`--browser`、`--no-browser`、`--headless`、`--lan`、`--port <N>`、`--data-dir <PATH>`、`--check-runtime`、`--version`。
 - **源码自行打包与烟测**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.5 -TagName win-v1.1.5
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 2.0.0 -TagName win-v2.0.0
 # 国内网络加速安装依赖：
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.5 -TagName win-v1.1.5 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 2.0.0 -TagName win-v2.0.0 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
+
+---
+
+## CloudCheck 2.0 新特性：端云扫码联动、Passkey 通行密钥与邮箱 SMTP 推送
+
+- **移动端扫码零顶号联动（`cclink://v1`）**：服务端或 Windows 桌面端托管唯一领克登录态；在用户面板（确保 Vault 已解锁）生成 **300 秒一次性 X25519 SVG 二维码**（最多 3 次错误销毁，设备令牌 `ccm_*` 哈希存储），手机 Android `v2.0.0` 扫码或粘贴链接即绑定，并自动停用本机闹钟与前台服务避免互踢。Windows 局域网/公网反代部署时可在 `.env.server` 配置 `DESKTOP_EXTERNAL_URL` 以便扫码直连正确地址。
+- **系统级通行密钥（Passkey / WebAuthn）**：支持 Windows Hello、Touch ID、Google Passkey 免密码登录用户端与 `/admin` 管理后台（**仅限 HTTPS 域名或 `localhost` / `127.0.0.1` 安全源**，明文 HTTP 局域网 IP 将安全拒绝）。
+- **30 天管理员免重登与自建邀请码动态开关**：登录 `/admin` 勾选记住登录后会话最长支持 30 天免重登；`RUN_MODE=self_hosted` 下可在 `/admin` 动态切换是否强制要求注册填写 20 位加密邀请码（`public` 模式始终强制开启）。
+- **SMTP 邮箱推送**：运维告警与用户推送均支持原生 SSL/STARTTLS SMTP 邮箱（内置 QQ 邮箱 `465 SSL` 与 Outlook `587 STARTTLS` 预设及自定义 SMTP），授权码经 `AES-256-GCM` 加密保存。
 
 ---
 
@@ -218,10 +227,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
    - 登录 `/admin#gric`，点击 **「免 Token 模式 · 生成一次性公钥」**，点击字段旁「复制」按钮取得 `sealed_pub_key` 与纯十六进制 `job_nonce`（私钥仅留服务端内存 30 分钟）；
    - 打开自己 Fork 仓库的 `Actions → Extract GRIC Telematics Secret (Sealed X25519) → Run workflow`（镜像默认 `31`），填入上述两值运行；
    - 完成后复制 Summary 中的 `CCSEAL1.…` 密文（公开日志全程零明文），回 `/admin#gric` 粘贴解密入库，内存私钥立即销毁。
-3. **可选使用 L2「一键后台自动提取模式」（点完即可关网页）**：
-   - 创建 GitHub **Fine-grained PAT（细粒度令牌）**，严格最小授权：**仅勾选自己的 Fork 单仓 + 仅给 `Actions: Read and write` + 设置到期时间**；
-   - 在 `/admin#gric` 展开配置填写 `<你的用户名>/lynkco-shizuku-auto`、分支、PAT 与镜像 API（默认 `31`），点击加密保存；
-   - 点击 **「一键云端提取 GRIC 密钥」** 后即可关闭页面或窗口，后台自动轮询回收密文 Artifact、解密入库、尽力删除远端临时 Artifact 并通过站长告警通道（Bark/Webhook）或 Windows 托盘通知结果。
+3. **可选使用 L2「一键后台自动提取模式」（支持 GitHub Device Flow 或细粒度 PAT，点完即可关网页）**：
+   - **GitHub Device Flow（免手建 PAT）**：在 `.env.server` 配置自建 GitHub OAuth App（开启 Device Flow）的公开 Client ID `GRIC_GITHUB_OAUTH_CLIENT_ID`，在 `/admin#gric` 获取 8 位设备码浏览器授权即可自动触发回收；
+   - **Fine-grained PAT（细粒度令牌）**：严格最小授权——**仅勾选自己的 Fork 单仓 + 仅给 `Actions: Read and write` + 设置到期时间**，在 `/admin#gric` 填写 `<你的用户名>/lynkco-shizuku-auto`、分支、PAT 与镜像 API（默认 `31`）并加密保存；
+   - 点击 **「一键云端提取 GRIC 密钥」** 后即可关闭页面或窗口，后台自动轮询回收密文 Artifact、解密入库、尽力删除远端临时 Artifact 并通过站长告警通道（Bark/Webhook/SMTP 邮箱）或 Windows 托盘通知结果。
 
 ---
 

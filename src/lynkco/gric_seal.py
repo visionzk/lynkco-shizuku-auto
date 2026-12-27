@@ -16,13 +16,28 @@ import os
 import re
 from typing import Any, Mapping
 
-from .common import register_secret_value
+from .common import env_value, register_secret_value
 
 SEAL_PREFIX = "CCSEAL1."
 SEAL_VERSION = 1
 SEAL_INFO = b"cloudcheck-gric-seal-v1"
+DEFAULT_GITHUB_OAUTH_CLIENT_ID = ""
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SEALED_TOKEN_RE = re.compile(r"CCSEAL1\.[A-Za-z0-9_-]{20,4096}")
 _MAX_SEALED_LEN = 4096
+
+
+def extract_sealed_token(raw: str) -> str:
+    """从原始密文、日志行（如 `SEALED_ENVELOPE=CCSEAL1.…`）或 JSON 片段中智能提取 `CCSEAL1.` 信封。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("加密信封内容为空")
+    match = _SEALED_TOKEN_RE.search(text)
+    if match:
+        return match.group(0)
+    if text.startswith(SEAL_PREFIX):
+        return text
+    raise ValueError("未识别到有效的 CCSEAL1. 加密信封")
 
 
 def _b64u_encode(data: bytes) -> str:
@@ -138,7 +153,7 @@ def unseal_gric_payload(
     exp_nonce = _validate_nonce(expected_nonce)
     if not isinstance(priv_raw, (bytes, bytearray)) or len(priv_raw) != 32:
         raise ValueError("priv_raw 必须为 32 字节 X25519 私钥")
-    token = str(sealed_token or "").strip()
+    token = extract_sealed_token(sealed_token)
     if not token or len(token) > _MAX_SEALED_LEN:
         raise ValueError("加密信封长度非法")
     if not token.startswith(SEAL_PREFIX):
@@ -189,6 +204,17 @@ def unseal_gric_payload(
     if isinstance(gric_secret, str) and gric_secret.strip():
         register_secret_value(gric_secret.strip())
     return data
+
+
+def resolve_github_oauth_client_id(override: str = "") -> str:
+    """解析 GitHub OAuth / App Device Flow Client ID：override > 环境变量 GRIC_GITHUB_OAUTH_CLIENT_ID > 默认占位。"""
+    cleaned = str(override or "").strip()
+    if cleaned:
+        return cleaned
+    env_cid = env_value("GRIC_GITHUB_OAUTH_CLIENT_ID")
+    if env_cid:
+        return env_cid
+    return DEFAULT_GITHUB_OAUTH_CLIENT_ID
 
 
 def fingerprint_public_key(pub_b64: str) -> str:

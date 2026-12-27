@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace as dataclass_replace
 from datetime import datetime, timedelta
 import hmac
 import math
+from pathlib import Path
 import sqlite3
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Request, Response
 
+from server import desktop_win
 from server.config import SHANGHAI_TZ, now_shanghai, today_shanghai_str
 from server.invite_crypto import (
     PLAN_LABELS,
@@ -20,6 +24,8 @@ from server.invite_crypto import (
 from server.models import (
     AdminAccountPatchRequest,
     AdminAlertChannelsUpdateRequest,
+    AdminDesktopNetworkPatchRequest,
+    AdminGricDeviceFlowStartRequest,
     AdminGricExtractConfigRequest,
     AdminGricExtractStartRequest,
     AdminGricExtractUnsealRequest,
@@ -27,19 +33,27 @@ from server.models import (
     AdminInviteInspectRequest,
     AdminInvitePatchRequest,
     AdminLoginRequest,
+    AdminMobilePairCreateRequest,
     AdminOtaApplyRequest,
     AdminOtaCheckRequest,
     AdminOtaSettingsRequest,
     AdminRemoteControlToggleRequest,
     AdminSecretsManualRequest,
     AdminSettingsUpdateRequest,
+    WebAuthnLoginOptionsRequest,
+    WebAuthnLoginVerifyRequest,
+    WebAuthnRegisterOptionsRequest,
+    WebAuthnRegisterVerifyRequest,
 )
 from server.version import APP_VERSION
 from server.routers import (
     clear_admin_session_cookie,
+    compute_suggested_link_base_url,
+    enforce_webauthn_rate_limit,
     get_http_session,
     require_admin_session,
     resolve_client_ip,
+    resolve_webauthn_origin,
     set_admin_session_cookie,
 )
 from server.services.errors import ServiceError
@@ -248,13 +262,9 @@ def admin_overview(
         announcement = smap.get("announcement", "")
         remote_control_enabled = smap.get("remote_control_enabled", "0").strip().lower() in ("1", "true", "yes", "on")
         require_invite_code = (
-            True
-            if st.config.run_mode == "public"
-            else (
-                smap["require_invite_code"].strip().lower() in ("1", "true", "yes", "on")
-                if "require_invite_code" in smap
-                else bool(st.config.require_invite_code)
-            )
+            smap["require_invite_code"].strip().lower() in ("1", "true", "yes", "on")
+            if "require_invite_code" in smap
+            else bool(st.config.require_invite_code)
         )
         secrets_status = st.secrets_svc.get_status(conn=conn)
         admin_alert_status = st.admin_alert.get_status(conn=conn)
@@ -415,6 +425,76 @@ def cancel_gric_extract(
 ) -> dict[str, Any]:
     """取消当前提取会话并销毁内存中的一次性私钥。"""
     return request.app.state.gric_extract_svc.cancel_session()
+
+
+@router.post("/gric-extract/device/start")
+async def start_gric_device_flow(
+    request: Request,
+    req: AdminGricDeviceFlowStartRequest = Body(default_factory=AdminGricDeviceFlowStartRequest),
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """发起 GitHub OAuth Device Flow（零 PAT 自动 Fork + 派发提取，临时令牌仅存内存）。"""
+    svc = request.app.state.gric_extract_svc
+    http_sess = get_http_session(request)
+    try:
+        return await asyncio.to_thread(
+            svc.start_device_flow,
+            client_id=req.client_id,
+            sysimg_api=req.sysimg_api,
+            apk_version=req.apk_version,
+            upstream_repo=req.upstream_repo,
+            github_ref=req.github_ref,
+            session=http_sess,
+        )
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_gric_device_flow_request", redact_text(str(exc))) from None
+    except RuntimeError as exc:
+        raise ServiceError(400, "gric_device_flow_start_failed", redact_text(str(exc))) from None
+
+
+@router.get("/gric-extract/device/status")
+async def get_gric_device_flow_status(
+    request: Request,
+    poll: int = 1,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """查询并推进 GitHub Device Flow 状态（默认 poll=1 推进授权轮询/Fork/派发/回收）。"""
+    svc = request.app.state.gric_extract_svc
+    http_sess = get_http_session(request)
+    if poll:
+        return await asyncio.to_thread(svc.poll_device_flow, session=http_sess)
+    return {"ok": True, **svc.get_status(poll=False)}
+
+
+@router.post("/gric-extract/device/cancel")
+def cancel_gric_device_flow(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """取消当前 GitHub Device Flow 会话并立即销毁内存私钥与临时 GitHub 令牌。"""
+    return request.app.state.gric_extract_svc.cancel_device_flow()
+
+
+@router.post("/mobile-pair/create")
+def create_mobile_pair(
+    req: AdminMobilePairCreateRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """生成手机端安全配对二维码（支持 offline 6 位加密码信封与 online 5 分钟单次 HTTPS 认领）。"""
+    st = request.app.state
+    base_url = (req.server_base_url or "").strip()
+    if req.mode == "online" and not base_url:
+        base_url = (getattr(st.config, "public_base_url", "") or "").strip() or str(request.base_url).rstrip("/")
+    try:
+        return st.mobile_pair_svc.create_pairing(
+            req.mode,
+            include_gric_secret=req.include_gric_secret,
+            include_app_secrets=req.include_app_secrets,
+            server_base_url=base_url,
+        )
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_mobile_pair_request", redact_text(str(exc))) from None
 
 
 @router.get("/invites/public-key")
@@ -723,15 +803,35 @@ def update_admin_alert_channels(
     request: Request,
     _: dict[str, Any] = Depends(require_admin_session),
 ) -> dict[str, Any]:
-    """加密保存或清空管理员运维告警通道（Bark / 飞书 / 钉钉 / 企业微信）。"""
+    """加密保存或清空管理员运维告警通道（Bark / 飞书 / 钉钉 / 企业微信 / 邮箱 SMTP）。"""
     st = request.app.state
-    status_now = st.admin_alert.update_channels(
-        bark_key=req.bark_key,
-        clear_bark=req.clear_bark,
-        bark_group=req.bark_group,
-        webhook_url=req.webhook_url,
-        clear_webhook=req.clear_webhook,
-    )
+    try:
+        status_now = st.admin_alert.update_channels(
+            bark_key=req.bark_key,
+            clear_bark=req.clear_bark,
+            bark_group=req.bark_group,
+            webhook_url=req.webhook_url,
+            clear_webhook=req.clear_webhook,
+            email_preset=req.email_preset,
+            email_host=req.email_host,
+            email_port=req.email_port,
+            email_security=req.email_security,
+            email_username=req.email_username,
+            email_password=req.email_password,
+            email_recipients=req.email_recipients,
+            clear_email=req.clear_email,
+        )
+    except ValueError as exc:
+        err_secrets = (
+            (req.email_password.strip(),)
+            if isinstance(req.email_password, str) and req.email_password.strip()
+            else ()
+        )
+        raise ServiceError(
+            400,
+            "invalid_admin_alert_email",
+            redact_text(str(exc), extra_secrets=err_secrets),
+        ) from None
     return {"ok": True, "admin_alert": status_now}
 
 
@@ -747,7 +847,7 @@ async def test_admin_alert_channels(
         raise ServiceError(
             400,
             "admin_alert_unconfigured",
-            "尚未配置任何管理员告警通道，请先保存 Bark Key 或群机器人 Webhook",
+            "尚未配置任何管理员告警通道，请先保存 Bark Key、群机器人 Webhook 或邮箱 SMTP",
         )
     admin_url = (
         f"{st.config.public_base_url.rstrip('/')}/admin#system"
@@ -778,6 +878,7 @@ def delete_admin_account(
 
 
 @router.put("/settings")
+@router.patch("/settings")
 def update_admin_settings(
     req: AdminSettingsUpdateRequest,
     request: Request,
@@ -785,12 +886,6 @@ def update_admin_settings(
 ) -> dict[str, Any]:
     """更新全局名额、公告、邀请码开关及暂停/恢复调度器（解除熔断）。"""
     st = request.app.state
-    if req.require_invite_code is False and st.config.run_mode == "public":
-        raise ServiceError(
-            400,
-            "public_mode_requires_invite",
-            "公网模式强制开启邀请码准入，不允许关闭",
-        )
 
     now_iso = now_shanghai(st.clock).isoformat()
     with st.db.transaction() as conn:
@@ -958,3 +1053,276 @@ def update_ota_settings(
         notify_admin_on_update=req.notify_admin_on_update,
     )
     return {"ok": True, "settings": updated, "ota": ota_svc.get_status_summary()}
+
+
+@router.post("/webauthn/register/options")
+def admin_webauthn_register_options(
+    request: Request,
+    req: WebAuthnRegisterOptionsRequest | None = None,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """生成管理员通行密钥（Passkey）绑定挑战参数。"""
+    st = request.app.state
+    rp_id, origin = resolve_webauthn_origin(request, st.config)
+    return st.webauthn_svc.begin_registration(
+        role="admin",
+        account_id="admin",
+        user_name="admin",
+        user_display_name="轻云签管理员",
+        rp_id=rp_id,
+        origin=origin,
+    )
+
+
+@router.post("/webauthn/register/verify")
+def admin_webauthn_register_verify(
+    req: WebAuthnRegisterVerifyRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """校验并绑定管理员通行密钥。"""
+    st = request.app.state
+    rp_id, origin = resolve_webauthn_origin(request, st.config)
+    cred = st.webauthn_svc.verify_registration(
+        challenge_id=req.challenge_id,
+        role="admin",
+        account_id="admin",
+        credential=req.credential,
+        label=req.label,
+        rp_id=rp_id,
+        origin=origin,
+    )
+    return {"ok": True, "credential": cred}
+
+
+@router.post("/webauthn/login/options")
+def admin_webauthn_login_options(
+    request: Request,
+    req: WebAuthnLoginOptionsRequest | None = None,
+) -> dict[str, Any]:
+    """生成管理员通行密钥登录挑战参数（按 IP 限流 20 次 / 60 秒）。"""
+    st = request.app.state
+    enforce_webauthn_rate_limit(request, "webauthn_admin_login_opts")
+    rp_id, origin = resolve_webauthn_origin(request, st.config)
+    return st.webauthn_svc.begin_authentication(
+        role="admin",
+        account_id="admin",
+        rp_id=rp_id,
+        origin=origin,
+    )
+
+
+@router.post("/webauthn/login/verify")
+def admin_webauthn_login_verify(
+    req: WebAuthnLoginVerifyRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """校验管理员通行密钥并签发 lky_admin_session Cookie（默认 30 天记忆可选，IP 限流 20/60s）。"""
+    st = request.app.state
+    enforce_webauthn_rate_limit(request, "webauthn_admin_login_verify")
+    rp_id, origin = resolve_webauthn_origin(request, st.config)
+    verified = st.webauthn_svc.verify_authentication(
+        challenge_id=req.challenge_id,
+        role="admin",
+        credential=req.credential,
+        rp_id=rp_id,
+        origin=origin,
+    )
+    remember_me = bool(req.remember_me)
+    ttl_sec = set_admin_session_cookie(response, st, remember_me=remember_me)
+    return {
+        "ok": True,
+        "session_ttl_sec": ttl_sec,
+        "remember_me": remember_me,
+        "credential": {
+            "id": verified["id"],
+            "label": verified["label"],
+            "last_used_at": verified["last_used_at"],
+        },
+    }
+
+
+@router.get("/webauthn/credentials")
+def admin_webauthn_list_credentials(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """列出管理员已绑定的通行密钥（绝不返回公钥明文）。"""
+    creds = request.app.state.webauthn_svc.list_credentials(role="admin", account_id="admin")
+    return {"credentials": creds}
+
+
+@router.delete("/webauthn/credentials/{credential_id}")
+def admin_webauthn_delete_credential(
+    credential_id: str,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """移除指定管理员通行密钥。"""
+    deleted = request.app.state.webauthn_svc.delete_credential(
+        role="admin",
+        account_id="admin",
+        credential_row_id=credential_id,
+    )
+    if not deleted:
+        raise ServiceError(404, "webauthn_credential_not_found", "通行密钥不存在或已移除")
+    return {"ok": True, "id": credential_id}
+
+
+def _should_suggest_localhost_switch(public_base_url: str) -> bool:
+    cleaned = (public_base_url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return False
+    return parsed.scheme.lower() == "http" and (parsed.hostname or "").lower() == "127.0.0.1"
+
+
+def _resolve_desktop_port(st: Any) -> int:
+    controller = getattr(st, "desktop_controller", None)
+    if controller is not None:
+        return int(controller.port)
+    pub = str(getattr(st.config, "public_base_url", "") or "").strip()
+    if pub:
+        try:
+            parsed_port = urlparse(pub).port
+            if parsed_port is not None:
+                return int(parsed_port)
+        except ValueError:
+            pass
+    return int(getattr(st.config, "desktop_port", 8100) or 8100)
+
+
+def _resolve_desktop_env_path(st: Any) -> Path | None:
+    controller = getattr(st, "desktop_controller", None)
+    if controller is not None:
+        return Path(controller.env_path)
+    data_dir = getattr(st.config, "data_dir", None)
+    if data_dir is not None:
+        candidate = Path(data_dir).parent / desktop_win.ENV_FILENAME
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _build_desktop_network_payload(
+    st: Any,
+    *,
+    restart_scheduled: bool = False,
+    override_lan_access: bool | None = None,
+) -> dict[str, Any]:
+    cfg = st.config
+    controller = getattr(st, "desktop_controller", None)
+    env_path = _resolve_desktop_env_path(st)
+    port = _resolve_desktop_port(st)
+
+    public_base_url = str(getattr(cfg, "public_base_url", "") or "").strip().rstrip("/")
+    if override_lan_access is not None:
+        lan_access = bool(override_lan_access)
+    elif controller is not None:
+        lan_access = bool(controller.desired_lan_enabled)
+    else:
+        lan_access = bool(getattr(cfg, "desktop_lan_access", False))
+    external_url = str(getattr(cfg, "desktop_external_url", "") or "").strip().rstrip("/")
+    lan_ip = desktop_win.detect_active_lan_ipv4()
+    lan_url = f"http://{lan_ip}:{port}" if lan_ip else ""
+
+    suggested_link_base_url = compute_suggested_link_base_url(
+        external_url=external_url,
+        lan_access=lan_access,
+        lan_url=lan_url,
+        public_base_url=public_base_url,
+    )
+    return {
+        "ok": True,
+        "desktop_mode": bool(controller is not None or env_path is not None),
+        "port": port,
+        "public_base_url": public_base_url,
+        "localhost_url": f"http://localhost:{port}",
+        "suggest_localhost_switch": _should_suggest_localhost_switch(public_base_url),
+        "lan_access": lan_access,
+        "lan_ip": lan_ip,
+        "lan_url": lan_url,
+        "external_url": external_url,
+        "suggested_link_base_url": suggested_link_base_url,
+        "restart_scheduled": bool(restart_scheduled),
+    }
+
+
+@router.get("/desktop/network")
+def get_desktop_network(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """查询 Windows 桌面版网络接入配置（localhost 提示、局域网地址、外网地址与推荐联动基地址）。"""
+    return _build_desktop_network_payload(request.app.state)
+
+
+@router.patch("/desktop/network")
+def patch_desktop_network(
+    req: AdminDesktopNetworkPatchRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """更新 Windows 桌面版局域网开关、外网地址或一键切换 `http://localhost:<port>`（完整 CSRF 保护）。"""
+    st = request.app.state
+    cfg = st.config
+    controller = getattr(st, "desktop_controller", None)
+    env_path = _resolve_desktop_env_path(st)
+    port = _resolve_desktop_port(st)
+
+    new_public_base_url = str(getattr(cfg, "public_base_url", "") or "").strip().rstrip("/")
+    new_lan_access = (
+        bool(controller.desired_lan_enabled)
+        if controller is not None
+        else bool(getattr(cfg, "desktop_lan_access", False))
+    )
+    new_external_url = str(getattr(cfg, "desktop_external_url", "") or "").strip().rstrip("/")
+    env_updates: dict[str, str] = {}
+
+    if req.switch_to_localhost is True:
+        target_port = port
+        if new_public_base_url:
+            try:
+                parsed_port = urlparse(new_public_base_url).port
+                if parsed_port is not None:
+                    target_port = int(parsed_port)
+            except ValueError:
+                pass
+        new_public_base_url = f"http://localhost:{target_port}"
+        env_updates["PUBLIC_BASE_URL"] = new_public_base_url
+
+    if req.lan_access is not None:
+        new_lan_access = bool(req.lan_access)
+        env_updates["DESKTOP_LAN_ACCESS"] = "true" if new_lan_access else "false"
+
+    if req.external_url is not None:
+        new_external_url = req.external_url
+        env_updates["DESKTOP_EXTERNAL_URL"] = new_external_url
+
+    if env_updates and env_path is not None:
+        updated_env = desktop_win.update_env_keys(env_path, env_updates)
+        if controller is not None:
+            controller.env_map = updated_env
+    elif env_updates and controller is not None:
+        controller.env_map = {**controller.env_map, **env_updates}
+
+    st.config = dataclass_replace(
+        cfg,
+        public_base_url=new_public_base_url,
+        desktop_lan_access=new_lan_access,
+        desktop_external_url=new_external_url,
+    )
+
+    restart_scheduled = False
+    if controller is not None and req.lan_access is not None:
+        restart_scheduled = controller.schedule_lan_restart(new_lan_access)
+
+    return _build_desktop_network_payload(
+        st,
+        restart_scheduled=restart_scheduled,
+        override_lan_access=new_lan_access,
+    )

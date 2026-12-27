@@ -131,6 +131,37 @@ CREATE TABLE IF NOT EXISTS run_logs (
 
 CREATE INDEX IF NOT EXISTS idx_run_logs_account_id
     ON run_logs(account_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS mobile_devices (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    device_name TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL UNIQUE,
+    token_version INTEGER NOT NULL,
+    last_seen_at TEXT,
+    last_ip TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_mobile_devices_account
+    ON mobile_devices(account_id, revoked_at, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    credential_id_b64 TEXT NOT NULL UNIQUE,
+    public_key_b64 TEXT NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports_json TEXT NOT NULL DEFAULT '[]',
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_webauthn_role_account
+    ON webauthn_credentials(role, account_id, created_at DESC);
 """
 
 _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
@@ -402,6 +433,26 @@ class Database:
             )
             if cur.rowcount == 0:
                 return False
+            conn.execute(
+                "UPDATE mobile_devices SET token_hash = 'deleted:' || id, last_ip = '' WHERE account_id = ?",
+                (account_id,),
+            )
+            conn.execute("DELETE FROM mobile_devices WHERE account_id = ?", (account_id,))
+            conn.execute(
+                """
+                UPDATE webauthn_credentials
+                SET credential_id_b64 = 'deleted:' || id,
+                    public_key_b64 = '',
+                    transports_json = '[]',
+                    label = ''
+                WHERE role = 'user' AND account_id = ?
+                """,
+                (account_id,),
+            )
+            conn.execute(
+                "DELETE FROM webauthn_credentials WHERE role = 'user' AND account_id = ?",
+                (account_id,),
+            )
             conn.execute("DELETE FROM run_logs WHERE account_id = ?", (account_id,))
             conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             deleted = True

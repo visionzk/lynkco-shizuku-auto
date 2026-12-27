@@ -24,7 +24,8 @@ import java.util.concurrent.TimeUnit
 class NotificationDispatcher(
     private val localSink: LocalNotificationSink,
     private val client: OkHttpClient = defaultDirectClient(),
-    private val barkBaseUrl: String = DEFAULT_BARK_BASE
+    private val barkBaseUrl: String = DEFAULT_BARK_BASE,
+    private val smtpEmailClient: SmtpEmailClient = SmtpEmailClient()
 ) {
     suspend fun dispatch(
         config: AppConfig,
@@ -53,6 +54,7 @@ class NotificationDispatcher(
         results["feishu"] = sendFeishu(config, safeTitle, safeBody)
         results["dingtalk"] = sendDingTalk(config, safeTitle, safeBody)
         results["wecom"] = sendWeCom(config, safeTitle, safeBody)
+        results["email"] = sendEmail(config, safeTitle, safeBody)
         return results
     }
 
@@ -71,6 +73,7 @@ class NotificationDispatcher(
             "feishu" -> sendFeishu(config, title, body)
             "dingtalk" -> sendDingTalk(config, title, body)
             "wecom" -> sendWeCom(config, title, body)
+            "email" -> sendEmail(config, title, body)
             else -> ChannelDispatchResult(channel, sent = false, skipped = true, error = "不支持的推送渠道: $channel")
         }
     }
@@ -189,6 +192,28 @@ class NotificationDispatcher(
         }
     }
 
+    private suspend fun sendEmail(config: AppConfig, title: String, body: String): ChannelDispatchResult {
+        val unconfigured = config.emailHost.isBlank() &&
+            config.emailRecipients.isBlank() &&
+            config.emailUsername.isBlank() &&
+            config.emailPassword.isBlank()
+        if (unconfigured) {
+            return ChannelDispatchResult("email", sent = false, skipped = true)
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                smtpEmailClient.send(SmtpConfig.fromAppConfig(config), title, body)
+            } catch (e: Exception) {
+                ChannelDispatchResult(
+                    channel = "email",
+                    sent = false,
+                    skipped = false,
+                    error = SecretMasker.redact(e.message ?: e.toString())
+                )
+            }
+        }
+    }
+
     private suspend fun executeSafe(channel: String, block: () -> Unit): ChannelDispatchResult {
         return withContext(Dispatchers.IO) {
             try {
@@ -229,6 +254,10 @@ class NotificationDispatcher(
         SecretMasker.register(config.protocolLoginAppCode)
         SecretMasker.register(config.protocolManualRefreshToken)
         SecretMasker.register(config.protocolManualToken)
+        SecretMasker.register(config.gricSecret)
+        SecretMasker.register(config.lynkcoAppsecret)
+        SecretMasker.register(config.gricExtractGithubPat)
+        SecretMasker.register(config.emailPassword)
     }
 
     companion object {

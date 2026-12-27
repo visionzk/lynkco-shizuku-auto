@@ -111,7 +111,14 @@
               <div id="login-pw-err" class="error-msg">请输入站内管理密码。</div>
             </div>
 
-            <button type="submit" id="btn-login-submit" class="btn-primary btn-block" style="margin-block-start: 0.45rem;">
+            <div class="field" style="margin-block: 0.45rem 0.65rem;">
+              <label class="check-row">
+                <input type="checkbox" id="login-remember-me" name="remember_me" checked>
+                <span>在此设备保持登录 30 天</span>
+              </label>
+            </div>
+
+            <button type="submit" id="btn-login-submit" class="btn-primary btn-block" style="margin-block-start: 0.2rem;">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
                 <polyline points="10 17 15 12 10 7"></polyline>
@@ -120,6 +127,11 @@
               <span>登录</span>
             </button>
           </form>
+
+          <div class="auth-passkey-row">
+            <button type="button" id="btn-user-passkey-login" class="btn-ghost btn-block">系统通行密钥登录（Passkey）</button>
+            <p id="user-passkey-hint" class="auth-passkey-hint" hidden></p>
+          </div>
         </div>
 
         <!-- 子视图 B：新用户注册 / 短信找回视图 -->
@@ -552,6 +564,58 @@
             <button type="submit" id="btn-vault-unlock" class="btn-primary btn-sm">解锁个人数据</button>
           </form>
           <div id="vault-unlock-error" class="alert alert-danger" style="margin-block-start: 0.55rem;" hidden></div>
+        </div>
+
+        <!-- 个人隐私库解锁后：扫码绑定手机（零顶号 cclink://v1）与已绑定手机设备 -->
+        <div id="mobile-link-card" class="card-elevated" style="margin-block-end: 0.9rem;" hidden>
+          <div class="card-head" style="margin-block-end: 0.45rem;">
+            <div class="btn-row">
+              <strong style="font-size: 0.95rem;">扫码绑定手机（零顶号）</strong>
+              <span class="pill pill-brand">cclink://v1 · E2EE</span>
+            </div>
+            <button type="button" id="btn-refresh-mobile-devices" class="btn-sm btn-ghost">刷新设备列表</button>
+          </div>
+          <p class="hint" style="margin: 0 0 0.65rem;">
+            通过端到端 X25519 加密通道向 Android App 下发独立设备令牌（<code>ccm_</code>）与隐私库会话密钥，手机端与网页端互不顶号，可随时在此一键踢下线。
+          </p>
+          <div class="grid-2" style="margin-block-end: 0.6rem;">
+            <div class="field" style="margin-block-end: 0;">
+              <label for="mobile-link-device-name">设备备注名（可选）</label>
+              <input type="text" id="mobile-link-device-name" maxlength="64" placeholder="如：Pixel 9 Pro / 备用安卓">
+            </div>
+            <div class="field" style="margin-block-end: 0;">
+              <label for="mobile-link-base-url">服务端地址（留空自动识别）</label>
+              <input type="url" id="mobile-link-base-url" maxlength="256" placeholder="留空默认使用当前站点地址" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+          </div>
+          <div class="btn-row" style="margin-block-end: 0.75rem;">
+            <button type="button" id="btn-mobile-link-create" class="btn-primary btn-sm">生成扫码绑定二维码（5 分钟有效）</button>
+            <button type="button" id="btn-mobile-link-clear" class="btn-sm btn-ghost" hidden>清除二维码</button>
+          </div>
+
+          <div id="mobile-link-result" class="qr-link-grid" style="margin-block-end: 0.85rem;" hidden>
+            <img id="mobile-link-qr" class="qr-link-img" alt="手机零顶号扫码绑定二维码" width="196" height="196">
+            <div class="qr-link-meta">
+              <p id="mobile-link-meta" class="hint" style="margin: 0 0 0.5rem;"></p>
+              <div class="field" style="margin-block-end: 0.5rem;">
+                <label for="mobile-link-uri-out">配对链接（cclink://v1）</label>
+                <div class="copy-inline-row">
+                  <input type="text" id="mobile-link-uri-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                  <button type="button" id="btn-copy-mobile-link" class="btn-sm btn-ghost">复制</button>
+                </div>
+              </div>
+              <p class="hint" style="margin: 0;">提示：二维码仅单次有效，请勿截图外传。</p>
+            </div>
+          </div>
+
+          <hr class="sub-divider" style="margin-block: 0.75rem;">
+          <div class="card-head" style="margin-block-end: 0.45rem;">
+            <strong style="font-size: 0.9rem;">已绑定手机设备</strong>
+            <span id="mobile-devices-count-pill" class="pill tnum">0 台</span>
+          </div>
+          <div id="mobile-devices-list" class="device-list">
+            <p class="hint" style="margin: 0;">暂无已绑定手机设备。</p>
+          </div>
         </div>
 
         <div class="action-deck" style="margin-block-end: 0.85rem;">
@@ -1186,6 +1250,80 @@
                 </div>
                 <input type="url" id="set-wecom" name="wecom_webhook" placeholder="留空不修改；仅允许 qyapi.weixin.qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
               </div>
+
+              <div class="email-smtp-box">
+                <div class="card-head" style="margin-block-end: 0.45rem;">
+                  <div class="btn-row">
+                    <strong style="font-size: 0.92rem;">邮箱推送（QQ / Outlook / 自定义 SMTP）</strong>
+                    <span class="hint">状态：<span id="badge-ch-email">--</span></span>
+                  </div>
+                  <button type="button" id="btn-clear-email" class="btn-sm btn-ghost clear-channel-btn" data-channel="email">清空邮箱</button>
+                </div>
+                <p id="email-masked-summary" class="hint" style="margin: 0 0 0.65rem;">尚未配置邮箱 SMTP 推送。</p>
+
+                <div class="grid-3">
+                  <div class="field">
+                    <label for="set-email-preset">邮箱服务预设</label>
+                    <select id="set-email-preset" name="email_preset">
+                      <option value="">保持当前设置</option>
+                      <option value="qq">QQ 邮箱（smtp.qq.com:465 SSL）</option>
+                      <option value="outlook">Outlook / Hotmail（587 STARTTLS）</option>
+                      <option value="custom">自定义 SMTP</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-email-host">SMTP 主机</label>
+                    <input type="text" id="set-email-host" name="email_host" maxlength="253" placeholder="留空不修改，如 smtp.qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="set-email-port">端口</label>
+                    <input type="text" id="set-email-port" name="email_port" inputmode="numeric" pattern="\d{1,5}" placeholder="465 / 587">
+                  </div>
+                </div>
+
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="set-email-security">加密方式</label>
+                    <select id="set-email-security" name="email_security">
+                      <option value="">保持当前设置</option>
+                      <option value="ssl">SSL/TLS（推荐，默认 465）</option>
+                      <option value="starttls">STARTTLS（默认 587）</option>
+                      <option value="none">不加密（仅自部署内网）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-email-username">发件邮箱 / 用户名</label>
+                    <input type="text" id="set-email-username" name="email_username" maxlength="254" placeholder="留空不修改，如 123456@qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="set-email-password">SMTP 授权码 / 密码</label>
+                    <input type="password" id="set-email-password" name="email_password" autocomplete="off" placeholder="留空不修改；加密存库且绝不回传">
+                  </div>
+                  <div class="field">
+                    <label for="set-email-recipients">收件邮箱（逗号分隔，最多 5 个）</label>
+                    <input type="text" id="set-email-recipients" name="email_recipients" maxlength="1024" placeholder="留空不修改，如 me@example.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+
+                <div class="btn-row" style="margin-block-end: 0.65rem;">
+                  <button type="button" id="btn-test-email" class="btn-sm">测试发信（发送全部已保存渠道）</button>
+                </div>
+
+                <details class="panel-details">
+                  <summary><span>查看 QQ 邮箱 3 步授权码指引与 Outlook 兼容性说明</span></summary>
+                  <ol class="guide-steps-list">
+                    <li>登录网页版 QQ 邮箱，依次进入「设置 → 账户」。</li>
+                    <li>在「POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV 服务」中开启 <strong>POP3/SMTP 服务</strong>。</li>
+                    <li>按提示验证后点击「生成授权码」，把 16 位授权码填入上方密码栏（<strong>不是</strong> QQ 登录密码）。</li>
+                  </ol>
+                  <p class="hint" style="margin: 0.55rem 0 0;">
+                    <strong>Outlook / Hotmail 实情提示：</strong>微软个人邮箱已逐步收紧并停用 SMTP 基础认证（Basic Auth），若 <code>smtp-mail.outlook.com:587</code> 返回认证失败，请优先改用 QQ / 163 邮箱授权码或支持应用专用密码的自定义 SMTP 服务。
+                  </p>
+                </details>
+              </div>
             </details>
 
             <button type="submit" class="btn-primary">保存调度与推送配置</button>
@@ -1311,6 +1449,24 @@
             </details>
           </div>
 
+          <div class="card-elevated" style="margin-block-end: 1rem;">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
+              <h3 style="font-size: 1rem; margin: 0;">通行密钥（Passkey / 生物识别）</h3>
+              <span id="user-passkey-count-pill" class="pill tnum">0 个</span>
+            </div>
+            <p class="hint" style="margin: 0 0 0.65rem;">
+              绑定后可使用 Windows Hello、Touch ID 或系统通行密钥免密登录平台会话。出于零明文隐私保护，Passkey 登录<strong>不会</strong>自动解锁个人加密数据（Vault），登录后仍需输入站内密码解锁车辆与控车数据。
+            </p>
+            <p id="user-passkey-sec-hint" class="alert alert-warning" style="margin: 0 0 0.65rem;" hidden></p>
+            <div class="input-action-wrap" style="margin-block-end: 0.7rem;">
+              <input type="text" id="user-passkey-label" maxlength="64" placeholder="设备备注（可选，如：Windows Hello / Touch ID）">
+              <button type="button" id="btn-user-passkey-register" class="btn-primary btn-sm">绑定当前设备</button>
+            </div>
+            <div id="user-passkeys-list" class="passkey-list">
+              <p class="hint" style="margin: 0;">尚未绑定通行密钥。</p>
+            </div>
+          </div>
+
           <div class="card card-danger">
             <h3 style="font-size: 1rem;">数据导出与一键物理彻底销毁</h3>
             <p class="muted" style="font-size: 0.88rem; margin: 0 0 0.85rem;">
@@ -1366,6 +1522,18 @@
           <button type="submit" id="btn-confirm-submit" class="btn-primary">确认提交</button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+  <!-- 通用无密操作确认弹窗（移除手机设备 / 移除通行密钥等） -->
+  <dialog id="user-confirm-dialog" aria-labelledby="user-confirm-title">
+    <div class="dialog-body">
+      <h1 id="user-confirm-title" style="font-size: 1.16rem;">操作确认</h1>
+      <p id="user-confirm-desc" class="muted" style="margin: 0;"></p>
+      <div class="btn-row" style="justify-content: flex-end;">
+        <button type="button" id="btn-user-confirm-cancel" autofocus>取消</button>
+        <button type="button" id="btn-user-confirm-ok" class="btn-danger">确认执行</button>
+      </div>
     </div>
   </dialog>
 

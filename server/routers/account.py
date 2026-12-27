@@ -17,6 +17,7 @@ from server.models import (
     LegalAcceptRequest,
     LynkcoGeetestInitRequest,
     LynkcoSmsCompleteRequest,
+    MobileLinkCreateRequest,
     PasswordConfirmRequest,
     RebindJsonRequest,
     RedeemCodeRequest,
@@ -27,19 +28,27 @@ from server.models import (
     VehicleChargingRecordsRequest,
     VehicleTrackpointsRequest,
     VehicleTripsRequest,
+    WebAuthnRegisterOptionsRequest,
+    WebAuthnRegisterVerifyRequest,
 )
 from server.routers import (
+    ADMIN_COOKIE_NAME,
+    USER_COOKIE_NAME,
+    USER_COOKIE_TTL_SEC,
     clear_user_session_cookie,
     get_http_session,
+    get_user_session_remaining_ttl,
     get_user_vault_private_key,
     require_user_any_legal,
     require_user_latest_legal,
     resolve_client_ip,
+    resolve_suggested_mobile_link_base_url,
+    resolve_webauthn_origin,
     set_user_session_cookie,
     set_user_vault_cookie,
 )
 from server.services.errors import ServiceError
-from src.lynkco.common import redact_text
+from src.lynkco.common import redact_text, register_secret_value
 from src.lynkco.vehicle import REMOTE_CONTROL_ACTIONS, _validate_remote_control_params
 
 router = APIRouter(prefix="/api/account", tags=["account"])
@@ -206,15 +215,38 @@ def unlock_vault(
     response: Response,
     account: dict[str, Any] = Depends(require_user_any_legal),
 ) -> dict[str, Any]:
-    """旧会话验密解锁或初始化用户端 X25519 隐私库，签发 lky_user_vault Cookie 并返回完整摘要。"""
+    """验密解锁或初始化用户端 X25519 隐私库；Web 端签发 lky_user_vault Cookie（绝不回传 vault_token），纯 Bearer 端回传 vault_token。"""
     st = request.app.state
     account_id = str(account["id"])
+    token_version = int(account["token_version"])
     priv_raw, summary = st.account_svc.unlock_vault(account_id, req.password)
-    set_user_vault_cookie(response, st, account_id, int(account["token_version"]), priv_raw)
+    is_pure_bearer = bool(
+        getattr(request.state, "auth_via_bearer", False)
+        and USER_COOKIE_NAME not in request.cookies
+        and ADMIN_COOKIE_NAME not in request.cookies
+    )
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     out = dict(summary)
     out["ok"] = True
     out["account"] = summary
+    if is_pure_bearer:
+        vault_token = st.crypto.wrap_session_vault_key(
+            priv_raw,
+            account_id=account_id,
+            token_version=token_version,
+        )
+        register_secret_value(vault_token)
+        out["vault_token"] = vault_token
+    else:
+        session_ttl = get_user_session_remaining_ttl(request)
+        set_user_vault_cookie(
+            response,
+            st,
+            account_id,
+            token_version,
+            priv_raw,
+            ttl_sec=session_ttl,
+        )
     return out
 
 
@@ -257,7 +289,7 @@ def update_password(
     response: Response,
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
-    """修改站内管理密码、重封装用户隐私库私钥并用新 token_version 换发会话与隐私库 Cookie。"""
+    """修改站内管理密码、重封装用户隐私库私钥并递增 token_version（吊销旧 Cookie 与旧 ccm_ 设备令牌）。"""
     st = request.app.state
     account_id = str(account["id"])
     new_tv, priv_raw = st.account_svc.change_password_with_vault(
@@ -265,9 +297,69 @@ def update_password(
         req.old_password,
         req.new_password,
     )
-    set_user_session_cookie(response, st, account_id, new_tv)
-    set_user_vault_cookie(response, st, account_id, new_tv, priv_raw)
+    if not getattr(request.state, "auth_via_bearer", False):
+        remaining_ttl = get_user_session_remaining_ttl(request)
+        remember_me = remaining_ttl is not None and remaining_ttl > USER_COOKIE_TTL_SEC
+        ttl_sec = set_user_session_cookie(response, st, account_id, new_tv, remember_me=remember_me)
+        set_user_vault_cookie(response, st, account_id, new_tv, priv_raw, ttl_sec=ttl_sec)
     return {"ok": True, "token_version": new_tv}
+
+
+@router.post("/mobile-link/create")
+def create_mobile_link(
+    req: MobileLinkCreateRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """生成一次性 `cclink://v1` 端云零顶号扫码联动二维码（需登录 + Vault 已解锁 + CSRF）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    if vault_priv_raw is None:
+        raise ServiceError(
+            403,
+            "vault_locked",
+            "个人数据端到端加密已锁定，请先输入站内密码解锁隐私库后再生成联动二维码",
+        )
+    base_url = req.server_base_url or resolve_suggested_mobile_link_base_url(request, st)
+    try:
+        return st.mobile_link_svc.create_link_session(
+            account_id,
+            int(account["token_version"]),
+            vault_priv_raw,
+            base_url=base_url,
+            device_name=req.device_name,
+        )
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_mobile_link_request", redact_text(str(exc))) from None
+
+
+@router.get("/mobile-devices")
+def list_mobile_devices(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """列出当前账号关联的移动端联动设备（不含任何令牌明文或哈希）。"""
+    st = request.app.state
+    devices = st.mobile_link_svc.list_devices(str(account["id"]))
+    return {
+        "devices": devices,
+        "current_device_id": getattr(request.state, "mobile_device_id", None),
+    }
+
+
+@router.delete("/mobile-devices/{device_id}")
+def revoke_mobile_device(
+    device_id: str,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """吊销指定移动端设备令牌，使其立即返回 401。"""
+    st = request.app.state
+    revoked = st.mobile_link_svc.revoke_device(str(account["id"]), device_id)
+    if not revoked:
+        raise ServiceError(404, "mobile_device_not_found", "未找到该活跃设备或已被吊销")
+    return {"ok": True, "device_id": device_id}
 
 
 @router.post("/rebind-json")
@@ -1174,3 +1266,83 @@ def destroy_me(
     st.account_svc.destroy_account(str(account["id"]), req.password)
     clear_user_session_cookie(response, st)
     return {"ok": True, "destroyed": True}
+
+
+@router.post("/webauthn/register/options")
+def user_webauthn_register_options(
+    request: Request,
+    req: WebAuthnRegisterOptionsRequest | None = None,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """生成当前用户绑定通行密钥（Passkey）的挑战参数。"""
+    if getattr(request.state, "auth_via_bearer", False):
+        raise ServiceError(403, "browser_session_required", "通行密钥仅支持在浏览器登录态下管理")
+    st = request.app.state
+    rp_id, origin = resolve_webauthn_origin(request, st.config)
+    account_id = str(account["id"])
+    display_label = str(account.get("display_label") or account_id)
+    return st.webauthn_svc.begin_registration(
+        role="user",
+        account_id=account_id,
+        user_name=account_id,
+        user_display_name=display_label,
+        rp_id=rp_id,
+        origin=origin,
+    )
+
+
+@router.post("/webauthn/register/verify")
+def user_webauthn_register_verify(
+    req: WebAuthnRegisterVerifyRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """校验并绑定当前用户的通行密钥。"""
+    if getattr(request.state, "auth_via_bearer", False):
+        raise ServiceError(403, "browser_session_required", "通行密钥仅支持在浏览器登录态下管理")
+    st = request.app.state
+    rp_id, origin = resolve_webauthn_origin(request, st.config)
+    cred = st.webauthn_svc.verify_registration(
+        challenge_id=req.challenge_id,
+        role="user",
+        account_id=str(account["id"]),
+        credential=req.credential,
+        label=req.label,
+        rp_id=rp_id,
+        origin=origin,
+    )
+    return {"ok": True, "credential": cred}
+
+
+@router.get("/webauthn/credentials")
+def user_webauthn_list_credentials(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """列出当前用户已绑定的通行密钥（绝不返回公钥明文）。"""
+    if getattr(request.state, "auth_via_bearer", False):
+        raise ServiceError(403, "browser_session_required", "通行密钥仅支持在浏览器登录态下管理")
+    creds = request.app.state.webauthn_svc.list_credentials(
+        role="user",
+        account_id=str(account["id"]),
+    )
+    return {"credentials": creds}
+
+
+@router.delete("/webauthn/credentials/{credential_id}")
+def user_webauthn_delete_credential(
+    credential_id: str,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """移除当前用户指定的通行密钥。"""
+    if getattr(request.state, "auth_via_bearer", False):
+        raise ServiceError(403, "browser_session_required", "通行密钥仅支持在浏览器登录态下管理")
+    deleted = request.app.state.webauthn_svc.delete_credential(
+        role="user",
+        account_id=str(account["id"]),
+        credential_row_id=credential_id,
+    )
+    if not deleted:
+        raise ServiceError(404, "webauthn_credential_not_found", "通行密钥不存在或已移除")
+    return {"ok": True, "id": credential_id}

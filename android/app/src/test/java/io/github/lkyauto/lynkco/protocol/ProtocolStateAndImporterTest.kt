@@ -225,4 +225,110 @@ class ProtocolStateAndImporterTest {
             }
         }
     }
+
+    @Test
+    fun importerSupportsV1115FieldsEnergyDelay300SizeLimitAndExportExcludesSecrets() {
+        val existingConfig = AppConfig(
+            protocolNativeAppKey = "203900001",
+            protocolNativeAppSecret = "NativeSecretKeepMe123456",
+            protocolNativeAppCode = "NativeAppCodeKeepMe123",
+            protocolLoginAppCode = "LoginAppCodeKeepMe1234",
+            gricSecret = "ExistingGricSecret12345",
+            lynkcoAppsecret = "ExistingLynkcoAppSecret",
+            gricExtractGithubPat = "ghp_SyntheticPatShouldNeverExport",
+            unlockPin = "246810",
+            barkKey = "UserBarkKey001",
+            barkGroup = "lynkco",
+            barkMethod = BarkMethod.POST,
+            barkTtl = 900,
+            feishuWebhook = "https://open.feishu.cn/open-apis/bot/v2/hook/user-hook"
+        )
+        val existingState = ProtocolRuntimeState(loggedOut = true)
+
+        val v1115Json = """
+        {
+          "appSecrets": {
+            "gricSecret": "NewGricSecretFromBundle99",
+            "lynkcoAppsecret": "NewLynkcoAppSecretBundle"
+          },
+          "refreshToken": "RT_V1115_001",
+          "deviceId": "devV1115_0000001",
+          "energyDelaySec": 180,
+          "autoClaimAftersaleCoupon": true,
+          "aftersaleCouponIntervalHours": 12
+        }
+        """.trimIndent()
+
+        val imported = ProtocolConfigImporter.importJson(
+            rawJson = v1115Json,
+            currentConfig = existingConfig,
+            currentState = existingState,
+            nowIso = "2026-12-25T12:00:00+08:00"
+        )
+        assertEquals("NewGricSecretFromBundle99", imported.updatedConfig.gricSecret)
+        assertEquals("NewLynkcoAppSecretBundle", imported.updatedConfig.lynkcoAppsecret)
+        assertEquals(180, imported.updatedConfig.protocolEnergyDelaySec)
+        assertTrue(imported.updatedConfig.aftersaleCouponAutoEnabled)
+        assertEquals(12, imported.updatedConfig.aftersaleCouponIntervalHours)
+        assertFalse(imported.updatedState.loggedOut)
+
+        // Clamp energyDelaySec to 0..300 and ignore invalid coupon interval
+        val clamped = ProtocolConfigImporter.importJson(
+            rawJson = """{"energyDelaySec": 999, "aftersaleCouponIntervalHours": 99, "gricSecret": "", "lynkcoAppsecret": ""}""",
+            currentConfig = imported.updatedConfig,
+            currentState = imported.updatedState
+        )
+        assertEquals(300, clamped.updatedConfig.protocolEnergyDelaySec)
+        assertEquals(12, clamped.updatedConfig.aftersaleCouponIntervalHours)
+        assertEquals("NewGricSecretFromBundle99", clamped.updatedConfig.gricSecret)
+        assertEquals("NewLynkcoAppSecretBundle", clamped.updatedConfig.lynkcoAppsecret)
+
+        val negClamped = ProtocolConfigImporter.importJson(
+            rawJson = """{"energyDelaySec": -5}""",
+            currentConfig = clamped.updatedConfig,
+            currentState = clamped.updatedState
+        )
+        assertEquals(0, negClamped.updatedConfig.protocolEnergyDelaySec)
+
+        // > 32 KB rejected
+        val oversized = "{\"refreshToken\":\"${"a".repeat(33 * 1024)}\"}"
+        try {
+            ProtocolConfigImporter.importJson(oversized, existingConfig, existingState)
+            fail("Expected IllegalArgumentException for >32KB import")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        // Export migration JSON contains ONLY user credentials & push channels, NEVER system secrets/PIN/PAT
+        val exported = ProtocolConfigImporter.exportMigrationJson(
+            negClamped.updatedConfig,
+            negClamped.updatedState
+        )
+        assertTrue(exported.contains("bearerRT_V1115_001"))
+        assertTrue(exported.contains("devV1115_0000001"))
+        assertTrue(exported.contains("UserBarkKey001"))
+        assertTrue(exported.contains("user-hook"))
+        assertFalse(exported.contains("203900001"))
+        assertFalse(exported.contains("NativeSecretKeepMe123456"))
+        assertFalse(exported.contains("NativeAppCodeKeepMe123"))
+        assertFalse(exported.contains("LoginAppCodeKeepMe1234"))
+        assertFalse(exported.contains("NewGricSecretFromBundle99"))
+        assertFalse(exported.contains("NewLynkcoAppSecretBundle"))
+        assertFalse(exported.contains("ghp_SyntheticPatShouldNeverExport"))
+        assertFalse(exported.contains("246810"))
+        assertFalse(exported.contains("nativeAppKey"))
+        assertFalse(exported.contains("gricSecret"))
+        assertFalse(exported.contains("unlockPin"))
+
+        // Export fails cleanly when logged out
+        try {
+            ProtocolConfigImporter.exportMigrationJson(
+                negClamped.updatedConfig,
+                negClamped.updatedState.copy(loggedOut = true)
+            )
+            fail("Expected IllegalStateException when logged out")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+    }
 }

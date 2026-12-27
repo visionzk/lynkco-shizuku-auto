@@ -68,6 +68,8 @@
     savedDeparturePlan: null,
     lastVehicleRenderKey: "",
     lastRcActionsKey: "",
+    userAuxLoadedForAccountId: "",
+    userConfirmCallback: null,
   };
 
   function setTextIfChanged(el, nextText) {
@@ -4269,7 +4271,7 @@
 
     const tok = payload.token_status || {};
     if (mode === "test_notify") {
-      const chMap = { bark: "Bark", feishu: "飞书", dingtalk: "钉钉", wecom: "企业微信" };
+      const chMap = { bark: "Bark", feishu: "飞书", dingtalk: "钉钉", wecom: "企业微信", email: "邮箱 SMTP" };
       for (const [k, info] of Object.entries(payload.channels || {})) {
         const val = info.ok ? "✓ 发送成功" : info.skipped ? "未配置（跳过）" : `✗ 失败：${info.error || "未知"}`;
         paramsGrid.append(createParamCell(chMap[k] || k, val));
@@ -4739,8 +4741,14 @@
       }
     }
     const vaultLockedCard = document.getElementById("vault-locked-card");
+    const mobileLinkCard = document.getElementById("mobile-link-card");
     const e2eePill = document.getElementById("vehicle-e2ee-pill");
     if (vaultLockedCard) vaultLockedCard.hidden = !acc.vault_locked;
+    if (mobileLinkCard) mobileLinkCard.hidden = Boolean(acc.vault_locked);
+    if (acc.vault_locked) {
+      clearMobileLinkQrView();
+      clearMobileDevicesView();
+    }
     if (e2eePill) {
       e2eePill.className = acc.vault_locked ? "pill pill-warning" : "pill pill-brand";
       e2eePill.textContent = acc.vault_locked
@@ -4756,6 +4764,7 @@
       ["feishu", "飞书"],
       ["dingtalk", "钉钉"],
       ["wecom", "企业微信"],
+      ["email", "邮箱"],
     ];
     const configuredNames = [];
     for (const [key, cn] of channelLabels) {
@@ -4768,12 +4777,24 @@
       ? `已配置：${configuredNames.join(" / ")}`
       : "未配置任何推送";
 
-    for (const id of ["set-bark-key", "set-bark-icon", "set-feishu", "set-dingtalk", "set-wecom"]) {
-      document.getElementById(id).value = "";
+    renderEmailSummary(acc.notify && acc.notify.email);
+
+    for (const id of ["set-bark-key", "set-bark-icon", "set-feishu", "set-dingtalk", "set-wecom", "set-email-password"]) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
     }
     document.getElementById("set-bark-group").value = acc.bark_group || "example";
     document.getElementById("set-bark-method").value = acc.bark_method || "get";
     document.getElementById("set-bark-ttl").value = String(acc.bark_ttl ?? 600);
+
+    const accKey = `${acc.account_id || acc.display_label || "user"}|${acc.vault_locked ? "locked" : "open"}`;
+    if (state.userAuxLoadedForAccountId !== accKey) {
+      state.userAuxLoadedForAccountId = accKey;
+      loadUserPasskeys();
+      if (!acc.vault_locked) {
+        loadMobileDevices();
+      }
+    }
 
     ensureTickerRunning();
     renderLiveTimers();
@@ -5350,12 +5371,23 @@
       "set-feishu",
       "set-dingtalk",
       "set-wecom",
+      "set-email-password",
     ];
     for (const id of sensitiveIds) {
       const el = document.getElementById(id);
       if (el) el.value = "";
     }
     clearConfirmDialogSensitiveFields();
+    clearMobileLinkQrView();
+    clearMobileDevicesView();
+    clearUserEmailInputs();
+    state.userAuxLoadedForAccountId = "";
+    const pkListEl = document.getElementById("user-passkeys-list");
+    if (pkListEl) pkListEl.replaceChildren();
+    const pkCountEl = document.getElementById("user-passkey-count-pill");
+    if (pkCountEl) pkCountEl.textContent = "0 个";
+    const mobileLinkCardEl = document.getElementById("mobile-link-card");
+    if (mobileLinkCardEl) mobileLinkCardEl.hidden = true;
     state.rcLogsAll = [];
     state.rcLogsPage = 1;
     state.rcLogsLoadedCount = Math.max(1, Number(state.rcLogsPageSize || 5));
@@ -5464,10 +5496,614 @@
     });
   }
 
+  /* ---------- CloudCheck 2.0 Stage 1: WebAuthn, Mobile Link, Email SMTP ---------- */
+
+  const EMAIL_PRESET_DEFAULTS = {
+    qq: { host: "smtp.qq.com", port: "465", security: "ssl" },
+    outlook: { host: "smtp-mail.outlook.com", port: "587", security: "starttls" },
+    custom: { host: "", port: "465", security: "ssl" },
+  };
+
+  function b64uToBytes(b64u) {
+    const padded = String(b64u || "").replace(/-/g, "+").replace(/_/g, "/");
+    const padLen = (4 - (padded.length % 4)) % 4;
+    const bin = atob(padded + "=".repeat(padLen));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64u(buf) {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function getWebAuthnSupportInfo() {
+    const host = (window.location.hostname || "").toLowerCase();
+    const bareHost = host.replace(/^\[|\]$/g, "");
+    const portPart = window.location.port ? `:${window.location.port}` : "";
+    const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(bareHost) && bareHost.split(".").every((n) => Number(n) <= 255);
+    const isIpv6 = bareHost.includes(":");
+    if (isIpv4 || isIpv6) {
+      if (bareHost === "127.0.0.1" || bareHost === "::1") {
+        return {
+          supported: false,
+          hint: `当前地址为 ${host}，WebAuthn 不支持 IP 地址，请改用 http://localhost${portPart} 或 HTTPS 域名访问以启用系统通行密钥（Passkey）。`,
+        };
+      }
+      return {
+        supported: false,
+        hint: `当前地址为 IP（${host}），WebAuthn 不支持 IP 地址（即使使用 HTTPS），请改用 http://localhost${portPart} 或 HTTPS 域名访问以启用系统通行密钥（Passkey）。`,
+      };
+    }
+    const hasApi = typeof window.PublicKeyCredential === "function" && Boolean(navigator.credentials);
+    if (window.isSecureContext && hasApi) {
+      return { supported: true, hint: "" };
+    }
+    if (!window.isSecureContext) {
+      return {
+        supported: false,
+        hint: `当前 HTTP 连接非安全上下文，请改用 http://localhost${portPart} 或 HTTPS 域名访问以启用系统通行密钥（Passkey）。`,
+      };
+    }
+    return {
+      supported: false,
+      hint: "当前浏览器不支持 WebAuthn 通行密钥（Passkey），请使用密码登录。",
+    };
+  }
+
+  function prepareCreationOptions(opts) {
+    const pub = Object.assign({}, opts);
+    pub.challenge = b64uToBytes(opts.challenge);
+    if (opts.user && opts.user.id) {
+      pub.user = Object.assign({}, opts.user, { id: b64uToBytes(opts.user.id) });
+    }
+    if (Array.isArray(opts.excludeCredentials)) {
+      pub.excludeCredentials = opts.excludeCredentials.map((c) =>
+        Object.assign({}, c, { id: b64uToBytes(c.id) })
+      );
+    }
+    return pub;
+  }
+
+  function prepareRequestOptions(opts) {
+    const pub = Object.assign({}, opts);
+    pub.challenge = b64uToBytes(opts.challenge);
+    if (Array.isArray(opts.allowCredentials)) {
+      pub.allowCredentials = opts.allowCredentials.map((c) =>
+        Object.assign({}, c, { id: b64uToBytes(c.id) })
+      );
+    }
+    return pub;
+  }
+
+  function serializeRegistrationCredential(cred) {
+    const resp = cred.response || {};
+    const out = {
+      id: cred.id,
+      rawId: bytesToB64u(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bytesToB64u(resp.clientDataJSON),
+        attestationObject: bytesToB64u(resp.attestationObject),
+      },
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+    };
+    if (cred.authenticatorAttachment) out.authenticatorAttachment = cred.authenticatorAttachment;
+    if (typeof resp.getTransports === "function") {
+      try {
+        out.response.transports = resp.getTransports();
+      } catch {
+        // ignore
+      }
+    }
+    return out;
+  }
+
+  function serializeAuthenticationCredential(cred) {
+    const resp = cred.response || {};
+    const out = {
+      id: cred.id,
+      rawId: bytesToB64u(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bytesToB64u(resp.clientDataJSON),
+        authenticatorData: bytesToB64u(resp.authenticatorData),
+        signature: bytesToB64u(resp.signature),
+      },
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+    };
+    if (resp.userHandle) out.response.userHandle = bytesToB64u(resp.userHandle);
+    if (cred.authenticatorAttachment) out.authenticatorAttachment = cred.authenticatorAttachment;
+    return out;
+  }
+
+  function openUserSimpleConfirm(title, desc, onConfirm, { confirmLabel = "确认执行", danger = true } = {}) {
+    const dialog = document.getElementById("user-confirm-dialog");
+    if (!dialog) return;
+    state.userConfirmCallback = onConfirm;
+    document.getElementById("user-confirm-title").textContent = title;
+    document.getElementById("user-confirm-desc").textContent = desc;
+    const okBtn = document.getElementById("btn-user-confirm-ok");
+    okBtn.textContent = confirmLabel;
+    okBtn.className = danger ? "btn-danger" : "btn-primary";
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function clearUserEmailInputs() {
+    for (const id of [
+      "set-email-preset",
+      "set-email-host",
+      "set-email-port",
+      "set-email-security",
+      "set-email-username",
+      "set-email-recipients",
+      "set-email-password",
+    ]) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    }
+  }
+
+  function clearMobileDevicesView() {
+    const wrap = document.getElementById("mobile-devices-list");
+    const countPill = document.getElementById("mobile-devices-count-pill");
+    if (wrap) wrap.replaceChildren();
+    if (countPill) countPill.textContent = "0 台";
+  }
+
+  function clearMobileLinkQrView() {
+    const img = document.getElementById("mobile-link-qr");
+    const uriOut = document.getElementById("mobile-link-uri-out");
+    const meta = document.getElementById("mobile-link-meta");
+    const box = document.getElementById("mobile-link-result");
+    const clrBtn = document.getElementById("btn-mobile-link-clear");
+    if (img) img.removeAttribute("src");
+    if (uriOut) uriOut.value = "";
+    if (meta) meta.textContent = "";
+    if (box) box.hidden = true;
+    if (clrBtn) clrBtn.hidden = true;
+  }
+
+  function renderMobileDevicesList(devices, currentDeviceId) {
+    const wrap = document.getElementById("mobile-devices-list");
+    const countPill = document.getElementById("mobile-devices-count-pill");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    const list = Array.isArray(devices) ? devices : [];
+    const activeCount = list.filter((d) => d && d.active).length;
+    if (countPill) countPill.textContent = `${activeCount} 台在线`;
+
+    if (list.length === 0) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.style.margin = "0";
+      p.textContent = "暂无已绑定手机设备，点击上方按钮扫码即可零顶号绑定。";
+      wrap.append(p);
+      return;
+    }
+
+    for (const dev of list) {
+      const row = document.createElement("div");
+      row.className = "device-item";
+
+      const info = document.createElement("div");
+      info.className = "device-item-info";
+
+      const title = document.createElement("div");
+      title.className = "device-item-title";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = dev.device_name || "Android 设备";
+      title.append(nameSpan);
+
+      const stPill = document.createElement("span");
+      stPill.className = dev.active ? "pill pill-success" : "pill";
+      stPill.textContent = dev.active ? "已绑定" : "已吊销";
+      title.append(stPill);
+
+      if (currentDeviceId && dev.id === currentDeviceId) {
+        const curPill = document.createElement("span");
+        curPill.className = "pill pill-brand";
+        curPill.textContent = "当前设备";
+        title.append(curPill);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "device-item-meta mono";
+      const parts = [
+        `创建：${formatIsoShort(dev.created_at)}`,
+        `最近在线：${dev.last_seen_at ? formatIsoShort(dev.last_seen_at) : "尚无"}`,
+      ];
+      if (dev.last_ip) parts.push(`IP：${dev.last_ip}`);
+      if (!dev.active && dev.revoked_at) parts.push(`吊销：${formatIsoShort(dev.revoked_at)}`);
+      meta.textContent = parts.join(" · ");
+
+      info.append(title, meta);
+      row.append(info);
+
+      if (dev.active) {
+        const kickBtn = document.createElement("button");
+        kickBtn.type = "button";
+        kickBtn.className = "btn-sm btn-danger";
+        kickBtn.textContent = "踢下线";
+        kickBtn.addEventListener("click", () => {
+          openUserSimpleConfirm(
+            "踢下线已绑定手机",
+            `确认吊销「${dev.device_name || "Android 设备"}」的访问令牌吗？该手机端请求将立即失效，不影响网页端登录。`,
+            async () => {
+              await apiFetch(`/api/account/mobile-devices/${encodeURIComponent(dev.id)}`, {
+                method: "DELETE",
+              });
+              showToast("已将该手机设备踢下线", "success");
+              await loadMobileDevices();
+            },
+            { confirmLabel: "确认踢下线", danger: true }
+          );
+        });
+        row.append(kickBtn);
+      }
+
+      wrap.append(row);
+    }
+  }
+
+  async function loadMobileDevices() {
+    if (!state.account || state.account.vault_locked) return;
+    try {
+      const res = await apiFetch("/api/account/mobile-devices");
+      if (!state.account || state.account.vault_locked) return;
+      renderMobileDevicesList(res.devices || [], res.current_device_id || "");
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  function renderUserPasskeys(creds) {
+    const wrap = document.getElementById("user-passkeys-list");
+    const countPill = document.getElementById("user-passkey-count-pill");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    const list = Array.isArray(creds) ? creds : [];
+    if (countPill) countPill.textContent = `${list.length} 个`;
+    if (list.length === 0) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.style.margin = "0";
+      p.textContent = "尚未绑定通行密钥，点击上方「绑定当前设备」即可启用免密登录。";
+      wrap.append(p);
+      return;
+    }
+
+    for (const c of list) {
+      const row = document.createElement("div");
+      row.className = "passkey-item";
+
+      const info = document.createElement("div");
+      info.className = "passkey-item-info";
+
+      const title = document.createElement("div");
+      title.className = "passkey-item-title";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = c.label || "系统通行密钥";
+      title.append(labelSpan);
+
+      const meta = document.createElement("div");
+      meta.className = "passkey-item-meta mono";
+      meta.textContent = `绑定：${formatIsoShort(c.created_at)} · 最近使用：${c.last_used_at ? formatIsoShort(c.last_used_at) : "从未使用"} · 计数：${c.sign_count ?? 0}`;
+
+      info.append(title, meta);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-sm btn-danger";
+      delBtn.textContent = "移除";
+      delBtn.addEventListener("click", () => {
+        openUserSimpleConfirm(
+          "移除通行密钥",
+          `确认移除通行密钥「${c.label || "系统通行密钥"}」吗？移除后该设备将不能再用于 Passkey 免密登录。`,
+          async () => {
+            await apiFetch(`/api/account/webauthn/credentials/${encodeURIComponent(c.id)}`, {
+              method: "DELETE",
+            });
+            showToast("已移除通行密钥", "success");
+            await loadUserPasskeys();
+          },
+          { confirmLabel: "确认移除", danger: true }
+        );
+      });
+
+      row.append(info, delBtn);
+      wrap.append(row);
+    }
+  }
+
+  async function loadUserPasskeys() {
+    if (!state.account) return;
+    try {
+      const res = await apiFetch("/api/account/webauthn/credentials");
+      if (!state.account) return;
+      renderUserPasskeys(res.credentials || []);
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderEmailSummary(email) {
+    const summaryEl = document.getElementById("email-masked-summary");
+    if (!summaryEl) return;
+    if (!email || !email.configured) {
+      summaryEl.textContent = "尚未配置邮箱 SMTP 推送。支持 QQ 邮箱授权码、Outlook/Hotmail 与自定义 SMTP。";
+      return;
+    }
+    const presetLabels = { qq: "QQ 邮箱", outlook: "Outlook", custom: "自定义 SMTP" };
+    const recText = Array.isArray(email.recipients_masked) && email.recipients_masked.length
+      ? email.recipients_masked.join(", ")
+      : "--";
+    const secLabel = (email.security || "").toUpperCase() || "--";
+    summaryEl.textContent = `当前已配置：${presetLabels[email.preset] || email.preset || "SMTP"}（${email.host || "--"}:${email.port || "--"} · ${secLabel}）· 发件：${email.username_masked || "--"} · 收件：${recText} · 授权码：${email.has_password ? "已加密保存" : "未设置"}`;
+  }
+
+  function syncWebAuthnHints() {
+    const support = getWebAuthnSupportInfo();
+    const loginBtn = document.getElementById("btn-user-passkey-login");
+    const loginHint = document.getElementById("user-passkey-hint");
+    const regBtn = document.getElementById("btn-user-passkey-register");
+    const regHint = document.getElementById("user-passkey-sec-hint");
+
+    if (loginBtn) loginBtn.disabled = !support.supported;
+    if (loginHint) {
+      loginHint.textContent = support.hint;
+      loginHint.hidden = support.supported;
+    }
+    if (regBtn) regBtn.disabled = !support.supported;
+    if (regHint) {
+      regHint.textContent = support.hint;
+      regHint.hidden = support.supported;
+    }
+  }
+
+  function bindStage1UserFeatures() {
+    syncWebAuthnHints();
+
+    const simpleDialog = document.getElementById("user-confirm-dialog");
+    const simpleCancel = document.getElementById("btn-user-confirm-cancel");
+    const simpleOk = document.getElementById("btn-user-confirm-ok");
+    if (simpleDialog) wireDialogAnimatedCancel(simpleDialog);
+    if (simpleCancel && simpleDialog) {
+      simpleCancel.addEventListener("click", () => {
+        state.userConfirmCallback = null;
+        closeDialogSmooth(simpleDialog);
+      });
+    }
+    if (simpleOk && simpleDialog) {
+      simpleOk.addEventListener("click", async () => {
+        const fn = state.userConfirmCallback;
+        state.userConfirmCallback = null;
+        await closeDialogSmooth(simpleDialog);
+        if (typeof fn === "function") {
+          try {
+            await fn();
+          } catch (err) {
+            showToast(err.message || "操作失败", "danger");
+          }
+        }
+      });
+    }
+
+    // Passkey login
+    const pkLoginBtn = document.getElementById("btn-user-passkey-login");
+    if (pkLoginBtn) {
+      pkLoginBtn.addEventListener("click", async () => {
+        const support = getWebAuthnSupportInfo();
+        if (!support.supported) {
+          showToast(support.hint || "当前环境不支持通行密钥", "warning");
+          return;
+        }
+        const identifier = (document.getElementById("login-identifier")?.value || "").trim();
+        const rememberMe = Boolean(document.getElementById("login-remember-me")?.checked ?? true);
+        pkLoginBtn.disabled = true;
+        try {
+          const optsRes = await apiFetch("/api/auth/webauthn/login/options", {
+            method: "POST",
+            body: JSON.stringify({ identifier }),
+          });
+          const assertion = await navigator.credentials.get({
+            publicKey: prepareRequestOptions(optsRes.options),
+          });
+          if (!assertion) throw new Error("未获取到通行密钥验证凭据");
+          const verifyRes = await apiFetch("/api/auth/webauthn/login/verify", {
+            method: "POST",
+            body: JSON.stringify({
+              challenge_id: optsRes.challenge_id,
+              credential: serializeAuthenticationCredential(assertion),
+              remember_me: rememberMe,
+            }),
+          });
+          await refreshSessionAndPublic();
+          if (verifyRes.vault_locked) {
+            showToast("Passkey 登录成功！请输入站内密码解锁个人加密数据（Vault）", "warning");
+            const lockCard = document.getElementById("vault-locked-card");
+            const pwInput = document.getElementById("vault-unlock-password");
+            if (lockCard && !lockCard.hidden) {
+              lockCard.scrollIntoView({ behavior: "smooth", block: "center" });
+            }
+            if (pwInput) setTimeout(() => pwInput.focus({ preventScroll: true }), 180);
+          } else {
+            showToast("通行密钥登录成功", "success");
+          }
+        } catch (err) {
+          if (err && err.name === "NotAllowedError") {
+            showToast("已取消或未完成系统通行密钥验证", "info");
+          } else {
+            showToast(err.message || "通行密钥登录失败", "danger");
+          }
+        } finally {
+          pkLoginBtn.disabled = !getWebAuthnSupportInfo().supported;
+        }
+      });
+    }
+
+    // Passkey registration
+    const pkRegBtn = document.getElementById("btn-user-passkey-register");
+    if (pkRegBtn) {
+      pkRegBtn.addEventListener("click", async () => {
+        const support = getWebAuthnSupportInfo();
+        if (!support.supported) {
+          showToast(support.hint || "当前环境不支持通行密钥", "warning");
+          return;
+        }
+        const labelInput = document.getElementById("user-passkey-label");
+        const label = (labelInput?.value || "").trim();
+        pkRegBtn.disabled = true;
+        try {
+          const optsRes = await apiFetch("/api/account/webauthn/register/options", {
+            method: "POST",
+            body: JSON.stringify({ label }),
+          });
+          const cred = await navigator.credentials.create({
+            publicKey: prepareCreationOptions(optsRes.options),
+          });
+          if (!cred) throw new Error("未创建通行密钥");
+          await apiFetch("/api/account/webauthn/register/verify", {
+            method: "POST",
+            body: JSON.stringify({
+              challenge_id: optsRes.challenge_id,
+              credential: serializeRegistrationCredential(cred),
+              label,
+            }),
+          });
+          if (labelInput) labelInput.value = "";
+          showToast("通行密钥绑定成功（仅用于会话登录，不解锁 Vault）", "success");
+          await loadUserPasskeys();
+        } catch (err) {
+          if (err && err.name === "NotAllowedError") {
+            showToast("已取消通行密钥绑定", "info");
+          } else {
+            showToast(err.message || "绑定通行密钥失败", "danger");
+          }
+        } finally {
+          pkRegBtn.disabled = !getWebAuthnSupportInfo().supported;
+        }
+      });
+    }
+
+    // Mobile Link cclink://v1 QR creation
+    const createLinkBtn = document.getElementById("btn-mobile-link-create");
+    const clearLinkBtn = document.getElementById("btn-mobile-link-clear");
+    const copyLinkBtn = document.getElementById("btn-copy-mobile-link");
+    const refreshDevBtn = document.getElementById("btn-refresh-mobile-devices");
+
+    if (createLinkBtn) {
+      createLinkBtn.addEventListener("click", async () => {
+        const devName = (document.getElementById("mobile-link-device-name")?.value || "").trim();
+        const baseUrl = (document.getElementById("mobile-link-base-url")?.value || "").trim();
+        createLinkBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/account/mobile-link/create", {
+            method: "POST",
+            body: JSON.stringify({ device_name: devName, server_base_url: baseUrl }),
+          });
+          const svgUri = String(res.qr_svg_data_uri || "");
+          if (!svgUri.startsWith("data:image/svg+xml;base64,")) {
+            throw new Error("服务端未返回合法的 SVG 二维码图片");
+          }
+          const img = document.getElementById("mobile-link-qr");
+          const uriOut = document.getElementById("mobile-link-uri-out");
+          const meta = document.getElementById("mobile-link-meta");
+          const box = document.getElementById("mobile-link-result");
+          if (img) img.src = svgUri;
+          if (uriOut) uriOut.value = res.link_uri || "";
+          if (meta) {
+            meta.textContent = `会话 ${res.session_id || "--"} · ${res.expires_in_sec || 300} 秒内有效（到期 ${formatIsoShort(res.expires_at)}），单次扫码即作废。`;
+          }
+          if (box) box.hidden = false;
+          if (clearLinkBtn) clearLinkBtn.hidden = false;
+          showToast("已生成手机零顶号扫码绑定二维码", "success");
+        } catch (err) {
+          clearMobileLinkQrView();
+          showToast(err.message || "生成扫码二维码失败", "danger");
+        } finally {
+          createLinkBtn.disabled = false;
+        }
+      });
+    }
+
+    if (clearLinkBtn) {
+      clearLinkBtn.addEventListener("click", () => {
+        clearMobileLinkQrView();
+        showToast("已清除页面二维码", "info");
+      });
+    }
+
+    if (copyLinkBtn) {
+      copyLinkBtn.addEventListener("click", async () => {
+        const val = document.getElementById("mobile-link-uri-out")?.value || "";
+        if (!val) return;
+        try {
+          await navigator.clipboard.writeText(val);
+          showToast("已复制 cclink://v1 配对链接", "success");
+        } catch {
+          showToast("复制失败，请手动复制", "warning");
+        }
+      });
+    }
+
+    if (refreshDevBtn) {
+      refreshDevBtn.addEventListener("click", () => loadMobileDevices());
+    }
+
+    // Email preset auto-fill
+    const emailPresetSel = document.getElementById("set-email-preset");
+    if (emailPresetSel) {
+      emailPresetSel.addEventListener("change", () => {
+        const preset = emailPresetSel.value;
+        const defs = EMAIL_PRESET_DEFAULTS[preset];
+        if (!defs) return;
+        const hostEl = document.getElementById("set-email-host");
+        const portEl = document.getElementById("set-email-port");
+        const secEl = document.getElementById("set-email-security");
+        if (defs.host && hostEl) hostEl.value = defs.host;
+        if (defs.port && portEl) portEl.value = defs.port;
+        if (defs.security && secEl) secEl.value = defs.security;
+      });
+    }
+
+    // Email test send button (reuses /api/account/test-notify)
+    const testEmailBtn = document.getElementById("btn-test-email");
+    if (testEmailBtn) {
+      testEmailBtn.addEventListener("click", async () => {
+        testEmailBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/account/test-notify", { method: "POST" });
+          if (res.cooldown) {
+            if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
+            setActionCooldown("test_notify", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
+          }
+          renderTelemetryConsole({ mode: "test_notify", ...res });
+          const emailRes = res.channels && res.channels.email;
+          if (emailRes && emailRes.ok) {
+            showToast("邮箱测试邮件已发送，请检查收件箱/垃圾箱！", "success");
+          } else if (emailRes && emailRes.error) {
+            showToast(`邮箱测试失败：${emailRes.error}`, "warning");
+          } else {
+            showToast(res.any_sent ? "测试通知已发送（请先保存邮箱配置后再测邮件）" : "未配置任何通知渠道", res.any_sent ? "success" : "warning");
+          }
+        } catch (err) {
+          showToast(err.message || "测试发信失败", "danger");
+        } finally {
+          testEmailBtn.disabled = false;
+        }
+      });
+    }
+  }
+
   /* ---------- Event Wiring ---------- */
 
   function bindEvents() {
     bindPasswordToggles();
+    bindStage1UserFeatures();
     bindCustomTimeSelect("sms-window", "sms-custom-time-wrap", "sms-custom-hhmm");
     bindCustomTimeSelect("json-window", "json-custom-time-wrap", "json-custom-hhmm");
     bindCustomTimeSelect("set-window", "set-custom-time-wrap", "set-custom-hhmm");
@@ -6274,11 +6910,13 @@
       btn.disabled = true;
       if (labelSpan) labelSpan.textContent = "登录并校验领克登录态…";
       try {
+        const rememberMe = Boolean(document.getElementById("login-remember-me")?.checked ?? true);
         const loginRes = await apiFetch("/api/auth/login", {
           method: "POST",
           body: JSON.stringify({
             identifier,
             password: document.getElementById("login-password").value,
+            remember_me: rememberMe,
           }),
         });
         document.getElementById("login-password").value = "";
@@ -6722,6 +7360,26 @@
         const val = document.getElementById(elId).value.trim();
         if (val) payload[key] = val;
       }
+      if (!state.clearChannels.has("email")) {
+        const emailTextFields = [
+          ["set-email-preset", "email_preset"],
+          ["set-email-host", "email_host"],
+          ["set-email-security", "email_security"],
+          ["set-email-username", "email_username"],
+          ["set-email-password", "email_password"],
+          ["set-email-recipients", "email_recipients"],
+        ];
+        for (const [elId, key] of emailTextFields) {
+          const el = document.getElementById(elId);
+          const val = el ? el.value.trim() : "";
+          if (val) payload[key] = val;
+        }
+        const emailPortRaw = (document.getElementById("set-email-port")?.value || "").trim();
+        if (emailPortRaw !== "") {
+          const emailPortParsed = Number.parseInt(emailPortRaw, 10);
+          if (!Number.isNaN(emailPortParsed)) payload.email_port = emailPortParsed;
+        }
+      }
       for (const ch of state.clearChannels) payload[`clear_${ch}`] = true;
 
       try {
@@ -6729,6 +7387,8 @@
           method: "PUT",
           body: JSON.stringify(payload),
         });
+        state.clearChannels.clear();
+        clearUserEmailInputs();
         renderAccountDashboard(updated);
         showToast("个人调度与推送设置已保存", "success");
       } catch (err) {

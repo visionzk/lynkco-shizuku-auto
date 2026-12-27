@@ -17,7 +17,7 @@ from urllib.parse import quote
 from loguru import logger
 import requests
 
-from src.lynkco import common, daily_tasks, login, notify, share
+from src.lynkco import common, daily_tasks, login, notify, share, vehicle
 
 
 def _mock_json_response(payload: dict, status_code: int = 200) -> mock.MagicMock:
@@ -446,6 +446,79 @@ class TestDryRunZeroNetwork(unittest.TestCase):
                 self.assertEqual(daily_tasks.main(["--dry-run", "--strict", "--no-file-log"]), 2)
                 # dry-run 不应意外生成 state.json
                 self.assertFalse(state_file.exists())
+
+
+class TestVehicleDrivingInference(unittest.TestCase):
+    def test_parse_gric_vehicle_status_driving_inference(self) -> None:
+        # 用例 A（驻车远程启动）：engineEnableRunning="1"、electricParkBrakeStatus="1"、无车速/挡位
+        parked_remote_start = {
+            "code": "0",
+            "data": {
+                "runningStatus": {"engineEnableRunning": "1"},
+                "drivingSafetyStatus": {"electricParkBrakeStatus": "1"},
+            },
+        }
+        res_a = vehicle.parse_gric_vehicle_status(parked_remote_start)
+        self.assertIsNone(res_a["security"]["speed_kmh"])
+        self.assertIsNone(res_a["security"]["gear_label"])
+        self.assertIs(res_a["security"]["is_driving"], False)
+
+        # 用例 B（安全回退行驶推断）：engineEnableRunning="1"、electricParkBrakeStatus="0"、无车速/挡位
+        fallback_driving = {
+            "code": "0",
+            "data": {
+                "runningStatus": {"engineEnableRunning": "1"},
+                "drivingSafetyStatus": {"electricParkBrakeStatus": "0"},
+            },
+        }
+        res_b = vehicle.parse_gric_vehicle_status(fallback_driving)
+        self.assertIsNone(res_b["security"]["speed_kmh"])
+        self.assertIsNone(res_b["security"]["gear_label"])
+        self.assertIs(res_b["security"]["is_driving"], True)
+
+        # 用例 C（显式速度与挡位优先）
+        explicit_driving = {
+            "code": "0",
+            "data": {
+                "runningStatus": {"vehicleSpeed": "42.5", "gearPosition": "d"},
+                "drivingSafetyStatus": {"electricParkBrakeStatus": "0"},
+            },
+        }
+        res_c1 = vehicle.parse_gric_vehicle_status(explicit_driving)
+        self.assertEqual(res_c1["security"]["speed_kmh"], 42.5)
+        self.assertEqual(res_c1["security"]["gear_label"], "D")
+        self.assertIs(res_c1["security"]["is_driving"], True)
+
+        explicit_parked = {
+            "code": "0",
+            "data": {
+                "runningStatus": {"vehicleSpeed": "0", "gearPosition": "p", "engineEnableRunning": "1"},
+                "drivingSafetyStatus": {"electricParkBrakeStatus": "0"},
+            },
+        }
+        res_c2 = vehicle.parse_gric_vehicle_status(explicit_parked)
+        self.assertEqual(res_c2["security"]["speed_kmh"], 0.0)
+        self.assertEqual(res_c2["security"]["gear_label"], "P")
+        self.assertIs(res_c2["security"]["is_driving"], False)
+
+        # 补充边界：越界车速丢弃、非 running 节 avgSpeedKmh 忽略、N 挡不判行驶、空报文为 None
+        edge_invalid_speed = {
+            "code": "0",
+            "data": {
+                "runningStatus": {"vehicleSpeed": "999", "gearPosition": "n", "engineEnableRunning": "1"},
+                "drivingSafetyStatus": {"electricParkBrakeStatus": "0"},
+                "additionalMaintenanceStatus": {"avgSpeedKmh": "65"},
+            },
+        }
+        res_edge = vehicle.parse_gric_vehicle_status(edge_invalid_speed)
+        self.assertIsNone(res_edge["security"]["speed_kmh"])
+        self.assertEqual(res_edge["security"]["gear_label"], "N")
+        self.assertIs(res_edge["security"]["is_driving"], False)
+
+        res_empty = vehicle.parse_gric_vehicle_status({})
+        self.assertIsNone(res_empty["security"]["speed_kmh"])
+        self.assertIsNone(res_empty["security"]["gear_label"])
+        self.assertIsNone(res_empty["security"]["is_driving"])
 
 
 if __name__ == "__main__":

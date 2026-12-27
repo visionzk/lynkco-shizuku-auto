@@ -17,6 +17,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from server.config import validate_desktop_external_url
+
 _MOBILE_RE = re.compile(r"^1[3-9]\d{9}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
 _BARK_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -553,6 +555,7 @@ class ImportJsonRequest(BaseModel):
 class LoginRequest(BaseModel):
     identifier: str
     password: str
+    remember_me: bool = True
 
     @field_validator("identifier")
     @classmethod
@@ -603,6 +606,49 @@ class AccountSettingsUpdateRequest(BaseModel):
     clear_feishu: bool = False
     clear_dingtalk: bool = False
     clear_wecom: bool = False
+    email_preset: str | None = None
+    email_host: str | None = None
+    email_port: int | None = None
+    email_security: str | None = None
+    email_username: str | None = None
+    email_password: str | None = None
+    email_recipients: str | None = None
+    clear_email: bool = False
+
+    @field_validator("email_preset")
+    @classmethod
+    def _v_email_preset(cls, v: str | None) -> str | None:
+        return _validate_email_preset_field(v)
+
+    @field_validator("email_host")
+    @classmethod
+    def _v_email_host(cls, v: str | None) -> str | None:
+        return _validate_email_host_field(v)
+
+    @field_validator("email_port")
+    @classmethod
+    def _v_email_port(cls, v: int | None) -> int | None:
+        return _validate_email_port_field(v)
+
+    @field_validator("email_security")
+    @classmethod
+    def _v_email_security(cls, v: str | None) -> str | None:
+        return _validate_email_security_field(v)
+
+    @field_validator("email_username")
+    @classmethod
+    def _v_email_username(cls, v: str | None) -> str | None:
+        return _validate_email_username_field(v)
+
+    @field_validator("email_password")
+    @classmethod
+    def _v_email_password(cls, v: str | None) -> str | None:
+        return _validate_email_password_field(v)
+
+    @field_validator("email_recipients")
+    @classmethod
+    def _v_email_recipients(cls, v: str | None) -> str | None:
+        return _validate_email_recipients_field(v)
 
     @field_validator("aftersale_coupon_interval_hours")
     @classmethod
@@ -821,12 +867,129 @@ class AdminSettingsUpdateRequest(BaseModel):
         return cleaned
 
 
+def _validate_email_preset_field(v: str | None) -> str | None:
+    if v is None:
+        return None
+    _ensure_no_control_chars(v, field_name="email_preset")
+    cleaned = v.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned not in ("qq", "outlook", "custom"):
+        raise ValueError("email_preset 仅支持 qq / outlook / custom")
+    return cleaned
+
+
+def _validate_email_host_field(v: str | None) -> str | None:
+    if v is None:
+        return None
+    _ensure_no_control_chars(v, field_name="email_host")
+    cleaned = v.strip()
+    if len(cleaned) > 253:
+        raise ValueError("email_host 长度不能超过 253")
+    return cleaned
+
+
+def _validate_email_port_field(v: int | None) -> int | None:
+    if v is None:
+        return None
+    if isinstance(v, bool) or not (1 <= int(v) <= 65535):
+        raise ValueError("email_port 须在 1-65535 之间")
+    return int(v)
+
+
+def _validate_email_security_field(v: str | None) -> str | None:
+    if v is None:
+        return None
+    _ensure_no_control_chars(v, field_name="email_security")
+    cleaned = v.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned not in ("ssl", "starttls", "none"):
+        raise ValueError("email_security 仅支持 ssl / starttls / none")
+    return cleaned
+
+
+def _validate_email_username_field(v: str | None) -> str | None:
+    if v is None:
+        return None
+    _ensure_no_control_chars(v, field_name="email_username")
+    cleaned = v.strip()
+    if len(cleaned) > 254:
+        raise ValueError("email_username 长度不能超过 254")
+    return cleaned
+
+
+def _validate_email_password_field(v: str | None) -> str | None:
+    if v is None:
+        return None
+    _ensure_no_control_chars(v, field_name="email_password")
+    if len(v) > 512:
+        raise ValueError("email_password 长度不能超过 512")
+    return "" if not v.strip() else v.strip()
+
+
+def _validate_email_recipients_field(v: str | None) -> str | None:
+    if v is None:
+        return None
+    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in v) or any(
+        ord(ch) == 127 for ch in v
+    ):
+        raise ValueError("email_recipients 包含非法控制字符")
+    cleaned = v.strip()
+    if len(cleaned) > 1024:
+        raise ValueError("email_recipients 长度不能超过 1024")
+    return cleaned
+
+
 class AdminAlertChannelsUpdateRequest(BaseModel):
     bark_key: str | None = None
     clear_bark: bool = False
     bark_group: str | None = None
     webhook_url: str | None = None
     clear_webhook: bool = False
+    email_preset: str | None = None
+    email_host: str | None = None
+    email_port: int | None = None
+    email_security: str | None = None
+    email_username: str | None = None
+    email_password: str | None = None
+    email_recipients: str | None = None
+    clear_email: bool = False
+
+    @field_validator("email_preset")
+    @classmethod
+    def _v_email_preset(cls, v: str | None) -> str | None:
+        return _validate_email_preset_field(v)
+
+    @field_validator("email_host")
+    @classmethod
+    def _v_email_host(cls, v: str | None) -> str | None:
+        return _validate_email_host_field(v)
+
+    @field_validator("email_port")
+    @classmethod
+    def _v_email_port(cls, v: int | None) -> int | None:
+        return _validate_email_port_field(v)
+
+    @field_validator("email_security")
+    @classmethod
+    def _v_email_security(cls, v: str | None) -> str | None:
+        return _validate_email_security_field(v)
+
+    @field_validator("email_username")
+    @classmethod
+    def _v_email_username(cls, v: str | None) -> str | None:
+        return _validate_email_username_field(v)
+
+    @field_validator("email_password")
+    @classmethod
+    def _v_email_password(cls, v: str | None) -> str | None:
+        return _validate_email_password_field(v)
+
+    @field_validator("email_recipients")
+    @classmethod
+    def _v_email_recipients(cls, v: str | None) -> str | None:
+        return _validate_email_recipients_field(v)
 
     @field_validator("bark_key")
     @classmethod
@@ -996,6 +1159,50 @@ class AdminGricExtractUnsealRequest(BaseModel):
     @classmethod
     def _v_sealed(cls, v: str) -> str:
         return _strip_required_str(v, field_name="sealed_envelope", max_length=4096)
+
+
+class AdminGricDeviceFlowStartRequest(BaseModel):
+    client_id: str = ""
+    sysimg_api: Literal["31", "30", "34", "33"] = "31"
+    apk_version: str = ""
+    upstream_repo: str = ""
+    github_ref: str = ""
+
+    @field_validator("client_id")
+    @classmethod
+    def _v_client_id(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="client_id")
+        cleaned = v.strip()
+        if cleaned and not re.fullmatch(r"[A-Za-z0-9._-]{8,64}", cleaned):
+            raise ValueError("GitHub OAuth Client ID 格式非法（示例：Iv23li... 或 Ov23li...）")
+        return cleaned
+
+    @field_validator("apk_version")
+    @classmethod
+    def _v_apk_ver(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="apk_version")
+        cleaned = v.strip()
+        if cleaned and not re.fullmatch(r"v?\d+\.\d+\.\d+", cleaned, flags=re.IGNORECASE):
+            raise ValueError("apk_version 格式须为 X.Y.Z")
+        return cleaned
+
+    @field_validator("upstream_repo")
+    @classmethod
+    def _v_upstream_repo(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="upstream_repo")
+        cleaned = v.strip()
+        if cleaned and (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cleaned) or ".." in cleaned):
+            raise ValueError("upstream_repo 须为 owner/repo 格式")
+        return cleaned
+
+    @field_validator("github_ref")
+    @classmethod
+    def _v_github_ref(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="github_ref")
+        cleaned = v.strip()
+        if cleaned and (not re.fullmatch(r"[A-Za-z0-9_./-]{1,128}", cleaned) or ".." in cleaned):
+            raise ValueError("github_ref 分支名格式非法")
+        return cleaned
 
 
 class AdminRemoteControlToggleRequest(BaseModel):
@@ -1353,3 +1560,135 @@ class DeparturePlanSaveRequest(BaseModel):
 
 class DeparturePlanRunNowRequest(BaseModel):
     confirm_ack: bool = False
+
+
+class AdminMobilePairCreateRequest(BaseModel):
+    mode: Literal["offline", "online"] = "offline"
+    include_gric_secret: bool = True
+    include_app_secrets: bool = True
+    server_base_url: str = Field(default="", max_length=256)
+
+
+class PublicMobilePairClaimRequest(BaseModel):
+    pair_id: str = Field(..., min_length=16, max_length=16)
+    client_pub_key: str = Field(..., min_length=32, max_length=64)
+    proof: str = Field(..., min_length=32, max_length=64)
+
+
+class MobileLinkCreateRequest(BaseModel):
+    device_name: str = Field(default="", max_length=64)
+    server_base_url: str = Field(default="", max_length=256)
+
+    @field_validator("device_name")
+    @classmethod
+    def _v_device_name(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="device_name")
+        return v.strip()
+
+    @field_validator("server_base_url")
+    @classmethod
+    def _v_server_base_url(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="server_base_url")
+        return v.strip()
+
+
+class PublicMobileLinkClaimRequest(BaseModel):
+    session_id: str = Field(..., min_length=16, max_length=16)
+    proof: str = Field(..., min_length=32, max_length=64)
+    client_pub_x25519: str = Field(..., min_length=32, max_length=64)
+    device_name: str = Field(default="", max_length=64)
+
+    @field_validator("device_name")
+    @classmethod
+    def _v_device_name(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="device_name")
+        return v.strip()
+
+
+class PublicMobileLinkReauthRequest(BaseModel):
+    identifier: str
+    password: str
+    device_name: str = Field(default="", max_length=64)
+    client_pub_x25519: str = Field(..., min_length=32, max_length=64)
+
+    @field_validator("identifier")
+    @classmethod
+    def _v_identifier(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="登录账号", max_length=64)
+
+    @field_validator("password")
+    @classmethod
+    def _v_password(cls, v: str) -> str:
+        if not isinstance(v, str) or not v:
+            raise ValueError("密码不能为空")
+        _ensure_no_control_chars(v, field_name="密码")
+        if len(v) > 128:
+            raise ValueError("密码长度过长")
+        return v
+
+    @field_validator("device_name")
+    @classmethod
+    def _v_device_name(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="device_name")
+        return v.strip()
+
+
+class WebAuthnRegisterOptionsRequest(BaseModel):
+    label: str = Field(default="", max_length=64)
+
+    @field_validator("label")
+    @classmethod
+    def _v_label(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="label")
+        return v.strip()
+
+
+class WebAuthnRegisterVerifyRequest(BaseModel):
+    challenge_id: str = Field(..., min_length=1, max_length=128)
+    credential: dict[str, Any]
+    label: str = Field(default="", max_length=64)
+
+    @field_validator("challenge_id")
+    @classmethod
+    def _v_cid(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="challenge_id", max_length=128)
+
+    @field_validator("label")
+    @classmethod
+    def _v_label(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="label")
+        return v.strip()
+
+
+class WebAuthnLoginOptionsRequest(BaseModel):
+    identifier: str = Field(default="", max_length=64)
+
+    @field_validator("identifier")
+    @classmethod
+    def _v_identifier(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="identifier")
+        return v.strip()
+
+
+class WebAuthnLoginVerifyRequest(BaseModel):
+    challenge_id: str = Field(..., min_length=1, max_length=128)
+    credential: dict[str, Any]
+    remember_me: bool = True
+
+    @field_validator("challenge_id")
+    @classmethod
+    def _v_cid(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="challenge_id", max_length=128)
+
+
+class AdminDesktopNetworkPatchRequest(BaseModel):
+    lan_access: bool | None = None
+    external_url: str | None = None
+    switch_to_localhost: bool | None = None
+
+    @field_validator("external_url")
+    @classmethod
+    def _v_external_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return validate_desktop_external_url(v, env_name="DESKTOP_EXTERNAL_URL")

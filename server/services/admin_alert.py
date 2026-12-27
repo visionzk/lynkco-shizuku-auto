@@ -8,23 +8,28 @@
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import urlparse
 
 from loguru import logger
 
-from server.config import ServerConfig, now_shanghai
+from server.config import ServerConfig, _check_not_cloud_metadata_host, now_shanghai
 from src.lynkco.common import redact_text, register_secret_value
 from src.lynkco.notify import (
+    merge_email_smtp_config,
     send_bark_notification,
     send_dingtalk_notification,
+    send_email_notification,
     send_feishu_notification,
     send_wecom_notification,
+    summarize_email_smtp_config,
 )
 
 _SETTING_BARK_KEY_ENC = "admin_alert_bark_key_enc"
 _SETTING_WEBHOOK_ENC = "admin_alert_webhook_url_enc"
 _SETTING_BARK_GROUP = "admin_alert_bark_group"
+_SETTING_EMAIL_ENC = "admin_alert_email_enc"
 _AAD_BARK_KEY = "system_settings:admin_alert:bark_key"
 _AAD_WEBHOOK_URL = "system_settings:admin_alert:webhook_url"
 _DEFAULT_BARK_GROUP = "轻云签运维"
@@ -89,6 +94,18 @@ class AdminAlertService:
     def _load_effective_channels(self, conn: Any = None) -> dict[str, Any]:
         db_bark = self._decrypt_setting(_SETTING_BARK_KEY_ENC, "bark_key", conn=conn)
         db_webhook = self._decrypt_setting(_SETTING_WEBHOOK_ENC, "webhook_url", conn=conn)
+        db_email_raw = self._decrypt_setting(_SETTING_EMAIL_ENC, "email_config", conn=conn)
+        email_cfg: dict[str, Any] | None = None
+        if db_email_raw:
+            try:
+                parsed_email = json.loads(db_email_raw)
+                if isinstance(parsed_email, dict):
+                    email_pwd = str(parsed_email.get("password") or "").strip()
+                    if email_pwd:
+                        register_secret_value(email_pwd)
+                    email_cfg = parsed_email
+            except json.JSONDecodeError:
+                email_cfg = None
         env_bark = (self.config.admin_bark_key or "").strip()
         env_webhook = (self.config.admin_webhook_url or "").strip()
 
@@ -110,11 +127,14 @@ class AdminAlertService:
             "webhook_source": webhook_source,
             "webhook_channel": detect_webhook_channel(webhook_url) if webhook_url else "",
             "bark_group": bark_group,
+            "email_cfg": email_cfg,
         }
 
     def get_status(self, conn: Any = None) -> dict[str, Any]:
         """返回严格零明文的管理员运维告警通道配置状态。"""
         eff = self._load_effective_channels(conn=conn)
+        email_summary = summarize_email_smtp_config(eff["email_cfg"])
+        email_configured = bool(email_summary["configured"])
         return {
             "bark_configured": bool(eff["bark_key"]),
             "bark_source": eff["bark_source"],
@@ -122,7 +142,9 @@ class AdminAlertService:
             "webhook_configured": bool(eff["webhook_url"]),
             "webhook_channel": eff["webhook_channel"],
             "webhook_source": eff["webhook_source"],
-            "any_configured": bool(eff["bark_key"] or eff["webhook_url"]),
+            "email_configured": email_configured,
+            "email": email_summary,
+            "any_configured": bool(eff["bark_key"] or eff["webhook_url"] or email_configured),
         }
 
     def update_channels(
@@ -133,6 +155,15 @@ class AdminAlertService:
         bark_group: str | None = None,
         webhook_url: str | None = None,
         clear_webhook: bool = False,
+        email_preset: str | None = None,
+        email_host: str | None = None,
+        email_port: int | None = None,
+        email_security: str | None = None,
+        email_username: str | None = None,
+        email_password: str | None = None,
+        email_recipients: str | None = None,
+        clear_email: bool = False,
+        dns_resolver: Any = None,
     ) -> dict[str, Any]:
         """在数据库中加密保存或清空管理员运维告警通道（留空保留原值）。"""
         if self.db is None or self.crypto is None:
@@ -173,6 +204,39 @@ class AdminAlertService:
                 )
                 self.db.set_setting(_SETTING_WEBHOOK_ENC, enc_hook, conn=conn, updated_at=now_iso)
 
+            existing_email = self._load_effective_channels(conn=conn)["email_cfg"]
+            email_changed, new_email_cfg = merge_email_smtp_config(
+                existing_email,
+                preset=email_preset,
+                host=email_host,
+                port=email_port,
+                security=email_security,
+                username=email_username,
+                password=email_password,
+                recipients=email_recipients,
+                clear=bool(clear_email),
+                run_mode=self.config.run_mode,
+                dns_resolver=dns_resolver,
+                host_checker=_check_not_cloud_metadata_host,
+            )
+            if email_changed:
+                if new_email_cfg is None:
+                    self.db.set_setting(_SETTING_EMAIL_ENC, "", conn=conn, updated_at=now_iso)
+                else:
+                    email_json = json.dumps(
+                        new_email_cfg,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+                    enc_email = self.crypto.encrypt_field(
+                        email_json,
+                        table="system_settings",
+                        record_id="admin_alert",
+                        column="email_config",
+                    )
+                    self.db.set_setting(_SETTING_EMAIL_ENC, enc_email, conn=conn, updated_at=now_iso)
+
             return self.get_status(conn=conn)
 
     def send_alert(
@@ -183,15 +247,20 @@ class AdminAlertService:
         open_url: str | None = None,
         level: str = "active",
         session: Any = None,
+        smtp_factory: Any = None,
+        dns_resolver: Any = None,
     ) -> dict[str, Any]:
         """发送站长实时推送提醒；未配置任何通道时返回 `{"skipped": True}`。"""
         eff = self._load_effective_channels()
         bark_key = eff["bark_key"]
         webhook_url = eff["webhook_url"]
-        if not bark_key and not webhook_url:
+        email_cfg = eff["email_cfg"]
+        email_configured = bool(summarize_email_smtp_config(email_cfg)["configured"])
+        if not bark_key and not webhook_url and not email_configured:
             return {"skipped": True}
 
-        extra_secrets = tuple(val for val in (bark_key, webhook_url) if val)
+        email_pwd = str((email_cfg or {}).get("password") or "").strip() if email_cfg else ""
+        extra_secrets = tuple(val for val in (bark_key, webhook_url, email_pwd) if val)
         for val in extra_secrets:
             register_secret_value(val)
 
@@ -251,5 +320,21 @@ class AdminAlertService:
                     safe_err = redact_text(str(exc), extra_secrets=extra_secrets)
                     logger.warning("站长 {} 告警发送失败（已忽略）: {}", channel, safe_err)
                     results[channel] = {"skipped": True, "error": safe_err}
+
+        if email_configured and email_cfg is not None:
+            try:
+                email_body = f"{safe_body}\n\n打开详情：{open_url}" if open_url else safe_body
+                results["email"] = send_email_notification(
+                    email_cfg,
+                    safe_title,
+                    email_body,
+                    run_mode=self.config.run_mode,
+                    smtp_factory=smtp_factory,
+                    dns_resolver=dns_resolver,
+                )
+            except Exception as exc:
+                safe_err = redact_text(str(exc), extra_secrets=extra_secrets)
+                logger.warning("站长邮件告警发送失败（已忽略）: {}", safe_err)
+                results["email"] = {"skipped": True, "error": safe_err}
 
         return {"skipped": False, "channels": results}

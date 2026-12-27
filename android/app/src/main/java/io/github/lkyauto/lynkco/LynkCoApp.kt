@@ -39,8 +39,37 @@ class LynkCoApp : Application() {
 
         WeChatCalibrationSession.activeSessionProvider = { c.calibrationSession }
 
+        AutomationServiceHooks.isCloudLinkedMode = {
+            c.configStore.load().connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED
+        }
         AutomationServiceHooks.runWorkflow = { _, options, onProgress ->
-            c.executionDispatcher.run(options = options, onStageProgress = onProgress)
+            val cfg = c.configStore.load()
+            if (cfg.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+                null
+            } else {
+                c.executionDispatcher.run(options = options, onStageProgress = onProgress)
+            }
+        }
+        AutomationServiceHooks.runCouponScan = { _ ->
+            val cfg = c.configStore.load()
+            if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg) && cfg.aftersaleCouponAutoEnabled) {
+                c.couponController.claimAftersaleCoupons(scheduled = true)
+                val freshCfg = c.configStore.load()
+                val freshState = c.protocolStateStore.load()
+                c.couponAlarmScheduler.scheduleNext(freshCfg, freshState)
+            } else {
+                c.couponAlarmScheduler.cancelAll()
+            }
+        }
+        AutomationServiceHooks.runDeparturePlan = { _ ->
+            val cfg = c.configStore.load()
+            if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
+                c.remoteControlController.runDeparturePlanActions(scheduled = true)
+                val freshCfg = c.configStore.load()
+                c.departureAlarmScheduler.scheduleNext(freshCfg.departurePlan)
+            } else {
+                c.departureAlarmScheduler.cancelAll()
+            }
         }
         AutomationServiceHooks.onAlarmStartedReschedule = {
             val cfg = c.configStore.load()
@@ -72,12 +101,18 @@ class LynkCoApp : Application() {
         }
         AutomationServiceHooks.onSystemReschedule = {
             val cfg = c.configStore.load()
+            val st = c.protocolStateStore.load()
             if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
                 if (cfg.scheduleEnabled) {
                     c.alarmScheduler.scheduleNextDaily(cfg)
                 }
+                c.couponAlarmScheduler.scheduleNext(cfg, st)
+                c.departureAlarmScheduler.scheduleNext(cfg.departurePlan)
                 AutomationForegroundService.syncKeepAlive(this, cfg.keepAliveEnabled)
             } else {
+                c.alarmScheduler.cancelAll()
+                c.couponAlarmScheduler.cancelAll()
+                c.departureAlarmScheduler.cancelAll()
                 AutomationForegroundService.syncKeepAlive(this, false)
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
@@ -91,10 +126,18 @@ class LynkCoApp : Application() {
 
         appScope.launch {
             val cfg = c.configStore.load()
-            if (LegalConsentCoordinator.shouldAutoArmOnAppLaunch(cfg)) {
+            val st = c.protocolStateStore.load()
+            if (cfg.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+                c.alarmScheduler.cancelAll()
+                c.couponAlarmScheduler.cancelAll()
+                c.departureAlarmScheduler.cancelAll()
+                AutomationForegroundService.syncKeepAlive(this@LynkCoApp, false)
+            } else if (LegalConsentCoordinator.shouldAutoArmOnAppLaunch(cfg)) {
                 if (cfg.scheduleEnabled) {
                     c.alarmScheduler.scheduleNextDaily(cfg)
                 }
+                c.couponAlarmScheduler.scheduleNext(cfg, st)
+                c.departureAlarmScheduler.scheduleNext(cfg.departurePlan)
                 if (cfg.keepAliveEnabled) {
                     AutomationForegroundService.syncKeepAlive(this@LynkCoApp, true)
                 }

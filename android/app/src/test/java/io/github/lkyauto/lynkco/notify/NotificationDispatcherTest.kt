@@ -13,6 +13,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.io.PrintWriter
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class NotificationDispatcherTest {
 
@@ -144,5 +153,74 @@ class NotificationDispatcherTest {
         assertFalse(barkRes.sent)
         assertFalse("Secret leaked in error: ${barkRes.error}", barkRes.error.contains("SuperSecretBarkKey88"))
         assertTrue(results["feishu"]?.sent == true)
+        assertTrue(results["email"]?.skipped == true)
+    }
+
+    @Test
+    fun emailChannelDispatchesAndMasksSecretOnFailure() = runTest {
+        val emailSecret = "EmailAuthSecret1234"
+        val smtpServer = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val executor = Executors.newSingleThreadExecutor()
+        val serverFuture = executor.submit {
+            smtpServer.use { srv ->
+                srv.accept().use { client ->
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))
+                    val writer = PrintWriter(OutputStreamWriter(client.getOutputStream(), StandardCharsets.US_ASCII), false)
+                    fun sendLine(line: String) {
+                        writer.print("$line\r\n")
+                        writer.flush()
+                    }
+                    sendLine("220 mock.local ESMTP")
+                    var authStage = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (authStage == 1) {
+                            authStage = 2
+                            sendLine("334 UGFzc3dvcmQ6")
+                            continue
+                        }
+                        if (authStage == 2) {
+                            authStage = 0
+                            sendLine("535 bad auth for $emailSecret")
+                            continue
+                        }
+                        val upper = line.uppercase()
+                        when {
+                            upper.startsWith("EHLO ") -> sendLine("250 AUTH LOGIN")
+                            upper == "AUTH LOGIN" -> {
+                                authStage = 1
+                                sendLine("334 VXNlcm5hbWU6")
+                            }
+                            upper == "QUIT" -> {
+                                sendLine("221 Bye")
+                                break
+                            }
+                            else -> sendLine("500 Err")
+                        }
+                    }
+                }
+            }
+        }
+
+        val dispatcher = NotificationDispatcher(fakeLocal, smtpEmailClient = SmtpEmailClient())
+        val cfg = AppConfig(
+            emailPreset = "custom",
+            emailHost = "127.0.0.1",
+            emailPort = smtpServer.localPort,
+            emailSecurity = "none",
+            emailUsername = "bot@example.com",
+            emailPassword = emailSecret,
+            emailRecipients = "user@example.com"
+        )
+
+        val res = dispatcher.testChannel(cfg, "email")
+        serverFuture.get(5, TimeUnit.SECONDS)
+        executor.shutdownNow()
+
+        assertFalse(res.sent)
+        assertFalse(res.skipped)
+        assertTrue(res.error.contains("535"))
+        assertFalse(res.error.contains(emailSecret))
+        assertEquals("***", SecretMasker.redact(emailSecret))
     }
 }

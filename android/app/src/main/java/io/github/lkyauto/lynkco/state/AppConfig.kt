@@ -1,8 +1,22 @@
 package io.github.lkyauto.lynkco.state
 
+import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
 import kotlinx.serialization.Serializable
 
 const val CURRENT_LEGAL_CONSENT_VERSION: Int = 1
+const val REMOTE_CONTROL_DISCLAIMER_VERSION: String = "2026-12-25-rc-v1"
+const val REMOTE_CONTROL_DISCLAIMER_WAIT_SEC: Int = 10
+const val DEFAULT_GITHUB_OAUTH_CLIENT_ID: String = ""
+
+val DEFAULT_HOME_QUICK_ACTIONS: List<String> = listOf(
+    "lock_doors",
+    "unlock_doors",
+    "climate_toggle",
+    "find_car_flash"
+)
+
+val ALLOWED_COUPON_INTERVAL_HOURS: Set<Int> = setOf(6, 12, 24, 72, 168)
+val ALLOWED_VEHICLE_INTERVAL_HOURS: Set<Int> = setOf(2, 6, 12, 24)
 
 @Serializable
 enum class ExecutionMode {
@@ -36,6 +50,26 @@ enum class BarkMethod {
     GET,
     POST
 }
+
+@Serializable
+enum class ConnectionMode {
+    STANDALONE_LOCAL,
+    CLOUD_LINKED
+}
+
+@Serializable
+enum class AppThemeMode {
+    SYSTEM,
+    LIGHT,
+    DARK
+}
+
+@Serializable
+data class EffectiveFeatures(
+    val gric: Boolean,
+    val remoteControl: Boolean,
+    val service: Boolean
+)
 
 @Serializable
 data class AppConfig(
@@ -86,5 +120,54 @@ data class AppConfig(
     val protocolManualDeviceId: String = "",
     val protocolManualToken: String = "",
     val lastOtaCheckAtMillis: Long = 0L,
-    val dismissedOtaVersionCode: Int = 0
+    val dismissedOtaVersionCode: Int = 0,
+    val gricSecret: String = "",
+    val lynkcoAppsecret: String = "",
+    val gricExtractGithubRepo: String = "zimiaonei/lynkco-shizuku-auto",
+    val gricExtractGithubRef: String = "master",
+    val gricExtractGithubPat: String = "",
+    val aftersaleCouponAutoEnabled: Boolean = false,
+    val aftersaleCouponIntervalHours: Int = 24,
+    val vehicleAutoRefreshEnabled: Boolean = false,
+    val vehicleRefreshIntervalHours: Int = 6,
+    val remoteControlDisclaimerVersion: String = "",
+    val remoteControlDisclaimerAcceptedAtIso: String = "",
+    val remoteControlEnabledByUser: Boolean = false,
+    val departurePlan: DeparturePlanConfig = DeparturePlanConfig(),
+    val gricGithubOauthClientId: String = "",
+    val connectionMode: ConnectionMode = ConnectionMode.STANDALONE_LOCAL,
+    val cloudServerBaseUrl: String = "",
+    val cloudDeviceToken: String = "",
+    val cloudVaultToken: String = "",
+    val cloudAccountLabel: String = "",
+    val cloudCredentialsFrozen: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val featureGricEnabled: Boolean? = null,
+    val featureRemoteControlEnabled: Boolean? = null,
+    val featureServiceEnabled: Boolean? = null,
+    val selectedCarModelOverride: String = "",
+    val customCarCoverUri: String = "",
+    val biometricLockEnabled: Boolean = false,
+    val emailPreset: String = "",
+    val emailHost: String = "",
+    val emailPort: Int = 465,
+    val emailSecurity: String = "ssl",
+    val emailUsername: String = "",
+    val emailPassword: String = "",
+    val emailRecipients: String = "",
+    val homeQuickActions: List<String> = DEFAULT_HOME_QUICK_ACTIONS
 )
+
+fun resolveEffectiveFeatures(config: AppConfig): EffectiveFeatures {
+    val gric = config.featureGricEnabled ?: config.gricSecret.isNotBlank()
+    val remoteControl = if (config.featureRemoteControlEnabled != null) {
+        config.featureRemoteControlEnabled && gric
+    } else {
+        gric && config.remoteControlEnabledByUser
+    }
+    return EffectiveFeatures(
+        gric = gric,
+        remoteControl = remoteControl,
+        service = config.featureServiceEnabled ?: true
+    )
+}

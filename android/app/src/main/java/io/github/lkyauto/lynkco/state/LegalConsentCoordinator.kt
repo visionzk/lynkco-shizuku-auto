@@ -4,7 +4,9 @@ import java.time.OffsetDateTime
 
 object LegalConsentCoordinator {
     fun shouldArmBackgroundScheduling(config: AppConfig): Boolean =
-        config.onboardingCompleted && !config.upgradeConsentDeclined
+        config.onboardingCompleted &&
+            !config.upgradeConsentDeclined &&
+            config.connectionMode != ConnectionMode.CLOUD_LINKED
 
     fun shouldAutoArmOnAppLaunch(config: AppConfig): Boolean =
         shouldArmBackgroundScheduling(config) && config.legalConsentVersion >= CURRENT_LEGAL_CONSENT_VERSION

@@ -36,7 +36,8 @@ internal class ProtocolHttpStatusException(
 data class ApiJsonResponse(
     val httpStatus: Int,
     val json: JsonObject,
-    val rawText: String = ""
+    val rawText: String = "",
+    val headers: Map<String, String> = emptyMap()
 ) {
     val codeStr: String
         get() = (json["code"] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -47,10 +48,30 @@ data class ApiJsonResponse(
     val message: String
         get() = (json["message"] as? JsonPrimitive)?.contentOrNull
             ?: (json["msg"] as? JsonPrimitive)?.contentOrNull
+            ?: (json["errMsg"] as? JsonPrimitive)?.contentOrNull
             ?: ""
 
     val dataElement: JsonElement?
         get() = json["data"]?.takeUnless { it is JsonNull }
+
+    fun header(name: String): String =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value.orEmpty()
+
+    fun hasGatewayHeaderError(): Boolean {
+        val caErr = header("X-Ca-Error-Message").trim()
+        if (caErr.isEmpty()) return false
+        val lower = caErr.lowercase()
+        return GATEWAY_KEYWORDS.any { lower.contains(it) }
+    }
+
+    fun isGatewayError(): Boolean {
+        if (hasGatewayHeaderError()) return true
+        if (httpStatus == 429 || httpStatus >= 500) return true
+        val combined = "$codeStr $message".lowercase()
+        if (httpStatus == 403 && GATEWAY_KEYWORDS.any { combined.contains(it) }) return true
+        if (codeStr in setOf("403", "429", "500", "502", "503", "504")) return true
+        return GATEWAY_KEYWORDS.any { combined.contains(it) }
+    }
 
     fun isBaselineHealthy(): Boolean {
         if (httpStatus !in 200..299) return false
@@ -66,27 +87,84 @@ data class ApiJsonResponse(
     }
 
     fun looksLikeAuthFailure(): Boolean {
-        if (httpStatus == 401 || httpStatus == 403) return true
+        if (hasGatewayHeaderError()) return false
+        if (httpStatus == 401) return true
+        if (httpStatus == 403) {
+            val combined = "$codeStr $message".lowercase()
+            return !GATEWAY_KEYWORDS.any { combined.contains(it) }
+        }
         val lowerCode = codeStr.lowercase()
-        if (lowerCode == "401" || lowerCode == "403" || lowerCode.contains("unauth") || lowerCode.contains("token")) {
+        if (lowerCode in AUTH_CODES || lowerCode.contains("unauth") || lowerCode.contains("token")) {
             return true
         }
         val msg = message.lowercase()
-        return AUTH_KEYWORDS.any { msg.contains(it) }
+        return AUTH_KEYWORDS.any { msg.contains(it) || lowerCode.contains(it) }
     }
 
     companion object {
+        private val AUTH_CODES = setOf(
+            "401",
+            "403",
+            "10001",
+            "10002",
+            "40001",
+            "user-not-login",
+            "user-login-invalid-expired",
+            "token_invalid",
+            "token_expired",
+            "unauthorized",
+            "auth_invalid",
+            "invalid_token",
+            "not_login",
+            "session_expired",
+            "kick_out",
+            "relogin"
+        )
+
         private val AUTH_KEYWORDS = listOf(
+            "user-not-login",
+            "user-login-invalid-expired",
             "未登录",
             "登录失效",
+            "登录状态失效",
             "登录已过期",
             "重新登录",
+            "token无效",
             "token失效",
             "token过期",
             "invalid token",
+            "token expired",
+            "not login",
             "unauthorized",
             "其他设备",
             "顶下线"
+        )
+
+        private val GATEWAY_KEYWORDS = listOf(
+            "invalidsignature",
+            "invalidappkey",
+            "invalidappcode",
+            "invalidtimestamp",
+            "expiredtimestamp",
+            "invalid signature",
+            "invalid appkey",
+            "signature does not match",
+            "waf",
+            "too many requests",
+            "throttl",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "gateway error",
+            "internal server error",
+            "system busy",
+            "签名失败",
+            "签名错误",
+            "签名无效",
+            "网关错误",
+            "网关异常",
+            "网关超时",
+            "限流"
         )
     }
 }
@@ -191,6 +269,7 @@ class LynkCoApiClient(
         bodyBytes: ByteArray? = null,
         buildHeaders: () -> Map<String, String>,
         expectStatus2xx: Boolean = false,
+        allowNonJsonStatuses: Set<Int> = emptySet(),
         label: String = "$method $path"
     ): ApiJsonResponse = withContext(Dispatchers.IO) {
         val url = GatewaySigner.buildRequestUrl(targetBaseUrl, path, query)
@@ -219,12 +298,27 @@ class LynkCoApiClient(
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val statusCode = resp.code
                     val text = resp.body?.string().orEmpty()
+                    val respHeaders = linkedMapOf<String, String>()
+                    for (name in resp.headers.names()) {
+                        respHeaders[name.lowercase()] = resp.headers[name].orEmpty()
+                    }
                     if (expectStatus2xx && statusCode !in 200..299) {
                         throw ProtocolHttpStatusException(statusCode, "[$label] HTTP 状态码异常: $statusCode")
                     }
                     val parsed = runCatching {
                         json.parseToJsonElement(text).jsonObject
                     }.getOrElse {
+                        if (statusCode in allowNonJsonStatuses) {
+                            return@withContext ApiJsonResponse(
+                                httpStatus = statusCode,
+                                json = buildJsonObject {
+                                    put("code", statusCode.toString())
+                                    put("message", SecretMasker.redact(text.take(200)))
+                                },
+                                rawText = text,
+                                headers = respHeaders
+                            )
+                        }
                         val snippet = SecretMasker.redact(text.take(200))
                         val msg = "[$label] 接口未返回有效 JSON（HTTP $statusCode），响应前200字符: $snippet"
                         if (statusCode !in 200..299) {
@@ -232,7 +326,7 @@ class LynkCoApiClient(
                         }
                         throw IllegalStateException(msg)
                     }
-                    return@withContext ApiJsonResponse(statusCode, parsed, text)
+                    return@withContext ApiJsonResponse(statusCode, parsed, text, respHeaders)
                 }
             } catch (io: IOException) {
                 lastIo = io
@@ -594,7 +688,9 @@ class LynkCoApiClient(
         query: Map<String, String?>? = null,
         bodyBytes: ByteArray? = null,
         extraHeaders: Map<String, String> = emptyMap(),
-        includeTokenInNativeHeaders: Boolean = false
+        includeTokenInNativeHeaders: Boolean = false,
+        targetBaseUrl: String = baseUrl,
+        allowNonJsonStatuses: Set<Int> = emptySet()
     ): ApiJsonResponse {
         val appKey = requireAppKey()
         val appSecret = requireAppSecret()
@@ -603,11 +699,12 @@ class LynkCoApiClient(
             throw ProtocolAuthExpiredException("token 不能为空，请先登录")
         }
         return sendJson(
-            targetBaseUrl = baseUrl,
+            targetBaseUrl = targetBaseUrl,
             method = method,
             path = path,
             query = query,
             bodyBytes = bodyBytes,
+            allowNonJsonStatuses = allowNonJsonStatuses,
             buildHeaders = {
                 GatewaySigner.buildIosSignature(
                     method = method,
@@ -631,6 +728,102 @@ class LynkCoApiClient(
     suspend fun getMyEnergy(): ApiJsonResponse = signedGatewayRequest("GET", EP_MY_ENERGY)
 
     suspend fun getSignDayInfo(): ApiJsonResponse = signedGatewayRequest("GET", EP_SIGN_DAY_INFO)
+
+    suspend fun getSignDayInfoProbe(): ApiJsonResponse = signedGatewayRequest("GET", EP_SIGN_DAY_INFO)
+
+    suspend fun getOAuth2AccessCode(lynkcoAppsecret: String = ""): ApiJsonResponse {
+        val cleaned = lynkcoAppsecret.trim()
+        val extra = if (cleaned.isNotEmpty()) {
+            SecretMasker.register(cleaned)
+            mapOf("appsecret" to cleaned)
+        } else {
+            emptyMap()
+        }
+        return signedGatewayRequest(
+            method = "GET",
+            path = EP_OAUTH2_ACCESS_CODE,
+            query = linkedMapOf("scope" to "openid", "state" to "vehiclenet"),
+            extraHeaders = extra,
+            includeTokenInNativeHeaders = true,
+            targetBaseUrl = nativeBaseUrl
+        )
+    }
+
+    suspend fun requestSignedGet(
+        path: String,
+        query: Map<String, String?>? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        includeTokenInNativeHeaders: Boolean = true,
+        targetBaseUrl: String = baseUrl
+    ): ApiJsonResponse = signedGatewayRequest(
+        method = "GET",
+        path = path,
+        query = query,
+        extraHeaders = extraHeaders,
+        includeTokenInNativeHeaders = includeTokenInNativeHeaders,
+        targetBaseUrl = targetBaseUrl
+    )
+
+    suspend fun requestSignedPost(
+        path: String,
+        query: Map<String, String?>? = null,
+        bodyBytes: ByteArray = "{}".toByteArray(Charsets.UTF_8),
+        extraHeaders: Map<String, String> = emptyMap(),
+        includeTokenInNativeHeaders: Boolean = true,
+        targetBaseUrl: String = baseUrl
+    ): ApiJsonResponse = signedGatewayRequest(
+        method = "POST",
+        path = path,
+        query = query,
+        bodyBytes = bodyBytes,
+        extraHeaders = extraHeaders,
+        includeTokenInNativeHeaders = includeTokenInNativeHeaders,
+        targetBaseUrl = targetBaseUrl
+    )
+
+    suspend fun requestSignedFlexible(
+        path: String,
+        preferredMethod: String = "GET",
+        query: Map<String, String?>? = null,
+        bodyBytes: ByteArray? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        includeTokenInNativeHeaders: Boolean = true,
+        targetBaseUrl: String = baseUrl
+    ): ApiJsonResponse {
+        val upper = preferredMethod.uppercase()
+        val firstResp = signedGatewayRequest(
+            method = upper,
+            path = path,
+            query = if (upper == "GET") query else null,
+            bodyBytes = if (upper == "POST") (bodyBytes ?: "{}".toByteArray(Charsets.UTF_8)) else null,
+            extraHeaders = extraHeaders,
+            includeTokenInNativeHeaders = includeTokenInNativeHeaders,
+            targetBaseUrl = targetBaseUrl,
+            allowNonJsonStatuses = setOf(405)
+        )
+        if (!isMethodNotSupported(firstResp)) {
+            return firstResp
+        }
+        val altMethod = if (upper == "GET") "POST" else "GET"
+        val fallbackBody = bodyBytes ?: if (!query.isNullOrEmpty()) {
+            buildJsonObject {
+                for ((k, v) in query) {
+                    if (v != null) put(k, v)
+                }
+            }.toString().toByteArray(Charsets.UTF_8)
+        } else {
+            "{}".toByteArray(Charsets.UTF_8)
+        }
+        return signedGatewayRequest(
+            method = altMethod,
+            path = path,
+            query = if (altMethod == "GET") query else null,
+            bodyBytes = if (altMethod == "POST") fallbackBody else null,
+            extraHeaders = extraHeaders,
+            includeTokenInNativeHeaders = includeTokenInNativeHeaders,
+            targetBaseUrl = targetBaseUrl
+        )
+    }
 
     suspend fun doSign(): ApiJsonResponse = signedGatewayRequest(
         method = "POST",
@@ -866,10 +1059,43 @@ class LynkCoApiClient(
         const val EP_SHARE_REPORTING_SIMPLE = "/app/v1/task/shareReporting"
         const val EP_EXPLORE_SQUARE_INDEX = "/app/explore/home-page/square/index2"
 
+        const val EP_OAUTH2_ACCESS_CODE = "/auth/oauth2/access-code"
+        const val EP_USER_INFO = "/auth/user/info"
+        const val EP_MEMBER_INFO = "/app/member/service/memberInFo"
+        const val EP_ENERGY_EXPIRE = "/app/energy/expire"
+        const val EP_ALL_COUNT = "/app/setUp/all/count"
+        const val EP_CHECK_CAR_OWNER = "/app/setUp/check/car/owner"
+        const val EP_AFTERSALE_VEHICLE_FILE = "/app/car/afterSale/vehicleFile"
+        const val EP_VEHICLE_FILE = "/app/car/vehicleFile"
+        const val EP_SIM_CERT_RECORD = "/app/car/sim/cert/record"
+        const val EP_SIM_CERT_RECORD_DETAIL = "/app/car/sim/cert/record/detail"
+        const val EP_MALL_MESSAGE_PAGING = "/app/mall/v2/message/paging"
+        const val EP_MALL_MESSAGE_UNREAD_COUNT = "/app/mall/message/unread/count"
+        const val EP_MEMBER_BIRTHDAY_REMINDER = "/app/member/service/birthday/reminder"
+        const val EP_ORDER_DEALER_LIST = "/app/order/dealer/list/v1"
+        const val EP_HCHARGER_MY_RECORDS = "/app/hcharger/getMyChargeRecordByPage"
+
         const val H5_SHARE_ORIGIN = "https://h5.lynkco.com"
         const val DEFAULT_SHARE_ARTICLE_ID = "2075054309774663680"
         const val EXPLORE_SQUARE_PAGE_COUNT = 5
         const val TOKEN_CACHE_SAFETY_MARGIN_MS = 60_000L
+
+        fun isApiOk(resp: ApiJsonResponse): Boolean {
+            if (resp.httpStatus !in 200..299) return false
+            val code = resp.codeStr.trim().lowercase()
+            if (code in setOf("success", "ok", "0", "200", "000000")) return true
+            if (resp.successFlag && code in setOf("", "0", "success")) return true
+            return false
+        }
+
+        fun isMethodNotSupported(resp: ApiJsonResponse): Boolean {
+            if (resp.httpStatus == 405) return true
+            if (isApiOk(resp)) return false
+            val combined = "${resp.codeStr} ${resp.message}".lowercase()
+            return combined.contains("method not supported") ||
+                combined.contains("method not allowed") ||
+                (combined.contains("method") && combined.contains("not supported"))
+        }
 
         fun defaultHttpClient(timeoutSec: Int = 30): OkHttpClient {
             val safeSec = timeoutSec.coerceIn(5, 120).toLong()

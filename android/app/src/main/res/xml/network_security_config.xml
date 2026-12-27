@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Cleartext HTTP for private LAN / Tailscale 100.64.0.0/10 is strictly gated in code-layer URL whitelist. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

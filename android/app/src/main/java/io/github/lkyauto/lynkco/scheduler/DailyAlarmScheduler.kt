@@ -26,7 +26,7 @@ class DailyAlarmScheduler(
     }
 
     fun scheduleNextDaily(config: AppConfig, nowMillis: Long = System.currentTimeMillis()): Long? {
-        if (!config.scheduleEnabled) {
+        if (!config.scheduleEnabled || config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
             cancelAll()
             return null
         }
@@ -39,6 +39,10 @@ class DailyAlarmScheduler(
     }
 
     fun scheduleTransientRetry(config: AppConfig, nowMillis: Long = System.currentTimeMillis()): Long {
+        if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
+            cancelAll()
+            return nowMillis
+        }
         val am = alarmManager ?: return nowMillis
         val delayMs = config.retryDelayMinutes.coerceIn(5, 180) * 60_000L
         val triggerAt = nowMillis + delayMs

@@ -70,7 +70,7 @@
           <div class="field" style="margin-block-end: 0.65rem;">
             <label class="check-row">
               <input type="checkbox" id="admin-remember-me" name="remember_me" checked>
-              <span>在此设备保持登录 7 天（推荐手机端勾选）</span>
+              <span>在此设备保持登录 30 天（推荐手机端勾选）</span>
             </label>
           </div>
           <button type="submit" class="btn-primary btn-block" style="margin-block-start: 0.35rem;">
@@ -82,6 +82,10 @@
             <span>登录管理后台</span>
           </button>
         </form>
+        <div class="auth-passkey-row">
+          <button type="button" id="btn-admin-passkey-login" class="btn-ghost btn-block">Windows Hello / Passkey 登录</button>
+          <p id="admin-passkey-hint" class="auth-passkey-hint" hidden></p>
+        </div>
       </section>
     </main>
 
@@ -102,6 +106,47 @@
           <button type="button" id="btn-goto-ota" class="btn-primary btn-sm">前往在线更新</button>
         </div>
       </div>
+
+      <!-- 可折叠首次部署 3 步向导 -->
+      <details id="adm-setup-wizard" class="card setup-wizard">
+        <summary>
+          <span>首次部署 3 步向导</span>
+          <span id="wizard-progress-pill" class="pill tnum">已完成 0 / 3</span>
+        </summary>
+        <div class="wizard-steps">
+          <div class="wizard-step">
+            <div class="wizard-step-head">
+              <span class="wizard-step-title">① 应用签名密钥</span>
+              <span id="wizard-step1-pill" class="pill">检查中</span>
+            </div>
+            <p id="wizard-step1-desc" class="hint" style="margin: 0;">自动静默从官方 CDN 提取或复用已存库密钥。</p>
+            <div class="btn-row">
+              <button type="button" id="btn-wizard-goto-secrets" class="btn-sm btn-ghost">前往检查</button>
+            </div>
+          </div>
+          <div class="wizard-step">
+            <div class="wizard-step-head">
+              <span class="wizard-step-title">② GRIC 车联密钥</span>
+              <span id="wizard-step2-pill" class="pill">可跳过</span>
+            </div>
+            <p id="wizard-step2-desc" class="hint" style="margin: 0;">仅在需要实时车况/远程车控时配置，支持免 PAT 授权。</p>
+            <div class="btn-row">
+              <button type="button" id="btn-wizard-goto-gric" class="btn-sm btn-primary">GitHub 一键授权</button>
+              <button type="button" id="btn-wizard-skip-gric" class="btn-sm btn-ghost">跳过</button>
+            </div>
+          </div>
+          <div class="wizard-step">
+            <div class="wizard-step-head">
+              <span class="wizard-step-title">③ 手机扫码联动</span>
+              <span id="wizard-step3-pill" class="pill">零顶号</span>
+            </div>
+            <p class="hint" style="margin: 0;">车主在用户端解锁个人隐私库后，扫描 <code>cclink://v1</code> 二维码即可安全联动 Android App。</p>
+            <div class="btn-row">
+              <a href="/" class="btn-sm btn-ghost">前往用户端</a>
+            </div>
+          </div>
+        </div>
+      </details>
 
       <!-- KPI 总览舱 -->
       <section class="card" aria-label="运行总览">
@@ -140,6 +185,17 @@
             <p class="hint" style="margin: 0.2rem 0 0;">开启后，车主须各自完成 50 秒风险免责确认方可启用；管理后台始终不展示任何车辆/GPS/轨迹/控车数据。</p>
           </div>
           <button type="button" id="btn-adm-rc-ov-toggle" class="btn-sm btn-primary">一键开启全站车控</button>
+        </div>
+
+        <div id="adm-invite-ov-bar" class="admin-rc-card admin-rc-overview-bar" style="margin-block-start: 0.65rem;" aria-label="新用户注册邀请码开关">
+          <div class="admin-rc-info">
+            <div class="btn-row">
+              <strong style="font-size: 0.94rem;">新用户注册邀请码</strong>
+              <span id="adm-invite-ov-pill" class="pill">已开启</span>
+            </div>
+            <p id="adm-invite-ov-hint" class="hint" style="margin: 0.2rem 0 0;">开启时新用户须持有有效邀请码方可注册；无论是否开启，均受最大托管账号上限保护。</p>
+          </div>
+          <button type="button" id="btn-adm-invite-ov-toggle" class="btn-sm">关闭邀请码门槛</button>
         </div>
       </section>
 
@@ -296,91 +352,198 @@
 
             <!-- GRIC 实时车联密钥零抓包自动提取（X25519 端到端加密） -->
             <div id="gric-extract-section" style="border-block-start: 1px solid var(--border-subtle, #e5e7eb); padding-block-start: 0.85rem; margin-block-end: 0.9rem;">
-              <div class="card-head" style="margin-block-end: 0.4rem;">
+              <div class="card-head" style="margin-block-end: 0.45rem;">
                 <strong style="font-size: 0.93rem;">GRIC 实时车联密钥自动提取（零抓包 · X25519 端到端加密）</strong>
                 <span id="gric-extract-pat-pill" class="pill">免 Token 模式可用</span>
               </div>
+
+              <div class="segmented" role="tablist" aria-label="GRIC 提取方式" style="max-inline-size: 520px; margin-block-end: 0.55rem;">
+                <button type="button" class="segmented-btn" role="tab" id="tab-gric-device" aria-selected="true" aria-controls="panel-gric-device">GitHub 一键授权（Device Flow，免 PAT）</button>
+                <button type="button" class="segmented-btn" role="tab" id="tab-gric-classic" aria-selected="false" aria-controls="panel-gric-classic">PAT 自动 / 免 Token 手动</button>
+              </div>
+
               <p id="gric-extract-status-line" class="hint" style="margin: 0 0 0.65rem;">
-                一键模式支持点后关闭页面，后台自动轮询回收密文入库并推送站长提醒；免 Token 模式全程零凭据存库。
+                推荐使用 Device Flow 免 PAT 一键授权，或切换至经典模式使用细粒度 PAT / 一次性公钥手动提取。
               </p>
               <progress id="gric-extract-progress" style="inline-size: 100%; margin-block-end: 0.6rem;" hidden></progress>
-              <div class="btn-row" style="margin-block-end: 0.65rem;">
-                <button type="button" id="btn-gric-auto-extract" class="btn-sm btn-primary">一键云端提取 GRIC 密钥</button>
-                <button type="button" id="btn-gric-manual-seal" class="btn-sm">免 Token 模式 · 生成一次性公钥</button>
-                <a id="gric-run-link" href="#" target="_blank" rel="noopener noreferrer" class="btn-sm btn-ghost" hidden>查看运行日志</a>
-                <button type="button" id="btn-gric-extract-cancel" class="btn-sm btn-ghost" hidden>取消并销毁私钥</button>
-              </div>
 
-              <!-- L1 免 Token 粘贴解包面板 -->
-              <div id="gric-manual-panel" style="padding: 0.75rem; border: 1px solid var(--border-subtle, #e5e7eb); border-radius: 8px; margin-block-end: 0.65rem;" hidden>
-                <div class="grid-2" style="margin-block-end: 0.55rem;">
-                  <div class="field" style="margin-block-end: 0;">
-                    <label for="gric-pub-key-out">一次性公钥（sealed_pub_key）</label>
-                    <div class="copy-inline-row">
-                      <input type="text" id="gric-pub-key-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
-                      <span class="copy-wrap">
-                        <button type="button" id="btn-copy-gric-pub" class="btn-sm btn-ghost copy-button" command="--copy" commandfor="gric-pub-key-out" aria-label="复制一次性公钥">复制</button>
-                        <span class="copy-tip" role="status"></span>
-                      </span>
-                    </div>
+              <!-- Tab 1: GitHub Device Flow（免 PAT） -->
+              <div id="panel-gric-device" class="gric-mode-panel" role="tabpanel" aria-labelledby="tab-gric-device">
+                <p id="gric-device-status-line" class="hint" style="margin: 0 0 0.6rem;">
+                  临时授权令牌仅存于服务端内存，提取完毕或取消后立即清零，不落盘、不写入数据库。
+                </p>
+                <div class="btn-row" style="margin-block-end: 0.6rem;">
+                  <button type="button" id="btn-gric-device-start" class="btn-sm btn-primary">发起 GitHub 一键授权</button>
+                  <a id="gric-device-run-link" href="#" target="_blank" rel="noopener noreferrer" class="btn-sm btn-ghost" hidden>查看运行日志</a>
+                  <button type="button" id="btn-gric-device-cancel" class="btn-sm btn-ghost" hidden>取消并清空临时令牌</button>
+                </div>
+
+                <div id="gric-device-code-box" class="device-code-box" hidden>
+                  <div class="hint" style="margin-block-end: 0.35rem;">请复制下方 8 位设备授权码，前往 GitHub 完成确认：</div>
+                  <div class="btn-row" style="align-items: center; margin-block-end: 0.5rem;">
+                    <span id="gric-device-user-code" class="device-user-code">----</span>
+                    <button type="button" id="btn-copy-gric-device-code" class="btn-sm btn-ghost">复制授权码</button>
+                    <a id="gric-device-verify-link" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer" class="btn-sm btn-primary">前往 GitHub 授权</a>
                   </div>
-                  <div class="field" style="margin-block-end: 0;">
-                    <label for="gric-nonce-out">会话 Nonce（job_nonce）</label>
-                    <div class="copy-inline-row">
-                      <input type="text" id="gric-nonce-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
-                      <span class="copy-wrap">
-                        <button type="button" id="btn-copy-gric-nonce" class="btn-sm btn-ghost copy-button" command="--copy" commandfor="gric-nonce-out" aria-label="复制会话 Nonce">复制</button>
-                        <span class="copy-tip" role="status"></span>
-                      </span>
-                    </div>
+                  <p id="gric-device-meta" class="hint" style="margin: 0;"></p>
+                </div>
+
+                <div id="gric-device-fallback-box" class="alert alert-warning" style="margin-block-end: 0.6rem;" hidden>
+                  <span id="gric-device-fallback-text"></span>
+                  <div class="btn-row" style="margin-block-start: 0.45rem;">
+                    <button type="button" id="btn-gric-fallback-manual" class="btn-sm btn-primary">切换至免 Token 手动模式</button>
                   </div>
                 </div>
-                <p class="hint" style="margin: 0 0 0.55rem;">
-                  第 1 步：打开 <a id="gric-workflow-link" href="https://github.com/zimiaonei/lynkco-shizuku-auto/actions/workflows/extract-gric-secret.yml" target="_blank" rel="noopener noreferrer">extract-gric-secret.yml 工作流</a>，点击 Run workflow 填入上方两值；第 2 步：运行完成后复制页面 Summary 中的 <code class="mono">CCSEAL1.…</code> 密文粘贴到下方解密入库。
-                </p>
-                <form id="gric-unseal-form" method="POST" action="/api/admin/secrets/gric-extract/unseal">
-                  <div class="field">
-                    <label for="gric-sealed-input">粘贴 CCSEAL1 加密信封</label>
-                    <textarea id="gric-sealed-input" name="sealed_envelope" required placeholder="CCSEAL1.…" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+
+                <details id="gric-device-opts-details" class="panel-details">
+                  <summary><span>可选：自定义 OAuth Client ID（未配置环境变量时填写）</span></summary>
+                  <div class="grid-2" style="margin-block-start: 0.35rem;">
+                    <div class="field" style="margin-block-end: 0;">
+                      <label for="gric-device-client-id">GitHub OAuth Client ID</label>
+                      <input type="text" id="gric-device-client-id" placeholder="留空读取 GRIC_GITHUB_OAUTH_CLIENT_ID" autocorrect="off" autocapitalize="none" spellcheck="false">
+                    </div>
+                    <div class="field" style="margin-block-end: 0;">
+                      <label for="gric-device-sysimg-api">模拟器系统镜像 API</label>
+                      <select id="gric-device-sysimg-api">
+                        <option value="31" selected>Android 12 · API 31（推荐）</option>
+                        <option value="30">Android 11 · API 30</option>
+                        <option value="34">Android 14 · API 34</option>
+                        <option value="33">Android 13 · API 33</option>
+                      </select>
+                    </div>
                   </div>
-                  <button type="submit" class="btn-sm btn-primary">端到端解密并加密入库</button>
-                </form>
+                </details>
               </div>
 
-              <!-- L2 可选 GitHub 细粒度 PAT 配置 -->
-              <details id="gric-gh-config-details" class="panel-details">
-                <summary><span>可选：配置 GitHub 细粒度 PAT（开启上方「一键云端提取」）</span></summary>
-                <form id="gric-gh-config-form" method="POST" action="/api/admin/secrets/gric-extract/config">
-                  <div class="grid-2">
+              <!-- Tab 2: 原有 PAT 自动 / L1 免 Token 手动模式 -->
+              <div id="panel-gric-classic" class="gric-mode-panel" role="tabpanel" aria-labelledby="tab-gric-classic" hidden>
+                <div class="btn-row" style="margin-block-end: 0.65rem;">
+                  <button type="button" id="btn-gric-auto-extract" class="btn-sm btn-primary">一键云端提取 GRIC 密钥</button>
+                  <button type="button" id="btn-gric-manual-seal" class="btn-sm">免 Token 模式 · 生成一次性公钥</button>
+                  <a id="gric-run-link" href="#" target="_blank" rel="noopener noreferrer" class="btn-sm btn-ghost" hidden>查看运行日志</a>
+                  <button type="button" id="btn-gric-extract-cancel" class="btn-sm btn-ghost" hidden>取消并销毁私钥</button>
+                </div>
+
+                <!-- L1 免 Token 粘贴解包面板 -->
+                <div id="gric-manual-panel" style="padding: 0.75rem; border: 1px solid var(--border-subtle, #e5e7eb); border-radius: 8px; margin-block-end: 0.65rem;" hidden>
+                  <div class="grid-2" style="margin-block-end: 0.55rem;">
+                    <div class="field" style="margin-block-end: 0;">
+                      <label for="gric-pub-key-out">一次性公钥（sealed_pub_key）</label>
+                      <div class="copy-inline-row">
+                        <input type="text" id="gric-pub-key-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                        <span class="copy-wrap">
+                          <button type="button" id="btn-copy-gric-pub" class="btn-sm btn-ghost copy-button" command="--copy" commandfor="gric-pub-key-out" aria-label="复制一次性公钥">复制</button>
+                          <span class="copy-tip" role="status"></span>
+                        </span>
+                      </div>
+                    </div>
+                    <div class="field" style="margin-block-end: 0;">
+                      <label for="gric-nonce-out">会话 Nonce（job_nonce）</label>
+                      <div class="copy-inline-row">
+                        <input type="text" id="gric-nonce-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                        <span class="copy-wrap">
+                          <button type="button" id="btn-copy-gric-nonce" class="btn-sm btn-ghost copy-button" command="--copy" commandfor="gric-nonce-out" aria-label="复制会话 Nonce">复制</button>
+                          <span class="copy-tip" role="status"></span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <p class="hint" style="margin: 0 0 0.55rem;">
+                    第 1 步：打开 <a id="gric-workflow-link" href="https://github.com/zimiaonei/lynkco-shizuku-auto/actions/workflows/extract-gric-secret.yml" target="_blank" rel="noopener noreferrer">extract-gric-secret.yml 工作流</a>，点击 Run workflow 填入上方两值；第 2 步：运行完成后复制页面 Summary 中的 <code class="mono">CCSEAL1.…</code> 密文粘贴到下方解密入库。
+                  </p>
+                  <form id="gric-unseal-form" method="POST" action="/api/admin/secrets/gric-extract/unseal">
                     <div class="field">
-                      <label for="gric-gh-repo">GitHub 仓库（owner/repo）</label>
-                      <input type="text" id="gric-gh-repo" name="github_repo" placeholder="zimiaonei/lynkco-shizuku-auto" autocorrect="off" autocapitalize="none" spellcheck="false">
+                      <label for="gric-sealed-input">粘贴 CCSEAL1 加密信封</label>
+                      <textarea id="gric-sealed-input" name="sealed_envelope" required placeholder="CCSEAL1.…" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+                    </div>
+                    <button type="submit" class="btn-sm btn-primary">端到端解密并加密入库</button>
+                  </form>
+                </div>
+
+                <!-- L2 可选 GitHub 细粒度 PAT 配置 -->
+                <details id="gric-gh-config-details" class="panel-details">
+                  <summary><span>可选：配置 GitHub 细粒度 PAT（开启上方「一键云端提取」）</span></summary>
+                  <form id="gric-gh-config-form" method="POST" action="/api/admin/secrets/gric-extract/config">
+                    <div class="grid-2">
+                      <div class="field">
+                        <label for="gric-gh-repo">GitHub 仓库（owner/repo）</label>
+                        <input type="text" id="gric-gh-repo" name="github_repo" placeholder="zimiaonei/lynkco-shizuku-auto" autocorrect="off" autocapitalize="none" spellcheck="false">
+                      </div>
+                      <div class="field">
+                        <label for="gric-gh-ref">分支名</label>
+                        <input type="text" id="gric-gh-ref" name="github_ref" placeholder="master" autocorrect="off" autocapitalize="none" spellcheck="false">
+                      </div>
                     </div>
                     <div class="field">
-                      <label for="gric-gh-ref">分支名</label>
-                      <input type="text" id="gric-gh-ref" name="github_ref" placeholder="master" autocorrect="off" autocapitalize="none" spellcheck="false">
+                      <div class="btn-row" style="justify-content: space-between;">
+                        <label for="gric-gh-pat">细粒度 PAT（仅需本仓库 Actions: Read &amp; Write）</label>
+                        <button type="button" id="btn-clear-gric-pat" class="btn-sm btn-ghost" hidden>清空 PAT</button>
+                      </div>
+                      <input type="password" id="gric-gh-pat" name="github_pat" autocomplete="off" aria-describedby="gric-gh-pat-hint" placeholder="留空不修改；AES-256-GCM 加密存库且绝不回传">
+                      <span id="gric-gh-pat-hint" class="hint">令牌仅用于派发工作流与拉取/删除 1 天有效期的加密 Artifact，绝不会发送给 GitHub 以外的任何域名。</span>
                     </div>
-                  </div>
-                  <div class="field">
-                    <div class="btn-row" style="justify-content: space-between;">
-                      <label for="gric-gh-pat">细粒度 PAT（仅需本仓库 Actions: Read &amp; Write）</label>
-                      <button type="button" id="btn-clear-gric-pat" class="btn-sm btn-ghost" hidden>清空 PAT</button>
+                    <div class="field">
+                      <label for="gric-sysimg-api">模拟器系统镜像 API（默认 31 已实测支持 ARM64）</label>
+                      <select id="gric-sysimg-api" name="sysimg_api">
+                        <option value="31" selected>Android 12 · API 31（推荐）</option>
+                        <option value="30">Android 11 · API 30</option>
+                        <option value="34">Android 14 · API 34</option>
+                        <option value="33">Android 13 · API 33</option>
+                      </select>
                     </div>
-                    <input type="password" id="gric-gh-pat" name="github_pat" autocomplete="off" aria-describedby="gric-gh-pat-hint" placeholder="留空不修改；AES-256-GCM 加密存库且绝不回传">
-                    <span id="gric-gh-pat-hint" class="hint">令牌仅用于派发工作流与拉取/删除 1 天有效期的加密 Artifact，绝不会发送给 GitHub 以外的任何域名。</span>
+                    <button type="submit" class="btn-sm btn-primary">加密保存 GitHub 提取配置</button>
+                  </form>
+                </details>
+              </div>
+            </div>
+
+            <!-- 仅同步密钥（单机版使用 · CCPAIR1.） -->
+            <div id="mobile-pair-section" style="border-block-start: 1px solid var(--border-subtle, #e5e7eb); padding-block-start: 0.85rem; margin-block-end: 0.9rem;">
+              <div class="card-head" style="margin-block-end: 0.4rem;">
+                <strong style="font-size: 0.93rem;">仅同步密钥（单机版使用 · CCPAIR1.）</strong>
+                <span class="pill">仅同步密钥</span>
+              </div>
+              <p class="hint" style="margin: 0 0 0.6rem;">
+                仅供 Android <strong>单机离线模式</strong> 同步应用签名密钥/GRIC 密钥使用。如需端云账号零顶号联动，请让用户前往用户端（<code>/</code>）解锁个人隐私库后使用 <code>cclink://v1</code> 扫码绑定。
+              </p>
+              <div class="btn-row" style="gap: 1rem; margin-block-end: 0.6rem; flex-wrap: wrap;">
+                <label class="check-row" style="margin: 0;">
+                  <input type="checkbox" id="pair-inc-gric" checked>
+                  <span>包含 GRIC 车联密钥（gricSecret）</span>
+                </label>
+                <label class="check-row" style="margin: 0;">
+                  <input type="checkbox" id="pair-inc-app" checked>
+                  <span>包含应用签名密钥（nativeAppKey/Secret）</span>
+                </label>
+              </div>
+              <div class="btn-row" style="margin-block-end: 0.65rem; flex-wrap: wrap;">
+                <button type="button" id="btn-mobile-pair-offline" class="btn-sm btn-primary">生成离线加密二维码（支持 Windows 桌面版 / 内网）</button>
+                <button type="button" id="btn-mobile-pair-online" class="btn-sm">生成在线免输码二维码（仅限 HTTPS 站点，5 分钟单次有效）</button>
+              </div>
+              <p id="mobile-pair-hint" class="hint" style="margin: 0 0 0.6rem;" hidden></p>
+              <div id="mobile-pair-result" style="padding: 0.8rem; border: 1px solid var(--border-subtle, #e5e7eb); border-radius: 8px; margin-block-end: 0.5rem;" hidden>
+                <div style="display: flex; gap: 1rem; flex-wrap: wrap; align-items: flex-start;">
+                  <img id="mobile-pair-qr" alt="手机配对二维码" width="196" height="196" style="border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; image-rendering: pixelated;">
+                  <div style="flex: 1 1 220px; min-width: 0;">
+                    <div id="mobile-pair-pin-wrap" style="margin-block-end: 0.6rem;" hidden>
+                      <div class="hint" style="margin-block-end: 0.2rem;">6 位独立解锁配对码（请口头或手动输入手机，切勿与二维码同截图外传）</div>
+                      <strong id="mobile-pair-pin" class="mono" style="font-size: 1.55rem; letter-spacing: 0.18em; padding: 0.2rem 0.6rem; border-radius: 6px; background: var(--surface-subtle, #f1f5f9); display: inline-block;"></strong>
+                    </div>
+                    <div id="mobile-pair-meta" class="hint" style="margin-block-end: 0.5rem;"></div>
+                    <div class="field" style="margin-block-end: 0.55rem;">
+                      <label for="mobile-pair-token-out">配对令牌文本（也可复制粘贴到手机端）</label>
+                      <div class="copy-inline-row">
+                        <input type="text" id="mobile-pair-token-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                        <span class="copy-wrap">
+                          <button type="button" id="btn-copy-mobile-pair" class="btn-sm btn-ghost copy-button" aria-label="复制配对令牌">复制</button>
+                          <span class="copy-tip" role="status"></span>
+                        </span>
+                      </div>
+                    </div>
+                    <button type="button" id="btn-mobile-pair-clear" class="btn-sm btn-ghost">清除页面显示</button>
                   </div>
-                  <div class="field">
-                    <label for="gric-sysimg-api">模拟器系统镜像 API（默认 31 已实测支持 ARM64）</label>
-                    <select id="gric-sysimg-api" name="sysimg_api">
-                      <option value="31" selected>Android 12 · API 31（推荐）</option>
-                      <option value="30">Android 11 · API 30</option>
-                      <option value="34">Android 14 · API 34</option>
-                      <option value="33">Android 13 · API 33</option>
-                    </select>
-                  </div>
-                  <button type="submit" class="btn-sm btn-primary">加密保存 GitHub 提取配置</button>
-                </form>
-              </details>
+                </div>
+              </div>
             </div>
 
             <details class="panel-details">
@@ -441,6 +604,7 @@
               <div class="btn-row">
                 <span id="alert-bark-pill" class="pill">Bark：未配置</span>
                 <span id="alert-webhook-pill" class="pill">机器人：未配置</span>
+                <span id="alert-email-pill" class="pill">邮箱：未配置</span>
               </div>
             </div>
 
@@ -467,11 +631,145 @@
                 <input type="url" id="alert-webhook-url" placeholder="留空不修改；支持 open.feishu.cn / oapi.dingtalk.com / qyapi.weixin.qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
               </div>
 
+              <details class="panel-details" style="margin-block-end: 0.85rem;">
+                <summary>
+                  <span>邮箱 SMTP 运维告警（QQ / Outlook / 自定义 SMTP）</span>
+                  <span id="alert-email-summary-meta" class="summary-meta">未配置</span>
+                </summary>
+                <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.45rem;">
+                  <span id="alert-email-summary" class="hint">留空不修改；保存后密文永不回传。</span>
+                  <button type="button" id="btn-clear-alert-email" class="btn-sm btn-ghost" hidden>清空邮箱</button>
+                </div>
+                <div class="grid-3">
+                  <div class="field">
+                    <label for="alert-email-preset">邮箱预设</label>
+                    <select id="alert-email-preset">
+                      <option value="">保持当前设置</option>
+                      <option value="qq">QQ 邮箱（465 SSL）</option>
+                      <option value="outlook">Outlook / Hotmail（587 STARTTLS）</option>
+                      <option value="custom">自定义 SMTP</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="alert-email-host">SMTP 主机</label>
+                    <input type="text" id="alert-email-host" maxlength="253" placeholder="如 smtp.qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="alert-email-port">端口</label>
+                    <input type="text" id="alert-email-port" inputmode="numeric" pattern="\d{1,5}" placeholder="465 / 587">
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="alert-email-security">加密方式</label>
+                    <select id="alert-email-security">
+                      <option value="">保持当前设置</option>
+                      <option value="ssl">SSL/TLS</option>
+                      <option value="starttls">STARTTLS</option>
+                      <option value="none">不加密（仅内网）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="alert-email-username">发件账号</label>
+                    <input type="text" id="alert-email-username" maxlength="254" placeholder="如 admin@qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="alert-email-password">SMTP 授权码 / 密码</label>
+                    <input type="password" id="alert-email-password" autocomplete="off" placeholder="留空不修改；AES-256-GCM 加密存库">
+                  </div>
+                  <div class="field">
+                    <label for="alert-email-recipients">告警收件邮箱（逗号分隔）</label>
+                    <input type="text" id="alert-email-recipients" maxlength="1024" placeholder="ops@example.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+                <p class="hint" style="margin: 0;">
+                  QQ 邮箱请在「设置 → 账户」开启 POP3/SMTP 后填入 16 位授权码；微软个人 Outlook 已逐步停用 Basic Auth，如认证失败请改用 QQ/163 或自定义 SMTP。
+                </p>
+              </details>
+
               <div class="btn-row">
                 <button type="submit" id="btn-save-alert" class="btn-primary btn-sm">加密保存告警通道</button>
-                <button type="button" id="btn-test-alert" class="btn-sm">发送测试告警到手机</button>
+                <button type="button" id="btn-test-alert" class="btn-sm">发送测试告警</button>
               </div>
             </form>
+          </div>
+
+          <!-- 管理员 Passkey 通行密钥管理 -->
+          <div id="admin-passkey-card" class="card-elevated" style="margin-block-end: 1.15rem;">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
+              <div>
+                <h3 style="font-size: 1rem; margin: 0;">管理员通行密钥（Windows Hello / Passkey）</h3>
+                <p class="hint" style="margin: 0.15rem 0 0;">绑定后可在登录页使用 Windows Hello / Touch ID 免输入长令牌登录管理后台。</p>
+              </div>
+              <span id="admin-passkey-count-pill" class="pill tnum">0 个</span>
+            </div>
+            <p id="admin-passkey-sec-hint" class="alert alert-warning" style="margin: 0 0 0.65rem;" hidden></p>
+            <div class="input-action-wrap" style="margin-block-end: 0.7rem;">
+              <input type="text" id="admin-passkey-label" maxlength="64" placeholder="设备备注（可选，如：工作站 Windows Hello）">
+              <button type="button" id="btn-admin-passkey-register" class="btn-primary btn-sm">绑定通行密钥</button>
+            </div>
+            <div id="admin-passkeys-list" class="passkey-list">
+              <p class="hint" style="margin: 0;">尚未绑定管理员通行密钥。</p>
+            </div>
+          </div>
+
+          <!-- 局域网与外网接入配置（Windows 桌面版 / 自部署） -->
+          <div id="admin-desktop-network-card" class="card-elevated" style="margin-block-end: 1.15rem;">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
+              <div>
+                <h3 style="font-size: 1rem; margin: 0;">局域网访问与外网接入地址</h3>
+                <p class="hint" style="margin: 0.15rem 0 0;">控制本机桌面监听范围与生成二维码时的推荐访问地址（优先级：外网地址 &gt; 局域网地址 &gt; 默认站点地址）。</p>
+              </div>
+              <span id="desktop-mode-pill" class="pill">检测中…</span>
+            </div>
+
+            <div id="desktop-localhost-banner" class="alert alert-info" style="margin-block-end: 0.7rem;" hidden>
+              <span class="alert-title">建议切换至 http://localhost 以启用 Windows Hello / Passkey</span>
+              <p style="margin: 0.2rem 0 0.5rem;">当前默认地址使用 <code>127.0.0.1</code>，浏览器出于安全规范不会在该地址开放 WebAuthn 通行密钥。一键切换会保留端口号并更新配置。</p>
+              <button type="button" id="btn-switch-localhost" class="btn-sm btn-primary">一键切换至 localhost</button>
+            </div>
+
+            <div class="network-meta-grid">
+              <div class="network-meta-cell">
+                <span class="network-meta-k">默认站点地址</span>
+                <span id="desktop-public-url" class="network-meta-v mono">--</span>
+              </div>
+              <div class="network-meta-cell">
+                <span class="network-meta-k">当前局域网地址</span>
+                <span id="desktop-lan-url" class="network-meta-v mono">--</span>
+              </div>
+              <div class="network-meta-cell">
+                <span class="network-meta-k">扫码联动推荐地址</span>
+                <span id="desktop-suggested-url" class="network-meta-v mono">--</span>
+              </div>
+            </div>
+
+            <div class="field" style="margin-block-end: 0.65rem;">
+              <label class="check-row">
+                <input type="checkbox" id="desktop-lan-access">
+                <span>开启局域网访问（允许家内 Wi-Fi 手机扫码连接；桌面版将自动平滑重启监听端口）</span>
+              </label>
+            </div>
+
+            <div class="field" style="margin-block-end: 0.65rem;">
+              <label for="desktop-external-url">可选外网访问地址（如 Tailscale MagicDNS / Cloudflare Tunnel / HTTPS 反代）</label>
+              <div class="input-action-wrap">
+                <input type="url" id="desktop-external-url" placeholder="https://home.example.ts.net（留空回退局域网/默认地址）" autocorrect="off" autocapitalize="none" spellcheck="false">
+                <button type="button" id="btn-desktop-network-save" class="btn-sm btn-primary">保存</button>
+                <button type="button" id="btn-desktop-external-clear" class="btn-sm btn-ghost">清空</button>
+              </div>
+            </div>
+
+            <details class="panel-details">
+              <summary><span>查看外网接入 3 步指引（Tailscale / Cloudflare Tunnel / 反向代理）</span></summary>
+              <ol class="guide-steps-list">
+                <li><strong>Tailscale（推荐家庭组）：</strong>① 电脑与手机安装 Tailscale 并登录同一账号；② 启用 MagicDNS / <code>tailscale serve</code>（获得 HTTPS）；③ 将生成的 <code>https://&lt;主机&gt;.ts.net</code> 填入上方保存。</li>
+                <li><strong>Cloudflare Tunnel（免公网 IP）：</strong>① 在 Zero Trust 面板新建 Tunnel 指向 <code>http://localhost:8100</code>；② 绑定自有子域名（自动签发 HTTPS）；③ 将 <code>https://</code> 子域名填入上方。</li>
+                <li><strong>反向代理（Nginx / Caddy）：</strong>① 反代至本地服务端口并配置 HTTPS 证书；② 正确透传 <code>Host</code> 与 <code>X-Forwarded-Proto: https</code>；③ 将最终 HTTPS 域名填入上方并确保 <code>ALLOWED_ORIGINS</code> 包含该域名。</li>
+              </ol>
+            </details>
           </div>
 
           <!-- 在线更新（OTA · 多镜像国内直连） -->

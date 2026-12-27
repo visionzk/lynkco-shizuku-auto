@@ -15,6 +15,7 @@ import asyncio
 import base64
 import ctypes
 import hashlib
+import ipaddress
 import os
 from pathlib import Path
 import secrets
@@ -151,7 +152,7 @@ def ensure_env_file(
             "RUN_MODE=self_hosted",
             f"SERVER_MASTER_KEY={master_key}",
             f"SERVER_ADMIN_TOKEN={admin_token}",
-            f"PUBLIC_BASE_URL=http://127.0.0.1:{int(port)}",
+            f"PUBLIC_BASE_URL=http://localhost:{int(port)}",
             "COOKIE_SECURE=false",
             "MAX_ACCOUNTS=20",
             "REQUIRE_INVITE_CODE=false",
@@ -161,6 +162,7 @@ def ensure_env_file(
             f"SERVER_DATA_DIR={data_dir}",
             f"DESKTOP_PORT={int(port)}",
             f"DESKTOP_LAN_ACCESS={'true' if lan_access else 'false'}",
+            "DESKTOP_EXTERNAL_URL=",
             "DESKTOP_START_SILENT=false",
             "DESKTOP_MINIMIZE_TO_TRAY=true",
             "DESKTOP_AUTO_CHECK_UPDATE=true",
@@ -222,25 +224,71 @@ def find_available_port(
     raise RuntimeError(f"端口 {start}-{end} 均被占用，请通过 --port 指定可用端口")
 
 
-def detect_lan_ipv4() -> str:
-    """探测本机局域网 IPv4（无外发数据包），失败回退 127.0.0.1。"""
+_RFC1918_NETWORKS = (
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+)
+
+
+def _is_rfc1918_ipv4(raw_ip: str) -> bool:
+    """严格判断是否为 RFC1918 私有 IPv4（排除回环 127.x、链路本地 169.254.x、CGNAT 与公网 IP）。"""
+    try:
+        ip_obj = ipaddress.IPv4Address(str(raw_ip or "").strip())
+    except ValueError:
+        return False
+    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+        return False
+    return any(ip_obj in net for net in _RFC1918_NETWORKS)
+
+
+def _lan_ip_priority(ip_str: str) -> tuple[int, str]:
+    for idx, net in enumerate(_RFC1918_NETWORKS):
+        if ipaddress.IPv4Address(ip_str) in net:
+            return (idx, ip_str)
+    return (len(_RFC1918_NETWORKS), ip_str)
+
+
+def detect_active_lan_ipv4() -> str:
+    """探测本机活跃的 RFC1918 私有局域网 IPv4（过滤 127.x 与 169.254.x），无可用地址返回空串。"""
+    candidates: list[str] = []
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("10.255.255.255", 1))
-        ip_addr = str(sock.getsockname()[0] or "").strip()
-        if ip_addr and not ip_addr.startswith("127."):
-            return ip_addr
+        udp_ip = str(sock.getsockname()[0] or "").strip()
+        if _is_rfc1918_ipv4(udp_ip):
+            return udp_ip
     except OSError:
         pass
     finally:
         sock.close()
+
     try:
-        hostname_ip = socket.gethostbyname(socket.gethostname())
-        if hostname_ip and not hostname_ip.startswith("127."):
-            return hostname_ip
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            addr = str(info[4][0] or "").strip()
+            if _is_rfc1918_ipv4(addr) and addr not in candidates:
+                candidates.append(addr)
     except OSError:
         pass
-    return "127.0.0.1"
+
+    try:
+        hostname_ip = str(socket.gethostbyname(socket.gethostname()) or "").strip()
+        if _is_rfc1918_ipv4(hostname_ip) and hostname_ip not in candidates:
+            candidates.append(hostname_ip)
+    except OSError:
+        pass
+
+    if not candidates:
+        return ""
+    candidates.sort(key=_lan_ip_priority)
+    return candidates[0]
+
+
+def detect_lan_ipv4() -> str:
+    """探测本机局域网 IPv4（无外发数据包），失败回退 127.0.0.1。"""
+    return detect_active_lan_ipv4() or "127.0.0.1"
 
 
 def build_autostart_command(exe_path: str | Path | None = None) -> str:
@@ -548,6 +596,10 @@ class EmbeddedServerController:
         self.launch_args = list(launch_args or [])
 
         self._lock = threading.Lock()
+        self._restart_lock = threading.Lock()
+        self._pending_lan_target: bool | None = None
+        self._restart_worker_running = False
+        self._restart_generation = 0
         self._thread: threading.Thread | None = None
         self._uvicorn_server: Any = None
         self._app: Any = None
@@ -561,16 +613,31 @@ class EmbeddedServerController:
         return "0.0.0.0" if self.lan_enabled else "127.0.0.1"
 
     @property
+    def desired_lan_enabled(self) -> bool:
+        with self._restart_lock:
+            if self._pending_lan_target is not None:
+                return bool(self._pending_lan_target)
+        return bool(self.lan_enabled)
+
+    @property
+    def local_host(self) -> str:
+        pub = str(self.env_map.get("PUBLIC_BASE_URL") or "").strip().lower()
+        return "127.0.0.1" if pub.startswith("http://127.0.0.1") else "localhost"
+
+    @property
     def local_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/"
+        return f"http://{self.local_host}:{self.port}/"
 
     @property
     def admin_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/admin"
+        return f"http://{self.local_host}:{self.port}/admin"
 
     @property
     def lan_url(self) -> str:
-        return f"http://{detect_lan_ipv4()}:{self.port}/"
+        ip_addr = detect_active_lan_ipv4()
+        if not ip_addr:
+            return ""
+        return f"http://{ip_addr}:{self.port}/"
 
     @property
     def admin_token(self) -> str:
@@ -595,10 +662,13 @@ class EmbeddedServerController:
 
         merged_env = dict(self.env_map)
         merged_env.setdefault("SERVER_DATA_DIR", str(self.data_dir))
+        merged_env["DESKTOP_PORT"] = str(self.port)
+        merged_env["DESKTOP_LAN_ACCESS"] = "true" if self.lan_enabled else "false"
         if not merged_env.get("PUBLIC_BASE_URL"):
-            merged_env["PUBLIC_BASE_URL"] = f"http://127.0.0.1:{self.port}"
+            merged_env["PUBLIC_BASE_URL"] = f"http://localhost:{self.port}"
         cfg = load_server_config(merged_env)
         app = create_app(cfg, start_scheduler=True)
+        app.state.desktop_controller = self
         ota_svc = getattr(app.state, "ota_svc", None)
         if ota_svc is not None:
             ota_svc.set_launch_args(self.launch_args)
@@ -763,6 +833,82 @@ class EmbeddedServerController:
         self.start()
         return self.lan_enabled
 
+    def schedule_lan_restart(self, target_lan: bool) -> bool:
+        """在 HTTP 请求返回后按最新目标串行异步重启内嵌 Uvicorn，避免并发启停与自锁。"""
+        target = bool(target_lan)
+        with self._restart_lock:
+            with self._lock:
+                alive = self._thread is not None and self._thread.is_alive()
+            if not alive:
+                self._pending_lan_target = None
+                self.lan_enabled = target
+                return False
+
+            current_effective = (
+                self._pending_lan_target
+                if self._pending_lan_target is not None
+                else self.lan_enabled
+            )
+            if target == current_effective and not self._restart_worker_running:
+                return False
+
+            self._pending_lan_target = target
+            self._restart_generation += 1
+            if self._restart_worker_running:
+                return True
+            self._restart_worker_running = True
+
+        def _worker() -> None:
+            try:
+                while True:
+                    time.sleep(0.25)
+                    with self._restart_lock:
+                        next_target = self._pending_lan_target
+                        gen = self._restart_generation
+                    if next_target is None or next_target == self.lan_enabled:
+                        with self._restart_lock:
+                            if self._restart_generation == gen:
+                                self._pending_lan_target = None
+                                self._restart_worker_running = False
+                                return
+                            continue
+
+                    try:
+                        self.stop()
+                        self.lan_enabled = next_target
+                        self.start()
+                    except Exception as exc:
+                        logger.warning("异步切换局域网监听失败: {}", exc)
+                        with self._restart_lock:
+                            if self._restart_generation == gen:
+                                self._pending_lan_target = None
+                                self._restart_worker_running = False
+                                return
+                        continue
+
+                    with self._restart_lock:
+                        if self._restart_generation == gen:
+                            self._pending_lan_target = None
+                            self._restart_worker_running = False
+                            break
+
+                if self.on_notify is not None:
+                    lan_url = self.lan_url
+                    if self.lan_enabled and lan_url:
+                        self.on_notify(f"已开启局域网访问：{lan_url}")
+                    elif self.lan_enabled:
+                        self.on_notify(f"已开启局域网监听（端口 {self.port}）")
+                    else:
+                        self.on_notify(f"已切回仅本机访问：{self.local_url}")
+            except Exception:
+                with self._restart_lock:
+                    self._pending_lan_target = None
+                    self._restart_worker_running = False
+                raise
+
+        threading.Thread(target=_worker, name="cloudcheck-lan-restart", daemon=True).start()
+        return True
+
     def toggle_start_silent(self) -> bool:
         target = not self.start_silent
         self.start_silent = target
@@ -882,15 +1028,23 @@ def _build_common_tray_items(controller: EmbeddedServerController, pystray_mod: 
             enabled = controller.toggle_lan_access()
             icon.update_menu()
             if enabled:
-                _safe_notify(icon, f"已开启局域网访问：{controller.lan_url}")
+                lan_url = controller.lan_url
+                if lan_url:
+                    _safe_notify(icon, f"已开启局域网访问：{lan_url}")
+                else:
+                    _safe_notify(icon, f"已开启局域网访问（端口 {controller.port}），未检测到私有局域网 IPv4")
             else:
                 _safe_notify(icon, f"已切回仅本机访问：{controller.local_url}")
         except Exception as exc:
             _safe_notify(icon, f"切换局域网模式失败：{exc}")
 
     def _copy_lan_url(icon, _item=None) -> None:
-        if copy_to_clipboard(controller.lan_url):
-            _safe_notify(icon, f"已复制局域网地址：{controller.lan_url}")
+        lan_url = controller.lan_url
+        if not lan_url:
+            _safe_notify(icon, "当前未检测到可用局域网 IPv4，请检查 Wi-Fi/以太网连接")
+            return
+        if copy_to_clipboard(lan_url):
+            _safe_notify(icon, f"已复制局域网地址：{lan_url}")
 
     def _toggle_autostart(icon, _item=None) -> None:
         try:
@@ -946,6 +1100,31 @@ def _build_common_tray_items(controller: EmbeddedServerController, pystray_mod: 
     }
 
 
+def _build_lan_menu_items(
+    controller: EmbeddedServerController,
+    actions: Mapping[str, Any],
+    pystray_mod: Any,
+) -> list[Any]:
+    def _lan_url_label(_item=None) -> str:
+        if controller.lan_enabled:
+            url = controller.lan_url
+            return f"局域网地址（点击复制）：{url}" if url else f"局域网已开启（:{controller.port}，未检测到私有 IP）"
+        return "局域网访问：未开启（仅本机）"
+
+    return [
+        pystray_mod.MenuItem(
+            "局域网访问（家内 Wi-Fi 扫码）",
+            actions["toggle_lan"],
+            checked=lambda _item: controller.lan_enabled,
+        ),
+        pystray_mod.MenuItem(
+            _lan_url_label,
+            actions["copy_lan_url"],
+            enabled=lambda _item: bool(controller.lan_enabled and controller.lan_url),
+        ),
+    ]
+
+
 def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True) -> int:
     """回退模式：系统托盘常驻 + 使用默认浏览器打开控制台。"""
     import pystray
@@ -977,16 +1156,7 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
         pystray.MenuItem("打开管理后台 (/admin)", _open_admin),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("复制管理员令牌", actions["copy_token"]),
-        pystray.MenuItem(
-            "局域网 / 家庭组访问",
-            actions["toggle_lan"],
-            checked=lambda _item: controller.lan_enabled,
-        ),
-        pystray.MenuItem(
-            "复制局域网访问地址",
-            actions["copy_lan_url"],
-            enabled=lambda _item: controller.lan_enabled,
-        ),
+        *_build_lan_menu_items(controller, actions, pystray),
         pystray.MenuItem(
             "开机自动启动（静默）",
             actions["toggle_autostart"],
@@ -1126,16 +1296,7 @@ def run_desktop_window(
         pystray.MenuItem("在系统浏览器中打开", _open_in_browser),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("复制管理员令牌", actions["copy_token"]),
-        pystray.MenuItem(
-            "局域网 / 家庭组访问",
-            actions["toggle_lan"],
-            checked=lambda _item: controller.lan_enabled,
-        ),
-        pystray.MenuItem(
-            "复制局域网访问地址",
-            actions["copy_lan_url"],
-            enabled=lambda _item: controller.lan_enabled,
-        ),
+        *_build_lan_menu_items(controller, actions, pystray),
         pystray.MenuItem(
             "开机自动启动（静默）",
             actions["toggle_autostart"],

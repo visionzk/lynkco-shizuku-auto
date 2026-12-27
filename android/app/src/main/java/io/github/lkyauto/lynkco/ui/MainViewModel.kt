@@ -24,22 +24,76 @@ import io.github.lkyauto.lynkco.ota.ApkVerifyStatus
 import io.github.lkyauto.lynkco.ota.OtaDownloadProgress
 import io.github.lkyauto.lynkco.ota.OtaManifest
 import io.github.lkyauto.lynkco.ota.OtaUpdatePolicy
+import io.github.lkyauto.lynkco.protocol.AccountSessionController
+import io.github.lkyauto.lynkco.protocol.BackendResult
+import io.github.lkyauto.lynkco.protocol.CloudAccountSummary
+import io.github.lkyauto.lynkco.protocol.CloudApiResult
+import io.github.lkyauto.lynkco.protocol.CloudRunLogItem
+import io.github.lkyauto.lynkco.protocol.CloudSettingsUpdate
+import io.github.lkyauto.lynkco.protocol.LinkedMobileDeviceItem
+import io.github.lkyauto.lynkco.protocol.CouponClaimRecord
+import io.github.lkyauto.lynkco.protocol.CouponController
+import io.github.lkyauto.lynkco.protocol.CouponCountsSummary
+import io.github.lkyauto.lynkco.protocol.CouponScanResult
+import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
+import io.github.lkyauto.lynkco.protocol.DeparturePlanSaveResult
+import io.github.lkyauto.lynkco.protocol.DepartureRunResult
+import io.github.lkyauto.lynkco.protocol.DrivingTrackPoint
+import io.github.lkyauto.lynkco.protocol.DrivingTripItem
 import io.github.lkyauto.lynkco.protocol.GeetestValidatePayload
+import io.github.lkyauto.lynkco.protocol.GricExtractController
+import io.github.lkyauto.lynkco.protocol.GricExtractUiState
+import io.github.lkyauto.lynkco.protocol.GricPagedChargeRecordsResult
+import io.github.lkyauto.lynkco.protocol.GricPagedTripsResult
+import io.github.lkyauto.lynkco.protocol.GricTrackPointsResult
+import io.github.lkyauto.lynkco.protocol.LocalCredentialPolicy
+import io.github.lkyauto.lynkco.protocol.MobileLinkCrypto
+import io.github.lkyauto.lynkco.protocol.MobilePairController
+import io.github.lkyauto.lynkco.protocol.MobilePairCrypto
+import io.github.lkyauto.lynkco.protocol.ParsedMobileLink
+import io.github.lkyauto.lynkco.protocol.ProbeSessionState
 import io.github.lkyauto.lynkco.protocol.ProtocolConfigImporter
 import io.github.lkyauto.lynkco.protocol.ProtocolCrypto
 import io.github.lkyauto.lynkco.protocol.ProtocolRuntimeState
 import io.github.lkyauto.lynkco.protocol.ProtocolStatusSnapshot
+import io.github.lkyauto.lynkco.protocol.RemoteControlController
+import io.github.lkyauto.lynkco.protocol.RemoteControlEngine
+import io.github.lkyauto.lynkco.protocol.RemoteControlResult
+import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
+import io.github.lkyauto.lynkco.protocol.SessionProbeResult
+import io.github.lkyauto.lynkco.protocol.VehicleController
+import io.github.lkyauto.lynkco.protocol.VehicleSnapshot
+import io.github.lkyauto.lynkco.protocol.VehicleUiState
+import io.github.lkyauto.lynkco.protocol.applyFeatureVisibilityToConfig
+import io.github.lkyauto.lynkco.protocol.applyRemoteControlSafetySwitchToConfig
+import io.github.lkyauto.lynkco.protocol.parseCloudChargingPayload
+import io.github.lkyauto.lynkco.protocol.parseCloudDepartureSavePayload
+import io.github.lkyauto.lynkco.protocol.parseCloudRunLogs
+import io.github.lkyauto.lynkco.protocol.parseCloudTrackpointsPayload
+import io.github.lkyauto.lynkco.protocol.parseCloudTripsPayload
+import io.github.lkyauto.lynkco.protocol.parseLinkedMobileDevices
 import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
 import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
 import io.github.lkyauto.lynkco.shizuku.ShizukuCapabilityProbe
 import io.github.lkyauto.lynkco.state.AppConfig
+import io.github.lkyauto.lynkco.state.AppThemeMode
+import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.DailyDoneCheck
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import io.github.lkyauto.lynkco.state.LegalConsentCoordinator
 import io.github.lkyauto.lynkco.state.LynkCoClock
+import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_VERSION
 import io.github.lkyauto.lynkco.state.RunRecord
 import io.github.lkyauto.lynkco.state.SecretMasker
 import io.github.lkyauto.lynkco.state.ShareMode
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,12 +132,16 @@ data class OtaUiState(
 
 data class UiState(
     val config: AppConfig = AppConfig(),
+    val configLoaded: Boolean = false,
     val todayDone: DailyDoneCheck = DailyDoneCheck(false, LynkCoClock.today().toString()),
     val protocolState: ProtocolRuntimeState = ProtocolRuntimeState(),
     val protocolHasSignSecrets: Boolean = false,
     val protocolHasCredentials: Boolean = false,
     val protocolBusy: Boolean = false,
     val protocolStatusSnapshot: ProtocolStatusSnapshot? = null,
+    val sessionProbe: SessionProbeResult? = null,
+    val couponBusy: Boolean = false,
+    val lastCouponScan: CouponScanResult? = null,
     val showLegalViewer: Boolean = false,
     val shizukuInstalled: Boolean = false,
     val shizukuRunning: Boolean = false,
@@ -108,7 +166,28 @@ data class UiState(
     val rulesWarnings: List<String> = emptyList(),
     val statusBanner: String = "",
     val showOnboardingOverride: Boolean = false,
-    val otaState: OtaUiState = OtaUiState()
+    val otaState: OtaUiState = OtaUiState(),
+    val cloudBusy: Boolean = false,
+    val cloudOfflineCached: Boolean = false,
+    val cloudCacheAgeMinutes: Long = 0L,
+    val cloudOfflineReason: String = "",
+    val cloudSessionRevokedMessage: String = "",
+    val cloudVaultLockedMessage: String = "",
+    val cloudDisclaimerVersion: String = REMOTE_CONTROL_DISCLAIMER_VERSION,
+    val cloudCoPoints: String = "",
+    val cloudContinueDays: String = "",
+    val cloudGrowthValue: String = "",
+    val cloudMemberLevel: String = "",
+    val cloudAccountSummary: CloudAccountSummary? = null,
+    val cloudMobileDevices: List<LinkedMobileDeviceItem> = emptyList(),
+    val cloudDevicesLoading: Boolean = false,
+    val cloudRunLogs: List<CloudRunLogItem> = emptyList(),
+    val cloudLogsLoading: Boolean = false,
+    val pendingCloudBindLink: ParsedMobileLink? = null,
+    val pendingCloudBindDeviceName: String = "",
+    val cloudBindSuccessSeq: Int = 0,
+    val selectedVehicleVin: String = "",
+    val carFlashSeq: Int = 0
 )
 
 class MainViewModel(
@@ -117,13 +196,50 @@ class MainViewModel(
 
     private val configMutex = Mutex()
     private val autoOtaCheckTriggered = AtomicBoolean(false)
+    private val autoVehicleRefreshTriggered = AtomicBoolean(false)
     private val otaCheckInFlight = AtomicBoolean(false)
     private val otaDownloadToken = AtomicLong(0L)
+    private val lastRefreshCompletedAtMs = AtomicLong(0L)
     private var otaDownloadJob: Job? = null
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
+    val accountSessionController: AccountSessionController
+        get() = container.accountSessionController
+
+    val couponController: CouponController
+        get() = container.couponController
+
+    val gricExtractController: GricExtractController
+        get() = container.gricExtractController
+
+    val mobilePairController: MobilePairController
+        get() = container.mobilePairController
+
+    val vehicleController: VehicleController
+        get() = container.vehicleController
+
+    val remoteControlController: RemoteControlController
+        get() = container.remoteControlController
+
+    val gricExtractState: StateFlow<GricExtractUiState> = container.gricExtractController.uiState
+    val vehicleState: StateFlow<VehicleUiState> = container.vehicleController.uiState
+    val remoteControlState: StateFlow<RemoteControlUiState> = container.remoteControlController.uiState
+
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.vehicleController.loadCached()
+            container.remoteControlController.loadState()
+            container.gricExtractController.refreshFromConfig()
+        }
+        refreshAll()
+    }
+
+    fun refreshOnResume() {
+        val lastMs = lastRefreshCompletedAtMs.get()
+        if (lastMs > 0L && (System.currentTimeMillis() - lastMs) < 1_500L) {
+            return
+        }
         refreshAll()
     }
 
@@ -159,17 +275,23 @@ class MainViewModel(
             val batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
 
             val screenSize = readPhysicalDisplaySize(ctx)
+            val isCloudLinked = cfg.connectionMode == ConnectionMode.CLOUD_LINKED
+            if (isCloudLinked) {
+                container.cloudLinkCoordinator.cancelAllLocalAlarmsAndService()
+            }
 
-            val nextText = if (cfg.scheduleEnabled) {
-                val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
-                    cfg.scheduleHour,
-                    cfg.scheduleMinute,
-                    ZonedDateTime.now()
-                )
-                val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
-                dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-            } else {
-                "未开启定时"
+            val nextText = when {
+                isCloudLinked -> "云端零顶号托管"
+                cfg.scheduleEnabled -> {
+                    val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
+                        cfg.scheduleHour,
+                        cfg.scheduleMinute,
+                        ZonedDateTime.now()
+                    )
+                    val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
+                    dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                }
+                else -> "未开启定时"
             }
 
             val captureMap = WeChatStep.entries.associate { step ->
@@ -177,13 +299,20 @@ class MainViewModel(
                 step.index to (if (f.exists()) f.lastModified() else 0L)
             }
 
-            val hasProtoCreds = (protoCreds.refreshToken.isNotBlank() && protoCreds.deviceId.isNotBlank()) ||
-                protoCreds.token.isNotBlank()
+            val hasProtoCreds = !protoState.loggedOut && (
+                (protoCreds.refreshToken.isNotBlank() && protoCreds.deviceId.isNotBlank()) ||
+                    protoCreds.token.isNotBlank()
+                )
             val canInstallUnknownApps = ApkInstaller.canRequestPackageInstalls(ctx)
+
+            container.gricExtractController.refreshFromConfig()
+            container.vehicleController.loadCached()
+            container.remoteControlController.loadState()
 
             _state.update {
                 it.copy(
                     config = cfg,
+                    configLoaded = true,
                     todayDone = todayCheck,
                     protocolState = protoState,
                     protocolHasSignSecrets = protoSecrets.hasRequiredSignSecrets(),
@@ -207,11 +336,29 @@ class MainViewModel(
                     otaState = it.otaState.copy(canInstallUnknownApps = canInstallUnknownApps)
                 )
             }
+            lastRefreshCompletedAtMs.set(System.currentTimeMillis())
 
             if (OtaUpdatePolicy.shouldAutoCheck(cfg, System.currentTimeMillis()) &&
                 autoOtaCheckTriggered.compareAndSet(false, true)
             ) {
                 checkForUpdate(manual = false)
+            }
+
+            if (isCloudLinked) {
+                syncCloudAccountSummaryQuietly(cfg)
+                if (cfg.cloudDeviceToken.isNotBlank() && autoVehicleRefreshTriggered.compareAndSet(false, true)) {
+                    refreshCloudVehicleSnapshotInternal(forceRefresh = false, showToast = false)
+                }
+            } else if (LegalConsentCoordinator.shouldAutoArmOnAppLaunch(cfg) &&
+                cfg.vehicleAutoRefreshEnabled &&
+                hasProtoCreds &&
+                protoSecrets.hasRequiredSignSecrets() &&
+                !protoState.loggedOut &&
+                !protoState.authInvalid &&
+                isVehicleSnapshotStale(cfg, protoState) &&
+                autoVehicleRefreshTriggered.compareAndSet(false, true)
+            ) {
+                container.vehicleController.refreshSnapshot(forceRefresh = false)
             }
         }
     }
@@ -466,8 +613,14 @@ class MainViewModel(
     }
 
     fun finishOnboarding() {
-        updateConfig { it.copy(onboardingCompleted = true) }
+        updateLocalPrefFast { it.copy(onboardingCompleted = true) }
         _state.update { it.copy(showOnboardingOverride = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            configMutex.withLock {
+                val updated = container.configStore.load()
+                syncAllAlarms(updated, container.protocolStateStore.load())
+            }
+        }
     }
 
     fun openLegalViewer() {
@@ -481,12 +634,13 @@ class MainViewModel(
     fun acceptLegalConsent() {
         viewModelScope.launch(Dispatchers.IO) {
             configMutex.withLock {
-                LegalConsentCoordinator.acceptConsent(
+                val updated = LegalConsentCoordinator.acceptConsent(
                     configStore = container.configStore,
                     nowIso = OffsetDateTime.now().toString(),
                     scheduleAlarms = { cfg -> container.alarmScheduler.scheduleNextDaily(cfg) },
                     syncKeepAlive = { enabled -> AutomationForegroundService.syncKeepAlive(container.appContext, enabled) }
                 )
+                syncAllAlarms(updated, container.protocolStateStore.load())
             }
             refreshAll()
         }
@@ -495,7 +649,11 @@ class MainViewModel(
     fun declineUpgradeLegalConsent() {
         LegalConsentCoordinator.declineUpgrade(
             configStore = container.configStore,
-            cancelAlarms = { container.alarmScheduler.cancelAll() },
+            cancelAlarms = {
+                container.alarmScheduler.cancelAll()
+                container.couponAlarmScheduler.cancelAll()
+                container.departureAlarmScheduler.cancelAll()
+            },
             stopKeepAlive = { AutomationForegroundService.syncKeepAlive(container.appContext, false) }
         )
     }
@@ -631,16 +789,8 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 configMutex.withLock {
-                    val curCfg = container.configStore.load()
-                    val curState = container.protocolStateStore.load()
-                    val outcome = ProtocolConfigImporter.importJson(
-                        rawJson = rawJson,
-                        currentConfig = curCfg,
-                        currentState = curState,
-                        nowIso = OffsetDateTime.now().toString()
-                    )
-                    container.configStore.save(outcome.updatedConfig)
-                    container.protocolStateStore.save(outcome.updatedState)
+                    val outcome = container.accountSessionController.importProtocolJson(rawJson)
+                    syncAllAlarms(outcome.updatedConfig, outcome.updatedState)
                     setBanner("导入成功（已加密保存）：${outcome.updatedLabels.joinToString("、")}")
                 }
             }.onFailure { err ->
@@ -650,10 +800,14 @@ class MainViewModel(
         }
     }
 
+    fun exportMigrationJson(): Result<String> {
+        return runCatching { container.accountSessionController.exportMigrationJson() }
+    }
+
     fun clearProtocolSecrets() {
         viewModelScope.launch(Dispatchers.IO) {
             configMutex.withLock {
-                container.configStore.update {
+                val updated = container.configStore.update {
                     it.copy(
                         protocolNativeAppKey = "",
                         protocolNativeAppSecret = "",
@@ -661,20 +815,676 @@ class MainViewModel(
                         protocolLoginAppCode = "",
                         protocolManualRefreshToken = "",
                         protocolManualDeviceId = "",
-                        protocolManualToken = ""
+                        protocolManualToken = "",
+                        gricSecret = "",
+                        lynkcoAppsecret = "",
+                        gricExtractGithubPat = ""
                     )
                 }
                 container.protocolStateStore.clearAll()
+                container.vehicleCacheStore.clearAll()
+                syncAllAlarms(updated, ProtocolRuntimeState())
             }
-            _state.update { it.copy(protocolStatusSnapshot = null) }
-            setBanner("已彻底清除全部协议签名密钥与账号凭据（Shizuku 配置与通知配置不受影响）")
+            _state.update {
+                it.copy(
+                    protocolStatusSnapshot = null,
+                    sessionProbe = null,
+                    lastCouponScan = null
+                )
+            }
+            setBanner("已彻底清除全部协议签名密钥、GRIC 密钥与账号凭据（Shizuku 配置与通知配置不受影响）")
+            refreshAll()
+        }
+    }
+
+    fun probeLynkcoSession() {
+        if (_state.value.protocolBusy || _state.value.isRunning) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(protocolBusy = true, statusBanner = "正在检测领克账号登录态...") }
+            try {
+                val res = container.accountSessionController.probeLynkcoSession()
+                _state.update { it.copy(sessionProbe = res) }
+                val prefix = when (res.state) {
+                    ProbeSessionState.VALID -> "✓ "
+                    ProbeSessionState.LOGGED_OUT -> "○ "
+                    ProbeSessionState.AUTH_INVALID -> "✗ "
+                    ProbeSessionState.CHECK_FAILED -> "⚠ "
+                }
+                setBanner("$prefix${res.message}")
+            } catch (e: Throwable) {
+                setBanner("登录态检测异常：${SecretMasker.redact(e.message ?: e.toString())}")
+            } finally {
+                _state.update { it.copy(protocolBusy = false) }
+                refreshAll()
+            }
+        }
+    }
+
+    fun logoutLynkco() {
+        if (_state.value.protocolBusy || _state.value.isRunning) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(protocolBusy = true) }
+            try {
+                container.accountSessionController.logoutLynkco()
+                val cfg = container.configStore.load()
+                val st = container.protocolStateStore.load()
+                syncAllAlarms(cfg, st)
+                _state.update {
+                    it.copy(
+                        protocolStatusSnapshot = null,
+                        sessionProbe = SessionProbeResult(
+                            state = ProbeSessionState.LOGGED_OUT,
+                            message = "已手动登出领克账号",
+                            checkedAtIso = OffsetDateTime.now().toString()
+                        ),
+                        lastCouponScan = null
+                    )
+                }
+                setBanner("已手动登出领克账号并清空本地车辆与车控缓存（运行历史与推送设置保留）")
+            } catch (e: Throwable) {
+                setBanner("登出异常：${SecretMasker.redact(e.message ?: e.toString())}")
+            } finally {
+                _state.update { it.copy(protocolBusy = false) }
+                refreshAll()
+            }
+        }
+    }
+
+    fun checkAftersaleCoupons(retryIneligible: Boolean = false) {
+        if (_state.value.couponBusy || _state.value.isRunning) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                runCloudCoupons(claim = false)
+                return@launch
+            }
+            _state.update { it.copy(couponBusy = true, statusBanner = "正在只读体检售后服务免费券...") }
+            try {
+                val res = container.couponController.checkAftersaleCoupons(retryIneligible = retryIneligible)
+                _state.update { it.copy(lastCouponScan = res) }
+                val banner = when {
+                    res.authError -> "体检中止（登录态失效）：${res.errorMessage}"
+                    res.errorKind == "logged_out" -> res.errorMessage
+                    !res.ok && res.errorMessage.isNotBlank() -> "体检异常：${res.errorMessage}"
+                    res.counts.claimableFree > 0 -> "体检完成：在架 ${res.counts.total} 张，发现 ${res.counts.claimableFree} 张免费可领券"
+                    else -> "体检完成：在架 ${res.counts.total} 张，暂无新的免费可领券"
+                }
+                setBanner(banner)
+            } catch (e: Throwable) {
+                setBanner("售后券体检失败：${SecretMasker.redact(e.message ?: e.toString())}")
+            } finally {
+                _state.update { it.copy(couponBusy = false) }
+                refreshAll()
+            }
+        }
+    }
+
+    fun claimAftersaleCoupons(retryIneligible: Boolean = false) {
+        if (_state.value.couponBusy || _state.value.isRunning) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                runCloudCoupons(claim = true)
+                return@launch
+            }
+            _state.update { it.copy(couponBusy = true, statusBanner = "正在扫描并领取免费售后服务券...") }
+            try {
+                val res = container.couponController.claimAftersaleCoupons(
+                    scheduled = false,
+                    retryIneligible = retryIneligible
+                )
+                _state.update { it.copy(lastCouponScan = res) }
+                val freshCfg = container.configStore.load()
+                val st = container.protocolStateStore.load()
+                syncAllAlarms(freshCfg, st)
+                val banner = when (res.status) {
+                    "claimed" -> "成功领取 ${res.claimed.size} 张免费售后服务券"
+                    "no_new" -> "扫描完成：在架 ${res.counts.total} 张，暂无新的免费可领券"
+                    "risk_stopped" -> "已触发风控/验证码立即中止：${res.errorMessage}"
+                    "auth_invalid" -> "登录态失效：${res.errorMessage}"
+                    "logged_out" -> res.errorMessage
+                    else -> res.errorMessage.ifBlank { "扫描完成：${res.status}" }
+                }
+                setBanner(banner)
+            } catch (e: Throwable) {
+                setBanner("售后券领取失败：${SecretMasker.redact(e.message ?: e.toString())}")
+            } finally {
+                _state.update { it.copy(couponBusy = false) }
+                refreshAll()
+            }
+        }
+    }
+
+    fun refreshVehicleSnapshot(forceRefresh: Boolean = true) {
+        if (container.vehicleController.uiState.value.isLoading) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                refreshCloudVehicleSnapshotInternal(forceRefresh = forceRefresh, showToast = true)
+                return@launch
+            }
+            setBanner("正在刷新车辆档案与实时车况...")
+            val snap = container.vehicleController.refreshSnapshot(forceRefresh = forceRefresh)
+            val msg = when {
+                !snap.ok -> "刷新车况失败：${snap.errorMessage}"
+                snap.gricStatus == "ok" -> "实时车况与 40+ 扩展参数已刷新"
+                snap.gricStatus == "not_configured" -> "Layer 1 车辆档案已刷新（配置 GRIC 密钥后可解锁实时车况）"
+                else -> "Layer 1 车辆档案已刷新，GRIC 部分受限：${snap.gricMessage}"
+            }
+            setBanner(msg)
+            refreshAll()
+        }
+    }
+
+    fun loadTripsPage(page: Int = 1, pageSize: Int = 20) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址，请先扫码绑定")
+                    return@launch
+                }
+                container.vehicleController.setExternalLoading(tripsLoading = true)
+                when (val res = repo.fetchTrips(page, pageSize)) {
+                    is BackendResult.Fresh -> {
+                        parseCloudTripsPayload(res.data)
+                            .onSuccess { (trips, total) ->
+                                container.vehicleController.applyExternalTrips(page, total, trips)
+                            }
+                            .onFailure { err ->
+                                val msg = err.message ?: "云端行程查询失败"
+                                container.vehicleController.applyExternalTrips(page, null, emptyList(), msg)
+                                setBanner(msg)
+                            }
+                    }
+                    is BackendResult.CachedOffline -> {
+                        parseCloudTripsPayload(res.data)
+                            .onSuccess { (trips, total) ->
+                                container.vehicleController.applyExternalTrips(page, total, trips)
+                            }
+                            .onFailure { err ->
+                                val msg = err.message ?: "云端行程查询失败"
+                                container.vehicleController.applyExternalTrips(page, null, emptyList(), msg)
+                                setBanner(msg)
+                            }
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.vehicleController.applyExternalTrips(page, null, emptyList(), res.message)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.vehicleController.applyExternalTrips(page, null, emptyList(), res.message)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        container.vehicleController.applyExternalTrips(page, null, emptyList(), res.message)
+                        setBanner(res.message)
+                    }
+                }
+                return@launch
+            }
+            val res = container.vehicleController.loadTripsPage(page, pageSize)
+            if (!res.ok && res.message.isNotBlank()) {
+                setBanner(res.message)
+            }
+        }
+    }
+
+    fun loadTrackPoints(trip: DrivingTripItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                if (trip.tripId.isBlank() && trip.trackPoints.isNotEmpty()) {
+                    container.vehicleController.applyExternalTrackPoints("", trip.trackPoints)
+                    return@launch
+                }
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址")
+                    return@launch
+                }
+                container.vehicleController.setExternalLoading(trackPointsLoading = true, selectedTripId = trip.tripId)
+                when (val res = repo.fetchTrackpoints(trip.tripId, trip.tripReportTime)) {
+                    is BackendResult.Fresh -> {
+                        parseCloudTrackpointsPayload(res.data, fallbackPoints = trip.trackPoints)
+                            .onSuccess { pts ->
+                                container.vehicleController.applyExternalTrackPoints(trip.tripId, pts)
+                            }
+                            .onFailure { err ->
+                                val msg = err.message ?: "云端行程轨迹查询失败"
+                                container.vehicleController.applyExternalTrackPoints(trip.tripId, emptyList(), msg)
+                                setBanner(msg)
+                            }
+                    }
+                    is BackendResult.CachedOffline -> {
+                        parseCloudTrackpointsPayload(res.data, fallbackPoints = trip.trackPoints)
+                            .onSuccess { pts ->
+                                container.vehicleController.applyExternalTrackPoints(trip.tripId, pts)
+                            }
+                            .onFailure { err ->
+                                val msg = err.message ?: "云端行程轨迹查询失败"
+                                container.vehicleController.applyExternalTrackPoints(trip.tripId, emptyList(), msg)
+                                setBanner(msg)
+                            }
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.vehicleController.applyExternalTrackPoints(trip.tripId, emptyList(), res.message)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.vehicleController.applyExternalTrackPoints(trip.tripId, emptyList(), res.message)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        container.vehicleController.applyExternalTrackPoints(trip.tripId, emptyList(), res.message)
+                        setBanner(res.message)
+                    }
+                }
+                return@launch
+            }
+            val res = container.vehicleController.loadTrackPoints(trip)
+            if (!res.ok && res.message.isNotBlank()) {
+                setBanner(res.message)
+            }
+        }
+    }
+
+    fun loadChargeRecordsPage(page: Int = 1, pageSize: Int = 20) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址")
+                    return@launch
+                }
+                container.vehicleController.setExternalLoading(chargeRecordsLoading = true)
+                when (val res = repo.fetchChargingRecords(page, pageSize)) {
+                    is BackendResult.Fresh -> {
+                        parseCloudChargingPayload(res.data)
+                            .onSuccess { (records, total) ->
+                                container.vehicleController.applyExternalChargeRecords(page, total, records)
+                            }
+                            .onFailure { err ->
+                                val msg = err.message ?: "云端充电记录查询失败"
+                                container.vehicleController.applyExternalChargeRecords(page, null, emptyList(), msg)
+                                setBanner(msg)
+                            }
+                    }
+                    is BackendResult.CachedOffline -> {
+                        parseCloudChargingPayload(res.data)
+                            .onSuccess { (records, total) ->
+                                container.vehicleController.applyExternalChargeRecords(page, total, records)
+                            }
+                            .onFailure { err ->
+                                val msg = err.message ?: "云端充电记录查询失败"
+                                container.vehicleController.applyExternalChargeRecords(page, null, emptyList(), msg)
+                                setBanner(msg)
+                            }
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.vehicleController.applyExternalChargeRecords(page, null, emptyList(), res.message)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.vehicleController.applyExternalChargeRecords(page, null, emptyList(), res.message)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        container.vehicleController.applyExternalChargeRecords(page, null, emptyList(), res.message)
+                        setBanner(res.message)
+                    }
+                }
+                return@launch
+            }
+            val res = container.vehicleController.loadChargeRecordsPage(page, pageSize)
+            if (!res.ok && res.message.isNotBlank()) {
+                setBanner(res.message)
+            }
+        }
+    }
+
+    fun startRemoteDisclaimerCountdown() {
+        val cfg = container.configStore.load()
+        if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+            if (container.remoteControlController.uiState.value.disclaimerAccepted) {
+                return
+            }
+            container.remoteControlController.startExternalDisclaimerCountdown(
+                scope = viewModelScope,
+                waitSec = CLOUD_REMOTE_DISCLAIMER_WAIT_SEC,
+                alreadyAccepted = false
+            )
+            viewModelScope.launch(Dispatchers.IO) {
+                val repo = container.getCloudBackendRepository(cfg) ?: return@launch
+                when (val res = repo.startRemoteDisclaimer()) {
+                    is BackendResult.Fresh -> {
+                        val already = (res.data["already_accepted"] as? JsonPrimitive)?.booleanOrNull == true
+                        val rem = (res.data["remaining_sec"] as? JsonPrimitive)?.intOrNull
+                            ?: CLOUD_REMOTE_DISCLAIMER_WAIT_SEC
+                        val ver = (res.data["version"] as? JsonPrimitive)?.contentOrNull
+                            ?.takeIf { it.isNotBlank() }
+                            ?: REMOTE_CONTROL_DISCLAIMER_VERSION
+                        _state.update { it.copy(cloudDisclaimerVersion = ver) }
+                        container.remoteControlController.startExternalDisclaimerCountdown(
+                            scope = viewModelScope,
+                            waitSec = rem,
+                            alreadyAccepted = already
+                        )
+                    }
+                    is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                    is BackendResult.Error -> setBanner(res.message)
+                    is BackendResult.CachedOffline -> Unit
+                }
+            }
+            return
+        }
+        container.remoteControlController.startDisclaimerCountdown(viewModelScope)
+    }
+
+    fun acceptRemoteDisclaimer(): Boolean {
+        val cfg = container.configStore.load()
+        if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+            val rcCur = container.remoteControlController.uiState.value
+            if (!rcCur.disclaimerCanAccept && rcCur.disclaimerCountdownRemainingSec > 0) {
+                setBanner("请完整阅读全部风险条款（剩余 ${rcCur.disclaimerCountdownRemainingSec} 秒）")
+                return false
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址")
+                    return@launch
+                }
+                val ver = _state.value.cloudDisclaimerVersion.ifBlank { REMOTE_CONTROL_DISCLAIMER_VERSION }
+                when (val res = repo.acceptRemoteDisclaimer(version = ver, accepted = true)) {
+                    is BackendResult.Fresh -> {
+                        if ((res.data["ok"] as? JsonPrimitive)?.booleanOrNull == false) {
+                            val errMsg = (res.data["message"] as? JsonPrimitive)?.contentOrNull
+                                ?: "云端免责声明确认未通过"
+                            setBanner(errMsg)
+                            return@launch
+                        }
+                        configMutex.withLock {
+                            container.configStore.update {
+                                it.copy(
+                                    remoteControlEnabledByUser = true,
+                                    featureRemoteControlEnabled = true
+                                )
+                            }
+                        }
+                        container.remoteControlController.applyExternalDisclaimerState(
+                            accepted = true,
+                            enabledByUser = true
+                        )
+                        setBanner("已完成 50 秒云端车控免责确认并开启远程车控")
+                        refreshAll()
+                    }
+                    is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                    is BackendResult.Error -> setBanner(res.message)
+                    is BackendResult.CachedOffline -> Unit
+                }
+            }
+            return true
+        }
+        val ok = container.remoteControlController.acceptDisclaimer()
+        if (ok) {
+            viewModelScope.launch(Dispatchers.IO) {
+                configMutex.withLock {
+                    container.configStore.update { it.copy(featureRemoteControlEnabled = true) }
+                }
+                setBanner("已确认远程车控免责条款并启用车控功能")
+                refreshAll()
+            }
+        }
+        return ok
+    }
+
+    fun setRemoteControlEnabled(enabled: Boolean) {
+        val cfg = container.configStore.load()
+        if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+            viewModelScope.launch(Dispatchers.IO) {
+                configMutex.withLock {
+                    container.configStore.update {
+                        applyRemoteControlSafetySwitchToConfig(it, enabled)
+                    }
+                }
+                container.remoteControlController.applyExternalDisclaimerState(
+                    accepted = container.remoteControlController.uiState.value.disclaimerAccepted,
+                    enabledByUser = enabled
+                )
+                container.getCloudBackendRepository(container.configStore.load())?.client?.updateCloudSettings(
+                    CloudSettingsUpdate(remoteControlEnabledByUser = enabled)
+                )
+                setBanner(if (enabled) "已开启云端远程车控开关" else "已暂停云端远程车控（底栏入口保留）")
+                refreshAll()
+            }
+            return
+        }
+        container.remoteControlController.setEnabledByUser(enabled)
+        refreshAll()
+    }
+
+    fun executeRemoteControl(
+        action: String,
+        params: Map<String, Any?> = emptyMap(),
+        pinCode: String = ""
+    ) {
+        if (pinCode.isNotBlank()) {
+            SecretMasker.register(pinCode.trim())
+        }
+        if (action in setOf("lock_doors", "unlock_doors", "find_car_flash", "find_car_horn_flash")) {
+            _state.update { it.copy(carFlashSeq = it.carFlashSeq + 1) }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址，请先扫码绑定")
+                    return@launch
+                }
+                container.remoteControlController.setExternalFlags(isExecuting = true)
+                val jsonParams = params.mapNotNull { (k, v) ->
+                    val el = anyToJsonElement(v) ?: return@mapNotNull null
+                    k to el
+                }.toMap()
+                when (val res = repo.executeRemoteControl(action, jsonParams, confirmAck = true, pinCode = pinCode.trim())) {
+                    is BackendResult.Fresh -> {
+                        val mapped = parseCloudRemoteControlResult(action, res.data)
+                        val cdObj = res.data["cooldown"] as? JsonObject
+                        val dailyUsed = (cdObj?.get("daily_used") as? JsonPrimitive)?.intOrNull
+                        val dailyLimit = (cdObj?.get("daily_limit") as? JsonPrimitive)?.intOrNull
+                        container.remoteControlController.applyExternalControlResult(
+                            result = mapped,
+                            recordAudit = true,
+                            dailyUsed = dailyUsed,
+                            dailyLimit = dailyLimit
+                        )
+                        // Apply 15s optimistic lock/unlock overlay immediately so CarHomeScreen updates without flicker
+                        container.vehicleController.uiState.value.snapshot?.let { curSnap ->
+                            container.vehicleController.applyExternalSnapshot(repo.client.applyOptimisticOverlay(curSnap))
+                        }
+                        setBanner(mapped.message.ifBlank { if (mapped.ok) "云端车控指令已发送" else "云端车控执行失败" })
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.remoteControlController.setExternalFlags(isExecuting = false)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.remoteControlController.setExternalFlags(isExecuting = false)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        val failed = RemoteControlResult(
+                            ok = false,
+                            action = action,
+                            actionLabel = RemoteControlEngine.REMOTE_CONTROL_ACTIONS[action]?.label ?: action,
+                            commandStatus = "failed",
+                            message = SecretMasker.redact(res.message),
+                            executedAtIso = OffsetDateTime.now().toString()
+                        )
+                        container.remoteControlController.applyExternalControlResult(failed, recordAudit = false)
+                        setBanner(failed.message)
+                    }
+                    is BackendResult.CachedOffline -> {
+                        container.remoteControlController.setExternalFlags(isExecuting = false)
+                    }
+                }
+                return@launch
+            }
+            val res = container.remoteControlController.executeAction(action, params, pinCode)
+            setBanner(res.message.ifBlank { if (res.ok) "指令已发送" else "指令失败" })
+        }
+    }
+
+    fun pollRemoteControlStatus(sessionId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: return@launch
+                container.remoteControlController.setExternalFlags(isPolling = true)
+                when (val res = repo.pollRemoteControl(sessionId)) {
+                    is BackendResult.Fresh -> {
+                        val prevAction = container.remoteControlController.uiState.value.lastResult?.action.orEmpty()
+                        val mapped = parseCloudRemoteControlResult(prevAction, res.data, fallbackSessionId = sessionId)
+                        container.remoteControlController.applyExternalControlResult(mapped, recordAudit = false)
+                        setBanner(mapped.message.ifBlank { "状态更新：${mapped.commandStatus}" })
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.remoteControlController.setExternalFlags(isPolling = false)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.remoteControlController.setExternalFlags(isPolling = false)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        container.remoteControlController.setExternalFlags(isPolling = false)
+                        setBanner(res.message)
+                    }
+                    is BackendResult.CachedOffline -> {
+                        container.remoteControlController.setExternalFlags(isPolling = false)
+                    }
+                }
+                return@launch
+            }
+            val res = container.remoteControlController.pollPendingStatus(sessionId)
+            setBanner(res.message.ifBlank { "状态更新：${res.commandStatus}" })
+        }
+    }
+
+    fun saveDeparturePlan(plan: DeparturePlanConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址")
+                    return@launch
+                }
+                container.remoteControlController.setExternalFlags(isSavingPlan = true)
+                when (val res = repo.saveDeparturePlan(plan, confirmAck = true)) {
+                    is BackendResult.Fresh -> {
+                        val parsed = parseCloudDepartureSavePayload(plan, res.data)
+                        configMutex.withLock {
+                            container.configStore.update { it.copy(departurePlan = parsed.updatedPlan) }
+                        }
+                        container.remoteControlController.setExternalFlags(isSavingPlan = false)
+                        container.remoteControlController.applyExternalDisclaimerState(
+                            accepted = container.remoteControlController.uiState.value.disclaimerAccepted,
+                            enabledByUser = container.remoteControlController.uiState.value.enabledByUser,
+                            departurePlan = parsed.updatedPlan
+                        )
+                        setBanner(parsed.message)
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.remoteControlController.setExternalFlags(isSavingPlan = false)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.remoteControlController.setExternalFlags(isSavingPlan = false)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        container.remoteControlController.setExternalFlags(isSavingPlan = false)
+                        setBanner(res.message)
+                    }
+                    is BackendResult.CachedOffline -> {
+                        container.remoteControlController.setExternalFlags(isSavingPlan = false)
+                    }
+                }
+                return@launch
+            }
+            val res = container.remoteControlController.saveDeparturePlan(plan)
+            setBanner(res.message)
+            refreshAll()
+        }
+    }
+
+    fun runDeparturePlanNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址")
+                    return@launch
+                }
+                container.remoteControlController.setExternalFlags(isRunningPlan = true)
+                when (val res = repo.runDeparturePlanNow(confirmAck = true)) {
+                    is BackendResult.Fresh -> {
+                        container.remoteControlController.setExternalFlags(isRunningPlan = false)
+                        val msg = (res.data["summary"] as? JsonPrimitive)?.contentOrNull
+                            ?: (res.data["message"] as? JsonPrimitive)?.contentOrNull
+                            ?: "云端预约出行舒适准备已触发"
+                        setBanner(msg)
+                    }
+                    is BackendResult.SessionRevoked -> {
+                        container.remoteControlController.setExternalFlags(isRunningPlan = false)
+                        onCloudSessionRevoked(res.message)
+                    }
+                    is BackendResult.VaultLocked -> {
+                        container.remoteControlController.setExternalFlags(isRunningPlan = false)
+                        onCloudVaultLocked(res.message)
+                    }
+                    is BackendResult.Error -> {
+                        container.remoteControlController.setExternalFlags(isRunningPlan = false)
+                        setBanner(res.message)
+                    }
+                    is BackendResult.CachedOffline -> {
+                        container.remoteControlController.setExternalFlags(isRunningPlan = false)
+                    }
+                }
+                return@launch
+            }
+            val res = container.remoteControlController.runDeparturePlanActions(scheduled = false)
+            setBanner(res.summary)
             refreshAll()
         }
     }
 
     fun queryProtocolStatusOnly() {
-        if (_state.value.protocolBusy || _state.value.isRunning) return
+        if (_state.value.protocolBusy || _state.value.isRunning || _state.value.cloudBusy) return
         viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址，请先扫码绑定")
+                    return@launch
+                }
+                _state.update { it.copy(cloudBusy = true, statusBanner = "正在经云端零顶号查验签到与积分...") }
+                try {
+                    when (val res = repo.statusCheck()) {
+                        is BackendResult.Fresh -> {
+                            applyCloudCheckinPayload(res.data, isStatusOnly = true)
+                        }
+                        is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                        is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                        is BackendResult.Error -> setBanner(res.message)
+                        is BackendResult.CachedOffline -> Unit
+                    }
+                } finally {
+                    _state.update { it.copy(cloudBusy = false) }
+                }
+                return@launch
+            }
             _state.update { it.copy(protocolBusy = true, statusBanner = "正在只读查验领克线上状态...") }
             try {
                 val snap = container.createProtocolEngine().queryStatusOnly()
@@ -713,31 +1523,69 @@ class MainViewModel(
         }
     }
 
+    private fun computeNextTriggerText(cfg: AppConfig): String {
+        return when {
+            cfg.connectionMode == ConnectionMode.CLOUD_LINKED -> "云端零顶号托管"
+            cfg.scheduleEnabled -> {
+                val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
+                    cfg.scheduleHour,
+                    cfg.scheduleMinute,
+                    ZonedDateTime.now()
+                )
+                val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
+                dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            }
+            else -> "未开启定时"
+        }
+    }
+
+    private fun updateLocalPrefFast(transform: (AppConfig) -> AppConfig) {
+        _state.update { cur -> cur.copy(config = transform(cur.config)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            configMutex.withLock {
+                container.configStore.update(transform)
+            }
+        }
+    }
+
     fun updateConfig(transform: (AppConfig) -> AppConfig) {
+        _state.update { cur ->
+            val next = transform(cur.config)
+            cur.copy(config = next, nextTriggerText = computeNextTriggerText(next))
+        }
         viewModelScope.launch(Dispatchers.IO) {
             configMutex.withLock {
                 val updated = container.configStore.update(transform)
-                if (updated.scheduleEnabled) {
-                    container.alarmScheduler.scheduleNextDaily(updated)
+                val protoState = container.protocolStateStore.load()
+                syncAllAlarms(updated, protoState)
+                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
+                    AutomationForegroundService.syncKeepAlive(container.appContext, updated.keepAliveEnabled)
                 } else {
-                    container.alarmScheduler.cancelAll()
+                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
                 }
-                AutomationForegroundService.syncKeepAlive(container.appContext, updated.keepAliveEnabled)
+                val nextText = computeNextTriggerText(updated)
+                _state.update { it.copy(config = updated, nextTriggerText = nextText) }
             }
-            refreshAll()
         }
     }
 
     fun toggleKeepAlive(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             var startedOk = true
+            var blockedByGuard = false
             configMutex.withLock {
                 val updated = container.configStore.update { it.copy(keepAliveEnabled = enabled) }
-                startedOk = AutomationForegroundService.syncKeepAlive(container.appContext, updated.keepAliveEnabled)
+                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
+                    startedOk = AutomationForegroundService.syncKeepAlive(container.appContext, updated.keepAliveEnabled)
+                } else {
+                    blockedByGuard = enabled
+                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
+                }
             }
             delay(250L)
             val msg = when {
                 !enabled -> "已关闭常驻通知栏保活（恢复平时零驻留、闹钟冷启动模式）"
+                blockedByGuard -> "配置已保存，但当前模式或合规状态未满足后台保活条件，未启动常驻通知"
                 startedOk -> "已开启常驻通知栏保活（静音低优先级通知，防止国产 ROM 清理后台）"
                 else -> "配置已保存，但系统暂未允许启动常驻通知；请检查通知权限与忽略电池优化"
             }
@@ -783,11 +1631,33 @@ class MainViewModel(
     }
 
     fun runWorkflowNow(forceRun: Boolean = false, signOnlyOverride: Boolean = false) {
-        if (_state.value.isRunning || _state.value.protocolBusy) {
+        if (_state.value.isRunning || _state.value.protocolBusy || _state.value.cloudBusy) {
             setBanner("已有任务或协议操作正在运行，请等待完成")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val repo = container.getCloudBackendRepository(cfg) ?: run {
+                    setBanner("未配置云端联动地址，请先扫码绑定")
+                    return@launch
+                }
+                _state.update { it.copy(isRunning = true, liveStage = "云端代理执行中", statusBanner = "正在请求云端执行每日签到与分享...") }
+                try {
+                    when (val res = repo.runDailyNow()) {
+                        is BackendResult.Fresh -> {
+                            applyCloudCheckinPayload(res.data, isStatusOnly = false)
+                        }
+                        is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                        is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                        is BackendResult.Error -> setBanner(res.message)
+                        is BackendResult.CachedOffline -> Unit
+                    }
+                } finally {
+                    _state.update { it.copy(isRunning = false, liveStage = "") }
+                }
+                return@launch
+            }
             _state.update { it.copy(isRunning = true, liveStage = "INIT", statusBanner = "任务已启动...") }
             try {
                 val record = container.executionDispatcher.run(
@@ -818,12 +1688,36 @@ class MainViewModel(
 
     fun testNotificationChannel(channel: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cfg = container.configStore.load()
+            val cfg = configMutex.withLock { container.configStore.load() }
             val res = container.notificationDispatcher.testChannel(cfg, channel)
             val msg = when {
                 res.sent -> "[$channel] 测试推送发送成功"
-                res.skipped -> "[$channel] 未填写 Key / Webhook，已跳过"
-                else -> "[$channel] 测试推送失败：${res.error}"
+                res.skipped -> "[$channel] 未填写完整配置（Key / Webhook / 邮箱），已跳过"
+                else -> "[$channel] 测试推送失败：${SecretMasker.redact(res.error)}"
+            }
+            setBanner(msg)
+        }
+    }
+
+    fun saveConfigAndTestChannel(transform: (AppConfig) -> AppConfig, channel: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = configMutex.withLock {
+                val cfg = container.configStore.update(transform)
+                val protoState = container.protocolStateStore.load()
+                syncAllAlarms(cfg, protoState)
+                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
+                    AutomationForegroundService.syncKeepAlive(container.appContext, cfg.keepAliveEnabled)
+                } else {
+                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
+                }
+                cfg
+            }
+            refreshAll()
+            val res = container.notificationDispatcher.testChannel(updated, channel)
+            val msg = when {
+                res.sent -> "[$channel] 已保存并发送测试推送成功"
+                res.skipped -> "[$channel] 配置已保存，但尚未填写完整推送参数"
+                else -> "[$channel] 测试推送失败：${SecretMasker.redact(res.error)}"
             }
             setBanner(msg)
         }
@@ -969,20 +1863,33 @@ class MainViewModel(
             val safeH = hour.coerceIn(0, 23)
             val safeM = minute.coerceIn(0, 59)
             var nextDesc = "未开启定时"
+            var blockedByGuard = false
             configMutex.withLock {
                 val updated = container.configStore.update {
                     it.copy(scheduleEnabled = true, scheduleHour = safeH, scheduleMinute = safeM)
                 }
-                val triggerAt = container.alarmScheduler.scheduleNextDaily(updated)
-                if (triggerAt != null) {
-                    val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
-                    nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                }
-                if (updated.keepAliveEnabled) {
-                    AutomationForegroundService.syncKeepAlive(container.appContext, true)
+                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
+                    val triggerAt = container.alarmScheduler.scheduleNextDaily(updated)
+                    if (triggerAt != null) {
+                        val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
+                        nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    }
+                    if (updated.keepAliveEnabled) {
+                        AutomationForegroundService.syncKeepAlive(container.appContext, true)
+                    }
+                } else {
+                    blockedByGuard = true
+                    container.alarmScheduler.cancelAll()
+                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
                 }
             }
-            setBanner("定时已生效！下次精准唤醒时间：$nextDesc")
+            setBanner(
+                if (blockedByGuard) {
+                    "定时时间已保存，但当前模式或合规状态未满足本地闹钟条件，未激活本地定时"
+                } else {
+                    "定时已生效！下次精准唤醒时间：$nextDesc"
+                }
+            )
             refreshAll()
         }
     }
@@ -1003,6 +1910,819 @@ class MainViewModel(
     }
 
     fun getRunDir(runId: String): File = container.runArchiveStore.getRunDir(runId)
+
+    // ---- Stage 2 Dual-Mode & Mist Studio Chrome Methods ----
+
+    fun shouldShowColdSplash(): Boolean = !processColdSplashCompleted
+
+    fun markColdSplashFinished() {
+        processColdSplashCompleted = true
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        updateLocalPrefFast { it.copy(themeMode = mode) }
+    }
+
+    fun cycleThemeMode(): AppThemeMode {
+        val next = when (_state.value.config.themeMode) {
+            AppThemeMode.SYSTEM -> AppThemeMode.LIGHT
+            AppThemeMode.LIGHT -> AppThemeMode.DARK
+            AppThemeMode.DARK -> AppThemeMode.SYSTEM
+        }
+        setThemeMode(next)
+        return next
+    }
+
+    fun setCarModelOverride(code: String) {
+        val cleaned = code.trim()
+        updateLocalPrefFast { it.copy(selectedCarModelOverride = cleaned) }
+    }
+
+    fun selectBoundVehicle(vin: String) {
+        val cleaned = vin.trim()
+        _state.update { it.copy(selectedVehicleVin = cleaned) }
+        if (_state.value.config.selectedCarModelOverride.isNotBlank()) {
+            updateLocalPrefFast { it.copy(selectedCarModelOverride = "") }
+        }
+    }
+
+    fun setCustomCarCoverUri(uri: String) {
+        val cleaned = uri.trim()
+        updateLocalPrefFast { it.copy(customCarCoverUri = cleaned) }
+        if (cleaned.isBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                container.appContext.filesDir.listFiles()
+                    ?.filter { it.name.startsWith("custom_car_cover_") }
+                    ?.forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    fun setHomeQuickActions(actions: List<String>) {
+        val normalized = normalizeHomeQuickActions(actions)
+        updateLocalPrefFast { it.copy(homeQuickActions = normalized) }
+        setBanner("已更新首页快捷控车布局")
+    }
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        updateLocalPrefFast { it.copy(biometricLockEnabled = enabled) }
+    }
+
+    fun setFeatureVisibility(
+        gric: Boolean? = null,
+        remoteControl: Boolean? = null,
+        service: Boolean? = null
+    ) {
+        updateLocalPrefFast { applyFeatureVisibilityToConfig(it, gric = gric, remoteControl = remoteControl, service = service) }
+    }
+
+    suspend fun runShizukuEchoProbe(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (!container.shizukuBridge.isBinderAlive()) {
+            return@withContext false to "Shizuku 服务尚未运行，请先开启无线调试并启动 Shizuku"
+        }
+        if (!container.shizukuBridge.hasShizukuPermission()) {
+            return@withContext false to "尚未授予 Shizuku 权限，请先完成第 4 步一键授权"
+        }
+        runCatching {
+            val res = container.shizukuBridge.exec("echo ok", 5_000L)
+            val out = res.stdout.trim()
+            val ok = res.isSuccess && out.contains("ok", ignoreCase = true)
+            if (ok) {
+                true to "Shell (UID 2000) 探活通过：echo ok -> $out"
+            } else {
+                false to "Shell 返回异常 (exit=${res.exitCode}): ${res.combinedOutput.take(120)}"
+            }
+        }.getOrElse { err ->
+            false to "探活调用失败：${SecretMasker.redact(err.message ?: err.toString())}"
+        }
+    }
+
+    fun refreshCloudSettingsAndDevices() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode != ConnectionMode.CLOUD_LINKED) return@launch
+            syncCloudAccountSummaryQuietly(cfg)
+            loadCloudMobileDevicesInternal(cfg)
+        }
+    }
+
+    fun updateCloudSettings(
+        update: CloudSettingsUpdate,
+        successMessage: String = "云端设置已双向同步保存",
+        onAfterSuccess: (() -> Unit)? = null
+    ) {
+        listOfNotNull(
+            update.barkKey,
+            update.feishuWebhook,
+            update.dingtalkWebhook,
+            update.wecomWebhook,
+            update.emailPassword
+        ).forEach { secret ->
+            if (secret.isNotBlank()) SecretMasker.register(secret.trim())
+        }
+        if (_state.value.cloudBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            val repo = container.getCloudBackendRepository(cfg) ?: run {
+                setBanner("未配置云端联动服务器，请先扫码绑定")
+                return@launch
+            }
+            _state.update { it.copy(cloudBusy = true) }
+            try {
+                when (val res = repo.client.updateCloudSettings(update)) {
+                    is CloudApiResult.Success -> {
+                        val parsed = parseCloudAccountSummary(res.data)
+                        _state.update { cur ->
+                            cur.copy(
+                                cloudAccountSummary = if (parsed.displayLabel.isNotBlank() || res.data.containsKey("schedule_window")) {
+                                    parsed
+                                } else {
+                                    cur.cloudAccountSummary
+                                }
+                            )
+                        }
+                        syncCloudAccountSummaryQuietly(cfg)
+                        setBanner(successMessage)
+                        onAfterSuccess?.invoke()
+                    }
+                    is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+                    is CloudApiResult.Cooldown -> setBanner(res.message)
+                    is CloudApiResult.HttpError -> setBanner("同步云端设置失败：${res.message}")
+                    is CloudApiResult.NetworkError -> setBanner("网络错误：${res.message}")
+                }
+            } finally {
+                _state.update { it.copy(cloudBusy = false) }
+            }
+        }
+    }
+
+    fun testCloudNotifications() {
+        if (_state.value.cloudBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            val repo = container.getCloudBackendRepository(cfg) ?: run {
+                setBanner("未配置云端联动服务器，请先扫码绑定")
+                return@launch
+            }
+            _state.update { it.copy(cloudBusy = true, statusBanner = "正在请求云端发送脱敏测试推送...") }
+            try {
+                when (val res = repo.client.testCloudNotify()) {
+                    is CloudApiResult.Success -> {
+                        val anySent = (res.data["any_sent"] as? JsonPrimitive)?.booleanOrNull == true
+                        val chObj = res.data["channels"] as? JsonObject
+                        val details = buildList {
+                            listOf("email" to "邮箱", "bark" to "Bark", "feishu" to "飞书", "dingtalk" to "钉钉", "wecom" to "企微")
+                                .forEach { (key, label) ->
+                                    val entry = chObj?.get(key) as? JsonObject ?: return@forEach
+                                    val skipped = (entry["skipped"] as? JsonPrimitive)?.booleanOrNull == true
+                                    val err = (entry["error"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                                    val ok = (entry["ok"] as? JsonPrimitive)?.booleanOrNull == true && err.isBlank()
+                                    if (!skipped) {
+                                        add(if (ok) "$label✓" else "$label✗(${SecretMasker.redact(err.ifBlank { "失败" })})")
+                                    }
+                                }
+                        }
+                        val msg = when {
+                            details.isNotEmpty() -> "云端测试推送结果：${details.joinToString(" · ")}"
+                            anySent -> "云端测试推送已发送"
+                            else -> "云端暂无已配置推送渠道，请先同步保存邮箱或 Webhook"
+                        }
+                        setBanner(msg)
+                    }
+                    is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+                    is CloudApiResult.Cooldown -> setBanner(res.message)
+                    is CloudApiResult.HttpError -> setBanner("云端测试推送失败：${res.message}")
+                    is CloudApiResult.NetworkError -> setBanner("云端测试推送网络异常：${res.message}")
+                }
+            } finally {
+                _state.update { it.copy(cloudBusy = false) }
+            }
+        }
+    }
+
+    fun loadCloudMobileDevices() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode != ConnectionMode.CLOUD_LINKED) return@launch
+            loadCloudMobileDevicesInternal(cfg)
+        }
+    }
+
+    private suspend fun loadCloudMobileDevicesInternal(cfg: AppConfig) {
+        val repo = container.getCloudBackendRepository(cfg) ?: return
+        _state.update { it.copy(cloudDevicesLoading = true) }
+        try {
+            when (val res = repo.client.listMobileDevices()) {
+                is CloudApiResult.Success -> {
+                    val items = parseLinkedMobileDevices(res.data)
+                    _state.update { it.copy(cloudMobileDevices = items) }
+                }
+                is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+                else -> Unit
+            }
+        } finally {
+            _state.update { it.copy(cloudDevicesLoading = false) }
+        }
+    }
+
+    fun revokeCloudMobileDevice(deviceId: String, isCurrentDevice: Boolean = false) {
+        if (_state.value.cloudBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            val repo = container.getCloudBackendRepository(cfg) ?: return@launch
+            _state.update { it.copy(cloudBusy = true) }
+            try {
+                when (val res = repo.client.revokeMobileDevice(deviceId)) {
+                    is CloudApiResult.Success -> {
+                        if (isCurrentDevice) {
+                            onCloudSessionRevoked("已吊销当前手机的云端联动令牌，可扫码换绑或切回单机模式")
+                        } else {
+                            setBanner("已吊销所选移动设备联动令牌")
+                            loadCloudMobileDevicesInternal(cfg)
+                        }
+                    }
+                    is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+                    is CloudApiResult.Cooldown -> setBanner(res.message)
+                    is CloudApiResult.HttpError -> setBanner("吊销设备失败：${res.message}")
+                    is CloudApiResult.NetworkError -> setBanner("吊销设备网络异常：${res.message}")
+                }
+            } finally {
+                _state.update { it.copy(cloudBusy = false) }
+            }
+        }
+    }
+
+    fun loadCloudRunLogs(limit: Int = 30) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (cfg.connectionMode != ConnectionMode.CLOUD_LINKED) return@launch
+            val repo = container.getCloudBackendRepository(cfg) ?: return@launch
+            _state.update { it.copy(cloudLogsLoading = true) }
+            try {
+                when (val res = repo.client.fetchCloudLogs(limit)) {
+                    is CloudApiResult.Success -> {
+                        val logs = parseCloudRunLogs(res.data)
+                        _state.update { it.copy(cloudRunLogs = logs) }
+                    }
+                    is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+                    else -> Unit
+                }
+            } finally {
+                _state.update { it.copy(cloudLogsLoading = false) }
+            }
+        }
+    }
+
+    fun hasLegacyLocalCredentials(): Boolean =
+        container.cloudLinkCoordinator.hasLegacyLocalCredentials()
+
+    fun handleScannedQrPayload(
+        rawQr: String,
+        deviceName: String = defaultDeviceModelName(),
+        onNeedOfflinePairDialog: () -> Unit = {}
+    ) {
+        val cleaned = rawQr.trim()
+        if (cleaned.isEmpty()) {
+            setBanner("未识别到二维码内容")
+            return
+        }
+        when {
+            MobileLinkCrypto.looksLikeLinkUri(cleaned) -> {
+                val parsed = runCatching { MobileLinkCrypto.parseLinkUri(cleaned) }.getOrElse { err ->
+                    setBanner("联动码解析失败：${SecretMasker.redact(err.message ?: "格式无效")}")
+                    return
+                }
+                if (container.cloudLinkCoordinator.hasLegacyLocalCredentials()) {
+                    _state.update {
+                        it.copy(
+                            pendingCloudBindLink = parsed,
+                            pendingCloudBindDeviceName = deviceName
+                        )
+                    }
+                } else {
+                    switchToCloudLinked(
+                        parsedLink = parsed,
+                        deviceName = deviceName,
+                        pinOrEmpty = "",
+                        wipeOrFreezeLocal = LocalCredentialPolicy.FREEZE
+                    )
+                }
+            }
+            MobilePairCrypto.looksLikeOnlinePairingUri(cleaned) -> {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val saved = container.mobilePairController.executeOnlinePairing(cleaned)
+                        setBanner("在线扫码配对成功：已加密写入 ${saved.joinToString("、")}")
+                    }.onFailure { err ->
+                        setBanner("在线配对失败：${SecretMasker.redact(err.message ?: err.toString())}")
+                    }
+                    refreshAll()
+                }
+            }
+            MobilePairCrypto.looksLikeOfflinePairingToken(cleaned) -> {
+                container.mobilePairController.inspectRawInput(cleaned)
+                onNeedOfflinePairDialog()
+            }
+            else -> {
+                setBanner("未识别的二维码（支持轻云签 cclink://v1 零顶号联动码或 ccpair://v1 配对码）")
+            }
+        }
+    }
+
+    fun confirmPendingCloudBind(policy: LocalCredentialPolicy) {
+        val link = _state.value.pendingCloudBindLink ?: return
+        val devName = _state.value.pendingCloudBindDeviceName.ifBlank { defaultDeviceModelName() }
+        _state.update { it.copy(pendingCloudBindLink = null, pendingCloudBindDeviceName = "") }
+        switchToCloudLinked(
+            parsedLink = link,
+            deviceName = devName,
+            pinOrEmpty = "",
+            wipeOrFreezeLocal = policy
+        )
+    }
+
+    fun cancelPendingCloudBind() {
+        _state.update { it.copy(pendingCloudBindLink = null, pendingCloudBindDeviceName = "") }
+    }
+
+    fun switchToCloudLinked(
+        rawLinkUri: String,
+        deviceName: String = defaultDeviceModelName(),
+        pinOrEmpty: String = "",
+        wipeLocal: Boolean = false
+    ) {
+        val parsed = runCatching { MobileLinkCrypto.parseLinkUri(rawLinkUri.trim()) }.getOrElse { err ->
+            setBanner("联动链接无效：${SecretMasker.redact(err.message ?: err.toString())}")
+            return
+        }
+        switchToCloudLinked(
+            parsedLink = parsed,
+            deviceName = deviceName,
+            pinOrEmpty = pinOrEmpty,
+            wipeOrFreezeLocal = if (wipeLocal) LocalCredentialPolicy.WIPE else LocalCredentialPolicy.FREEZE
+        )
+    }
+
+    fun switchToCloudLinked(
+        parsedLink: ParsedMobileLink,
+        deviceName: String = defaultDeviceModelName(),
+        pinOrEmpty: String = "",
+        wipeOrFreezeLocal: LocalCredentialPolicy = LocalCredentialPolicy.FREEZE
+    ) {
+        if (_state.value.cloudBusy) return
+        if (pinOrEmpty.isNotBlank()) {
+            SecretMasker.register(pinOrEmpty.trim())
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    cloudBusy = true,
+                    pendingCloudBindLink = null,
+                    pendingCloudBindDeviceName = "",
+                    statusBanner = "正在与轻云签服务器建立零顶号加密联动..."
+                )
+            }
+            try {
+                val res = configMutex.withLock {
+                    container.cloudLinkCoordinator.bindAndSwitchToCloudLinked(
+                        parsedLink = parsedLink,
+                        deviceName = deviceName,
+                        pinOrEmpty = pinOrEmpty,
+                        wipeOrFreezeLocal = wipeOrFreezeLocal
+                    )
+                }
+                when (res) {
+                    is CloudApiResult.Success -> {
+                        val policyNote = if (wipeOrFreezeLocal == LocalCredentialPolicy.WIPE) {
+                            "本机旧凭据已清空"
+                        } else if (_state.value.config.cloudCredentialsFrozen || container.configStore.load().cloudCredentialsFrozen) {
+                            "本机旧凭据已冻结保留"
+                        } else {
+                            "本机闹钟已停用"
+                        }
+                        _state.update {
+                            it.copy(
+                                cloudBindSuccessSeq = it.cloudBindSuccessSeq + 1,
+                                cloudSessionRevokedMessage = "",
+                                cloudVaultLockedMessage = "",
+                                cloudOfflineCached = false,
+                                statusBanner = "已开启云端零顶号联动（${res.data.accountLabel.ifBlank { res.data.accountId }} · $policyNote）"
+                            )
+                        }
+                        container.remoteControlController.resetCloudDisclaimerState()
+                        autoVehicleRefreshTriggered.set(false)
+                        refreshAll()
+                    }
+                    is CloudApiResult.HttpError -> setBanner("绑定失败：${res.message}")
+                    is CloudApiResult.NetworkError -> setBanner("绑定网络异常：${res.message}")
+                    is CloudApiResult.Cooldown -> setBanner(res.message)
+                    is CloudApiResult.SessionRevoked -> setBanner(res.message)
+                    is CloudApiResult.VaultLocked -> setBanner(res.message)
+                }
+            } finally {
+                _state.update { it.copy(cloudBusy = false) }
+            }
+        }
+    }
+
+    fun switchToStandaloneLocal(unfreezeCredentials: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            configMutex.withLock {
+                val updated = container.configStore.update {
+                    it.copy(
+                        connectionMode = ConnectionMode.STANDALONE_LOCAL,
+                        cloudCredentialsFrozen = if (unfreezeCredentials) false else it.cloudCredentialsFrozen
+                    )
+                }
+                syncAllAlarms(updated, container.protocolStateStore.load())
+            }
+            _state.update {
+                it.copy(
+                    cloudSessionRevokedMessage = "",
+                    cloudVaultLockedMessage = "",
+                    cloudOfflineCached = false
+                )
+            }
+            setBanner("已切回单机直连模式（原冻结凭据与本地定时配置已恢复）")
+            refreshAll()
+        }
+    }
+
+    fun dismissCloudSessionRevoked() {
+        _state.update { it.copy(cloudSessionRevokedMessage = "") }
+    }
+
+    fun dismissCloudVaultLocked() {
+        _state.update { it.copy(cloudVaultLockedMessage = "") }
+    }
+
+    fun submitCloudReauth(
+        identifier: String,
+        password: String,
+        deviceName: String = defaultDeviceModelName()
+    ) {
+        if (password.isNotEmpty()) SecretMasker.register(password)
+        if (_state.value.cloudBusy) return
+        val cleanId = identifier.trim()
+        if (cleanId.isEmpty() || password.isEmpty()) {
+            setBanner("请输入站内账号与管理密码")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            val repo = container.getCloudBackendRepository(cfg) ?: run {
+                setBanner("未找到云端服务器地址，请使用扫码重新绑定")
+                return@launch
+            }
+            _state.update { it.copy(cloudBusy = true) }
+            try {
+                when (val res = repo.client.reauthDevice(cleanId, password, deviceName)) {
+                    is CloudApiResult.Success -> {
+                        val payload = res.data
+                        configMutex.withLock {
+                            container.configStore.update {
+                                it.copy(
+                                    cloudServerBaseUrl = payload.serverBaseUrl.ifBlank { it.cloudServerBaseUrl },
+                                    cloudDeviceToken = payload.deviceToken,
+                                    cloudVaultToken = payload.vaultToken,
+                                    cloudAccountLabel = payload.accountLabel.ifBlank { it.cloudAccountLabel }
+                                )
+                            }
+                        }
+                        _state.update {
+                            it.copy(
+                                cloudSessionRevokedMessage = "",
+                                cloudVaultLockedMessage = "",
+                                statusBanner = "云端设备重认证成功，已恢复零顶号联动"
+                            )
+                        }
+                        refreshCloudVehicleSnapshotInternal(forceRefresh = true, showToast = false)
+                        refreshAll()
+                    }
+                    is CloudApiResult.HttpError -> setBanner("重认证失败：${res.message}")
+                    is CloudApiResult.NetworkError -> setBanner("重认证网络错误：${res.message}")
+                    is CloudApiResult.Cooldown -> setBanner(res.message)
+                    is CloudApiResult.SessionRevoked -> setBanner(res.message)
+                    is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+                }
+            } finally {
+                _state.update { it.copy(cloudBusy = false) }
+            }
+        }
+    }
+
+    fun submitCloudVaultUnlock(password: String) {
+        if (password.isNotEmpty()) SecretMasker.register(password)
+        if (_state.value.cloudBusy) return
+        if (password.isEmpty()) {
+            setBanner("请输入站内密码以解锁隐私库")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            val repo = container.getCloudBackendRepository(cfg) ?: return@launch
+            _state.update { it.copy(cloudBusy = true) }
+            try {
+                when (val res = repo.client.unlockVault(password)) {
+                    is CloudApiResult.Success -> {
+                        val freshVaultToken = res.data
+                        configMutex.withLock {
+                            container.configStore.update { it.copy(cloudVaultToken = freshVaultToken) }
+                        }
+                        _state.update {
+                            it.copy(
+                                cloudVaultLockedMessage = "",
+                                statusBanner = "云端端到端隐私库已解锁"
+                            )
+                        }
+                        refreshCloudVehicleSnapshotInternal(forceRefresh = true, showToast = false)
+                        refreshAll()
+                    }
+                    is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                    is CloudApiResult.HttpError -> setBanner("解锁失败：${res.message}")
+                    is CloudApiResult.NetworkError -> setBanner("网络异常：${res.message}")
+                    is CloudApiResult.Cooldown -> setBanner(res.message)
+                    is CloudApiResult.VaultLocked -> setBanner(res.message)
+                }
+            } finally {
+                _state.update { it.copy(cloudBusy = false) }
+            }
+        }
+    }
+
+    private fun onCloudSessionRevoked(message: String) {
+        val safe = SecretMasker.redact(message.ifBlank { "当前设备联动令牌已失效或被吊销，请重新验证密码" })
+        _state.update { it.copy(cloudSessionRevokedMessage = safe) }
+    }
+
+    private fun onCloudVaultLocked(message: String) {
+        val safe = SecretMasker.redact(message.ifBlank { "云端个人隐私库已锁定，请输入站内密码解锁" })
+        _state.update { it.copy(cloudVaultLockedMessage = safe) }
+    }
+
+    private suspend fun syncCloudAccountSummaryQuietly(cfg: AppConfig) {
+        val repo = container.getCloudBackendRepository(cfg) ?: return
+        when (val res = repo.client.fetchMe()) {
+            is CloudApiResult.Success -> {
+                val parsed = parseCloudAccountSummary(res.data)
+                val rcEnabled = parsed.userEnabled ?: cfg.remoteControlEnabledByUser
+                container.remoteControlController.applyExternalDisclaimerState(
+                    accepted = parsed.disclaimerAccepted,
+                    enabledByUser = rcEnabled,
+                    dailyUsed = parsed.remoteControlDailyUsed,
+                    dailyLimit = parsed.remoteControlDailyLimit,
+                    departurePlan = parsed.departurePlan
+                )
+                if (parsed.displayLabel.isNotBlank() && parsed.displayLabel != cfg.cloudAccountLabel) {
+                    configMutex.withLock {
+                        container.configStore.update { it.copy(cloudAccountLabel = parsed.displayLabel) }
+                    }
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        cloudAccountSummary = parsed,
+                        cloudDisclaimerVersion = parsed.disclaimerVersion.ifBlank { cur.cloudDisclaimerVersion },
+                        cloudCoPoints = parsed.lastPoint.ifBlank { cur.cloudCoPoints },
+                        cloudContinueDays = parsed.lastContinueDays.ifBlank { cur.cloudContinueDays },
+                        cloudGrowthValue = parsed.lastGrowthValue.ifBlank { cur.cloudGrowthValue },
+                        cloudMemberLevel = parsed.lastGrowthLevel.ifBlank { cur.cloudMemberLevel }
+                    )
+                }
+            }
+            is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+            is CloudApiResult.VaultLocked -> onCloudVaultLocked(res.message)
+            else -> Unit
+        }
+    }
+
+    private suspend fun refreshCloudVehicleSnapshotInternal(forceRefresh: Boolean, showToast: Boolean) {
+        val cfg = container.configStore.load()
+        val repo = container.getCloudBackendRepository(cfg) ?: run {
+            if (showToast) setBanner("尚未配置云端联动服务器，请先扫码绑定")
+            return
+        }
+        container.vehicleController.setExternalLoading(snapshotLoading = true)
+        when (val res = repo.fetchSnapshot(forceRefresh = forceRefresh)) {
+            is BackendResult.Fresh -> {
+                container.vehicleController.applyExternalSnapshot(res.data)
+                _state.update {
+                    it.copy(
+                        cloudOfflineCached = false,
+                        cloudCacheAgeMinutes = 0L,
+                        cloudOfflineReason = ""
+                    )
+                }
+                if (showToast) setBanner("云端零顶号车况已同步")
+            }
+            is BackendResult.CachedOffline -> {
+                container.vehicleController.applyExternalSnapshot(res.data)
+                _state.update {
+                    it.copy(
+                        cloudOfflineCached = true,
+                        cloudCacheAgeMinutes = res.ageMinutes,
+                        cloudOfflineReason = res.reason
+                    )
+                }
+                if (showToast && res.reason.isNotBlank()) {
+                    setBanner(res.reason)
+                }
+            }
+            is BackendResult.SessionRevoked -> {
+                container.vehicleController.setExternalLoading(snapshotLoading = false)
+                onCloudSessionRevoked(res.message)
+            }
+            is BackendResult.VaultLocked -> {
+                container.vehicleController.setExternalLoading(snapshotLoading = false)
+                onCloudVaultLocked(res.message)
+            }
+            is BackendResult.Error -> {
+                container.vehicleController.setExternalLoading(snapshotLoading = false)
+                if (showToast) setBanner(res.message)
+            }
+        }
+    }
+
+    private suspend fun runCloudCoupons(claim: Boolean) {
+        val cfg = container.configStore.load()
+        val repo = container.getCloudBackendRepository(cfg) ?: run {
+            setBanner("未配置云端联动地址，请先扫码绑定")
+            return
+        }
+        _state.update {
+            it.copy(
+                couponBusy = true,
+                statusBanner = if (claim) "正在经云端扫描并领取免费售后服务券..." else "正在经云端只读体检售后服务券..."
+            )
+        }
+        try {
+            val res = if (claim) repo.claimCoupons() else repo.checkCoupons()
+            when (res) {
+                is BackendResult.Fresh -> {
+                    val scan = parseCloudCouponResult(res.data, dryRun = !claim)
+                    _state.update { it.copy(lastCouponScan = scan) }
+                    val msg = when {
+                        claim && scan.claimed.isNotEmpty() -> "云端成功领取 ${scan.claimed.size} 张免费售后服务券"
+                        scan.counts.claimableFree > 0 -> "云端发现在架 ${scan.counts.total} 张，可领免费 ${scan.counts.claimableFree} 张"
+                        else -> "云端巡检完成：在架 ${scan.counts.total} 张，暂无新免费券"
+                    }
+                    setBanner(msg)
+                }
+                is BackendResult.SessionRevoked -> onCloudSessionRevoked(res.message)
+                is BackendResult.VaultLocked -> onCloudVaultLocked(res.message)
+                is BackendResult.Error -> setBanner(res.message)
+                is BackendResult.CachedOffline -> Unit
+            }
+        } finally {
+            _state.update { it.copy(couponBusy = false) }
+        }
+    }
+
+    private fun applyCloudCheckinPayload(data: JsonObject, isStatusOnly: Boolean) {
+        val pts = (data["point_after"] ?: data["co_points"] ?: data["point"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+        val streak = (data["continue_days"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val growth = (data["growth_value"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val level = (data["growth_level"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val alreadySigned = (data["already_signed"] as? JsonPrimitive)?.booleanOrNull == true ||
+            (data["sign_ok"] as? JsonPrimitive)?.booleanOrNull == true
+        val summary = (data["summary"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+        _state.update { cur ->
+            cur.copy(
+                todayDone = if (alreadySigned) cur.todayDone.copy(done = true) else cur.todayDone,
+                cloudCoPoints = pts.ifBlank { cur.cloudCoPoints },
+                cloudContinueDays = streak.ifBlank { cur.cloudContinueDays },
+                cloudGrowthValue = growth.ifBlank { cur.cloudGrowthValue },
+                cloudMemberLevel = level.ifBlank { cur.cloudMemberLevel },
+                protocolStatusSnapshot = ProtocolStatusSnapshot(
+                    tokenSource = "cloud_linked",
+                    alreadySigned = alreadySigned,
+                    coPoints = pts.ifBlank { cur.cloudCoPoints },
+                    growthLevel = level.ifBlank { cur.cloudMemberLevel },
+                    growthValue = growth.ifBlank { cur.cloudGrowthValue },
+                    continueDays = streak.ifBlank { cur.cloudContinueDays }.toIntOrNull(),
+                    tasksSummary = emptyList()
+                )
+            )
+        }
+        val msg = summary.ifBlank {
+            if (isStatusOnly) {
+                "云端查验完成：${if (alreadySigned) "今日已签到" else "今日待签到"}${if (pts.isNotBlank()) " · Co积分 $pts" else ""}"
+            } else {
+                "云端执行完成${if (pts.isNotBlank()) " · Co积分 $pts" else ""}"
+            }
+        }
+        setBanner(msg)
+    }
+
+    private fun parseCloudRemoteControlResult(
+        action: String,
+        data: JsonObject,
+        fallbackSessionId: String = ""
+    ): RemoteControlResult {
+        val effAction = (data["action"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: action
+        val ok = (data["ok"] as? JsonPrimitive)?.booleanOrNull != false
+        val status = (data["command_status"] ?: data["commandStatus"] ?: data["status"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }
+            ?.takeIf { it.isNotBlank() }
+            ?: if (ok) "submitted" else "failed"
+        val sid = (data["session_id"] ?: data["sessionId"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }
+            ?.takeIf { it.isNotBlank() }
+            ?: fallbackSessionId
+        val svcId = (data["service_id"] ?: data["serviceId"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+        val msg = (data["message"] ?: data["summary"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+        val vin = (data["vin"] ?: data["vin_masked"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+        val execAt = (data["executed_at"] ?: data["checked_at"])
+            ?.let { (it as? JsonPrimitive)?.contentOrNull }
+            ?.takeIf { it.isNotBlank() }
+            ?: OffsetDateTime.now().toString()
+        return RemoteControlResult(
+            ok = ok,
+            action = effAction,
+            actionLabel = (data["action_label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: RemoteControlEngine.REMOTE_CONTROL_ACTIONS[effAction]?.label
+                ?: effAction,
+            serviceId = svcId,
+            sessionId = sid,
+            commandStatus = status,
+            message = SecretMasker.redact(msg),
+            vin = vin,
+            executedAtIso = execAt
+        )
+    }
+
+    private fun parseCloudCouponResult(data: JsonObject, dryRun: Boolean): CouponScanResult {
+        val countsObj = data["counts"] as? JsonObject
+        val total = (countsObj?.get("total") as? JsonPrimitive)?.intOrNull
+            ?: (data["items"] as? JsonArray)?.size
+            ?: 0
+        val claimableFree = (countsObj?.get("claimable_free") ?: countsObj?.get("claimableFree"))
+            ?.let { (it as? JsonPrimitive)?.intOrNull }
+            ?: (data["claimable"] as? JsonArray)?.size
+            ?: 0
+        val claimedArr = (data["claimed"] as? JsonArray).orEmpty().mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            CouponClaimRecord(
+                id = (o["id"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                name = (o["name"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                value = (o["value"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                validity = (o["validity"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                status = (o["status"] as? JsonPrimitive)?.contentOrNull ?: "claimed"
+            )
+        }
+        return CouponScanResult(
+            ok = (data["ok"] as? JsonPrimitive)?.booleanOrNull != false,
+            dryRun = dryRun,
+            status = (data["status"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+            counts = CouponCountsSummary(total = total, claimableFree = claimableFree),
+            claimed = claimedArr,
+            checkedAtIso = (data["checked_at"] as? JsonPrimitive)?.contentOrNull
+                ?: OffsetDateTime.now().toString()
+        )
+    }
+
+    private fun anyToJsonElement(value: Any?): JsonElement? = when (value) {
+        null -> null
+        is JsonElement -> value
+        is Boolean -> JsonPrimitive(value)
+        is Number -> JsonPrimitive(value)
+        is String -> JsonPrimitive(value)
+        else -> JsonPrimitive(value.toString())
+    }
+
+    private fun syncAllAlarms(cfg: AppConfig, state: ProtocolRuntimeState) {
+        if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
+            if (cfg.scheduleEnabled) {
+                container.alarmScheduler.scheduleNextDaily(cfg)
+            } else {
+                container.alarmScheduler.cancelAll()
+            }
+            container.couponAlarmScheduler.scheduleNext(cfg, state)
+            container.departureAlarmScheduler.scheduleNext(cfg.departurePlan)
+        } else {
+            container.alarmScheduler.cancelAll()
+            container.couponAlarmScheduler.cancelAll()
+            container.departureAlarmScheduler.cancelAll()
+        }
+    }
+
+    private fun isVehicleSnapshotStale(cfg: AppConfig, state: ProtocolRuntimeState): Boolean {
+        val lastIso = state.lastVehicleCheckAtIso.trim()
+        if (lastIso.isEmpty()) return true
+        val lastMs = runCatching { OffsetDateTime.parse(lastIso).toInstant().toEpochMilli() }.getOrNull()
+            ?: return true
+        val intervalMs = cfg.vehicleRefreshIntervalHours.coerceIn(2, 24) * 3_600_000L
+        return (System.currentTimeMillis() - lastMs) >= intervalMs
+    }
 
     private fun readPhysicalDisplaySize(ctx: Context): Pair<Int, Int> {
         val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
@@ -1029,6 +2749,27 @@ class MainViewModel(
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return MainViewModel(container) as T
+        }
+    }
+
+    companion object {
+        const val CLOUD_REMOTE_DISCLAIMER_WAIT_SEC: Int = 50
+
+        @Volatile
+        private var processColdSplashCompleted: Boolean = false
+
+        fun parseCloudAccountSummary(root: JsonObject): CloudAccountSummary =
+            io.github.lkyauto.lynkco.protocol.parseCloudAccountSummary(root)
+
+        fun defaultDeviceModelName(): String {
+            val man = Build.MANUFACTURER?.trim().orEmpty()
+            val mod = Build.MODEL?.trim().orEmpty()
+            val combined = when {
+                mod.isEmpty() -> "Android 设备"
+                man.isNotEmpty() && !mod.startsWith(man, ignoreCase = true) -> "$man $mod"
+                else -> mod
+            }
+            return combined.take(64)
         }
     }
 }

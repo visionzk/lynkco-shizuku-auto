@@ -26,6 +26,8 @@ class LegalConsentPolicyTest {
 
         val riskBody = sections.first { it.title.contains("风险提示") }.bullets.joinToString("\n")
         assertTrue("Risk section must warn about single-device kickout", riskBody.contains("单设备") && riskBody.contains("顶掉"))
+        assertTrue("Risk section must warn about physical remote control safety", riskBody.contains("远程解锁") && riskBody.contains("误触"))
+        assertTrue("Risk section must warn about self-hosted cloud and keys", riskBody.contains("自部署") && riskBody.contains("GRIC"))
 
         val ossBody = sections.first { it.title.contains("开源声明") }.bullets.joinToString("\n")
         assertTrue("Open-source section must cite GitHub repo", ossBody.contains("github.com/zimiaonei/lynkco-shizuku-auto"))
@@ -33,12 +35,17 @@ class LegalConsentPolicyTest {
     }
 
     @Test
-    fun onboardingGateCannotBeSkippedAtStep1AndBlocksUncheckedConsent() {
+    fun onboardingGateCannotBeSkippedAtStep1AndBlocksUncheckedOrUnreadConsent() {
+        assertEquals(30, LegalConsentContent.MANDATORY_READ_SECONDS)
         assertFalse(LegalConsentContent.canSkipOnboardingAtStep(1))
         assertTrue(LegalConsentContent.canSkipOnboardingAtStep(2))
         assertTrue(LegalConsentContent.canSkipOnboardingAtStep(3))
         assertFalse(LegalConsentContent.canProceedLegalConsent(checked = false))
         assertTrue(LegalConsentContent.canProceedLegalConsent(checked = true))
+        assertFalse(LegalConsentContent.canProceedLegalConsent(checked = true, remainingSeconds = 30))
+        assertFalse(LegalConsentContent.canProceedLegalConsent(checked = true, remainingSeconds = 1))
+        assertFalse(LegalConsentContent.canProceedLegalConsent(checked = false, remainingSeconds = 0))
+        assertTrue(LegalConsentContent.canProceedLegalConsent(checked = true, remainingSeconds = 0))
     }
 
     @Test
