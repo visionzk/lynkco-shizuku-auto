@@ -43,8 +43,19 @@ from .notify import (
     get_configured_notify_channels,
     send_notifications,
 )
-from .share import EP_GET_SHARE_CODE, LynkCoShareClient
+from .share import EP_GET_SHARE_CODE, LynkCoShareClient, daily_share_complete
 from .sign import EP_SIGN_DAY_INFO, EP_SIGN_UPGRADE, LynkCoSignClient
+
+
+def day_sign_status(day_info: Mapping[str, Any]) -> int | None:
+    """Return only an explicit status. A missing day record does not authorize a second sign."""
+    if not isinstance(day_info, Mapping) or day_info.get("success") is False:
+        return None
+    if str(day_info.get("code", "")).strip().lower() not in ("", "success", "200", "0"):
+        return None
+    data = day_info.get("data")
+    status = str(data.get("signStatus")).strip() if isinstance(data, Mapping) else ""
+    return int(status) if status in ("0", "1") else None
 
 
 def get_my_energy(client: LynkCoSignClient) -> dict[str, Any]:
@@ -73,9 +84,18 @@ def run_daily_tasks(
     day_info = sign_client.get_sign_day_info()
     result["day_info"] = day_info
 
-    already_signed = (day_info.get("data") or {}).get("signStatus") == 1
+    sign_status = day_sign_status(day_info)
+    already_signed = sign_status == 1
     result["already_signed"] = already_signed
 
+    if sign_status is None:
+        result["sign_result"] = {"success": False, "code": "status_unknown",
+                                 "message": "签到状态待核对，本次未提交签到"}
+        result["share_result"] = {
+            "ok": False, "state": "skipped", "retryable": False,
+            "detail": {"message": "未查到当天签到状态，本次未发起分享", "stage": "precheck"},
+        } if do_share else None
+        return result
     if already_signed:
         result["sign_result"] = None
     else:
@@ -84,14 +104,25 @@ def run_daily_tasks(
     result["continue_info"] = sign_client.get_continue_days()
     result["tasks_before"] = sign_client.get_task_list()
 
-    if do_share:
+    if do_share and daily_share_complete(
+        result["tasks_before"], result["energy_before"], result["growth_before"]
+    ) is True:
+        result["share_result"] = {
+            "ok": True, "state": "completed", "task_completed": True, "retryable": False,
+            "detail": {"message": "分享热爱已完成，跳过重复提交", "stage": "precheck"},
+        }
+    elif do_share:
         share_client = LynkCoShareClient(
             token, session=session, device_id=device_id, secrets=secrets
         )
         try:
             result["share_result"] = share_client.do_share()
         except Exception as exc:
-            result["share_result"] = {"ok": False, "detail": {"message": f"分享任务异常: {exc}"}}
+            logger.warning("分享任务异常，异常类型 {}", type(exc).__name__)
+            result["share_result"] = {
+                "ok": False, "state": "unconfirmed", "retryable": False,
+                "detail": {"message": "分享结果暂未确认，请在领克 App 核对"},
+            }
     else:
         result["share_result"] = None
 
@@ -104,6 +135,18 @@ def run_daily_tasks(
     result["energy_after"] = get_my_energy(sign_client)
     result["growth_after"] = sign_client.get_growth()
     result["tasks_after"] = sign_client.get_task_list()
+    share_result = result.get("share_result")
+    if share_result is not None:
+        completed = daily_share_complete(result["tasks_after"], result["energy_after"], result["growth_after"])
+        if completed is not None:
+            share_result["task_completed"] = completed
+        detail = share_result.setdefault("detail", {})
+        if completed is True:
+            share_result.update(ok=True, state="completed", retryable=False)
+            detail["message"] = "领克任务中心已确认分享热爱完成"
+        elif completed is False and share_result.get("ok"):
+            share_result.update(ok=False, state="incomplete", retryable=False)
+            detail["message"] = "领克任务中心仍显示分享热爱未完成，请核对当天的分享和浏览"
     return result
 
 
@@ -132,12 +175,13 @@ def run_status_only(
 
     status_result = {
         "mode": "status_only",
-        "already_signed": (day_info.get("data") or {}).get("signStatus") == 1,
+        "already_signed": day_sign_status(day_info) == 1,
         "energy": energy,
         "day_info": day_info,
         "continue_info": continue_info,
         "growth": growth,
         "tasks": tasks,
+        "share_task_completed": daily_share_complete(tasks, energy, growth),
     }
     logger.info(
         "只读状态查验完成: {}",

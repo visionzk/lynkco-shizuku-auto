@@ -983,18 +983,20 @@ def request_with_retry(
             return session.request(method, url, headers=headers, timeout=req_timeout, **kwargs)
         except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as exc:
             last_exc = exc
+            # Transport exceptions can include the request URL and its one-time share code.
+            reason = type(exc).__name__ if "shareCode" in (kwargs.get("params") or {}) else redact_text(str(exc))
             if attempt < max_retries:
                 logger.warning(
                     "请求超时/断连，{:.1f}s 后重试（第 {}/{} 次）: {}",
                     retry_delay,
                     attempt + 1,
                     max_retries,
-                    exc,
+                    reason,
                 )
                 if retry_delay > 0:
                     time.sleep(retry_delay)
             else:
-                logger.warning("请求重试 {} 次后仍失败: {}", max_retries, exc)
+                logger.warning("请求重试 {} 次后仍失败: {}", max_retries, reason)
 
     assert last_exc is not None
     raise last_exc

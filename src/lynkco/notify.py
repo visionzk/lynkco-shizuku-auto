@@ -19,6 +19,8 @@ from urllib.parse import quote
 from loguru import logger
 import requests
 
+from .share import SHARE_RULE
+
 from .common import env_value, redact_text, register_secret_value
 
 BARK_DEFAULT_BASE = "https://api.day.app"
@@ -208,6 +210,13 @@ def format_task_progress(name: str, process: str) -> tuple[str, bool]:
     proc = str(process or "").strip()
     if not proc or proc == "?":
         return "未知", False
+    if proc in ("已完成", "去完成", "未完成"):
+        return ("已完成", True) if proc == "已完成" else ("未完成", False)
+    if str(name).strip() in {"分享热爱", "每日分享", "每日分享文章", "每日文章分享"}:
+        counts = re.fullmatch(r"([0-9]{1,3})\s*/\s*([0-9]{1,3})次?", proc)
+        if not counts or int(counts[2]) == 0:
+            return "待核对", False
+        return proc, int(counts[1]) >= int(counts[2])
     if "/" in proc:
         left, right = [part.strip() for part in proc.split("/", 1)]
         done = bool(left and right and left == right and right != "0")
@@ -259,6 +268,8 @@ def _extract_tasks(tasks_resp: dict[str, Any]) -> list[dict[str, str]]:
             else str(rewards)
         )
         raw_proc = task.get("taskProcess")
+        if raw_proc in (None, ""):
+            raw_proc = task.get("statusText") or task.get("buttonText") or task.get("taskStatusName")
         proc_str = "?" if raw_proc in (None, "") else str(raw_proc)
         tasks.append(
             {
@@ -291,9 +302,14 @@ def build_markdown_report(result: dict[str, Any]) -> str:
         lines.append("- 今日已签到，无需重复签到")
     else:
         sign_result = result.get("sign_result") or {}
-        sign_ok = bool(sign_result.get("success"))
-        sign_data = sign_result.get("data") or {}
-        if sign_ok:
+        sign_ok = sign_result.get("success") is not False and (
+            sign_result.get("success") is True or str(sign_result.get("code")).lower() in {"success", "200", "0"}
+        )
+        sign_data = sign_result.get("data") if isinstance(sign_result.get("data"), Mapping) else {}
+        if sign_result.get("code") == "status_unknown":
+            lines.append("### 签到状态待核对")
+            lines.append("- 本次未提交签到")
+        elif sign_ok:
             lines.append("### 签到成功")
             reward_parts: list[str] = []
             reward_energy = sign_data.get("rewardEnergyNumber")
@@ -322,14 +338,22 @@ def build_markdown_report(result: dict[str, Any]) -> str:
     share_result = result.get("share_result")
     if share_result is not None:
         lines.append("\n### 分享任务")
-        if share_result.get("ok"):
+        detail = share_result.get("detail") or {}
+        state = share_result.get("state")
+        if state == "completed":
+            lines.append("- 分享热爱已完成")
+        elif state == "reported":
+            lines.append("- 已上报，浏览及奖励待核对")
+        elif state in {"verification_required", "response_invalid", "unconfirmed", "incomplete", "skipped"}:
+            lines.append(f"- {detail.get('message') or '请在领克 App 核对分享进度'}")
+        elif share_result.get("ok"):
             lines.append("- 状态：**上报成功**")
-            article_title = share_result.get("articleTitle")
-            if article_title:
-                lines.append(f"- 分享文章：{article_title}")
         else:
-            detail = share_result.get("detail") or {}
             lines.append(f"- 状态：**失败**（{detail.get('message', '详情见日志')}）")
+        if share_result.get("articleTitle"):
+            lines.append(f"- 分享文章：{share_result['articleTitle']}")
+        if state and state != "completed":
+            lines.append(f"- {SHARE_RULE}")
 
     point_before = _extract_point(result.get("energy_before") or {})
     point_after = _extract_point(result.get("energy_after") or {})

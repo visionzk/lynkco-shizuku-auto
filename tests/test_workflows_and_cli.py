@@ -203,6 +203,166 @@ class TestOrchestrationAndNotifications(unittest.TestCase):
         self.assertIsNone(result["sign_result"])
         self.assertNotIn("/up/api/v1/user/sign/upgrade", called_paths)
 
+    def test_share_parses_nested_or_string_code_once_without_exposing_the_receipt(self) -> None:
+        for data in ("PRIVATE_SHARING_CODE", {"shareCode": "PRIVATE_SHARING_CODE"}):
+            with self.subTest(data_type=type(data).__name__), mock.patch.dict(os.environ, self.base_env, clear=True):
+                session = mock.MagicMock()
+                code = _mock_json_response({"code": "success", "data": data})
+                report = _mock_json_response({"code": 200, "success": True})
+                session.request.side_effect = [code, report]
+                result = share.LynkCoShareClient("bearerTEST-AT", session=session).do_share(article_id="x")
+                self.assertEqual("reported", result["state"])
+                self.assertTrue(result["ok"])
+                code.json.assert_called_once()
+                report.json.assert_called_once()
+                self.assertEqual({"shareCode": "PRIVATE_SHARING_CODE"}, session.request.call_args.kwargs["params"])
+                self.assertNotIn("PRIVATE_SHARING_CODE", repr(result))
+
+    def test_verification_in_either_step_stops_even_when_legacy_content_id_is_available(self) -> None:
+        good = _mock_json_response({"code": "success", "data": "PRIVATE_SHARING_CODE"})
+        for key, replies in (
+            ("getShareCode", [_mock_json_response({"code": "share.need.validate.check", "data": "DONT_REPORT_ME"})]),
+            ("getShareCode", [_mock_json_response({"code": "200", "data": {"shareCode": "share.need.validate.check"}})]),
+            ("shareReporting", [good, _mock_json_response({"success": False, "data": {"errorCode": "share.need.validate.check"}})]),
+        ):
+            with self.subTest(key=key), mock.patch.dict(os.environ, self.base_env, clear=True):
+                session = mock.MagicMock()
+                session.request.side_effect = replies
+                result = share.LynkCoShareClient("bearerTEST-AT", session=session).do_share(article_id="x", content_id="x")
+                self.assertEqual("verification_required", result["state"])
+                self.assertEqual(key, result["detail"]["stage"])
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["retryable"])
+                self.assertNotIn("DONT_REPORT_ME", str(result))
+                self.assertEqual(len(replies), session.request.call_count)
+
+    def test_http_verification_gate_stops_article_lookup_and_code_requests(self) -> None:
+        for article, stage in (("", "index2"), ("x", "getShareCode")):
+            with self.subTest(stage=stage), mock.patch.dict(os.environ, self.base_env, clear=True):
+                session = mock.MagicMock()
+                response = _mock_json_response({"code": "share.need.validate.check", "message": "sensitive_body"}, 403)
+                session.request.side_effect = requests.HTTPError("restricted", response=response)
+                result = share.LynkCoShareClient("bearerTEST-AT", session=session).do_share(article_id=article)
+                self.assertEqual("verification_required", result["state"])
+                self.assertEqual(stage, result["detail"]["stage"])
+                self.assertEqual(403, result["detail"]["http_status"])
+                self.assertNotIn("sensitive_body", repr(result))
+                self.assertEqual(1, session.request.call_count)
+
+    def test_bom_in_json_does_not_discard_a_valid_share_receipt(self) -> None:
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            session = mock.MagicMock()
+            response = requests.Response()
+            response.status_code = 200
+            response.encoding = "utf-8"
+            response._content = b'\xef\xbb\xbf{"code":200,"data":{"shareCode":"PRIVATE_SHARING_CODE"}}'
+            session.request.side_effect = [response, _mock_json_response({"code": 200})]
+            result = share.LynkCoShareClient("bearerTEST-AT", session=session).do_share(article_id="x")
+            self.assertEqual("reported", result["state"])
+            self.assertNotIn("PRIVATE_SHARING_CODE", repr(result))
+            self.assertEqual(2, session.request.call_count)
+
+    def test_ambiguous_success_and_invalid_response_never_count_as_completed_share(self) -> None:
+        for reply in (
+            {"code": "200", "success": False, "message": "校验失败"},
+            {"code": "500", "message": "今日已达到上限"},
+            {"code": "500", "message": "活动已结束"},
+            {"code": "fail", "message": "已领取签到奖励"},
+        ):
+            with self.subTest(reply=reply), mock.patch.dict(os.environ, self.base_env, clear=True):
+                session = mock.MagicMock()
+                session.request.side_effect = [
+                    _mock_json_response({"code": "success", "data": "SYNTHETIC_SHARE"}),
+                    _mock_json_response(reply),
+                ]
+                result = share.LynkCoShareClient("bearerTEST-AT", session=session).do_share(article_id="x")
+                self.assertFalse(result["ok"])
+                self.assertEqual("failed", result["state"])
+                self.assertEqual(2, session.request.call_count)
+
+    def test_timeout_after_share_does_not_repeat_request_or_log_share_code(self) -> None:
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            session = mock.MagicMock()
+            session.request.side_effect = [
+                _mock_json_response({"code": "success", "data": "PRIVATE_SHARE_CODE"}),
+                requests.ReadTimeout("POST /app/v1/task/shareReporting?shareCode=PRIVATE_SHARE_CODE"),
+            ]
+            lines = []
+            sink = logger.add(lines.append, format="{message}")
+            try:
+                result = share.LynkCoShareClient("bearerTEST-AT", session=session).do_share(article_id="x", content_id="x")
+            finally:
+                logger.remove(sink)
+            self.assertEqual("unconfirmed", result["state"])
+            self.assertFalse(result["retryable"])
+            self.assertNotIn("PRIVATE_SHARE_CODE", str(lines) + str(result))
+            self.assertEqual(2, session.request.call_count)
+
+    def test_only_explicit_named_view_task_is_share_progress(self) -> None:
+        def nested(text):
+            return {"code": "200", "data": {"dailyTaskList": [{"taskName": "分享热爱", "buttonText": text}]}}
+        self.assertIs(True, share.daily_share_complete(nested("已完成")))
+        self.assertIs(False, share.daily_share_complete(nested("去完成")))
+        self.assertIsNone(share.daily_share_complete(nested("去完成"), nested("已完成")))
+        self.assertIsNone(share.daily_share_complete(nested("0")))
+        self.assertIsNone(share.daily_share_complete({**nested("已完成"), "success": False}))
+        self.assertIsNone(share.daily_share_complete({"code": "success", "data": [
+            {"taskName": "签到", "taskProcess": "已完成"}, {"taskName": "评论加精", "taskProcess": "1/1"}
+        ]}))
+        for progress in ("0", "0/0", "/", "x/x"):
+            self.assertEqual(("待核对", False), notify.format_task_progress("分享热爱", progress))
+        self.assertTrue(notify.format_task_progress("分享热爱", "1 / 1次")[1])
+        self.assertTrue(notify.format_task_progress("签到", "已完成")[1])
+
+    def test_sign_and_share_are_not_posted_if_day_status_is_missing_or_invalid(self) -> None:
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            for data in ({}, {"signStatus": True}, {"signStatus": "unknown"}, "invalid"):
+                with self.subTest(data=data):
+                    session = mock.MagicMock()
+                    session.request.side_effect = lambda method, url, **kw: _mock_json_response(
+                        {"code": 200, "data": data if url.endswith("/sign/day/info") else {}}
+                    )
+                    result = daily_tasks.run_daily_tasks("bearerTEST-AT", session=session, energy_delay=0)
+                    self.assertFalse(result["sign_result"]["success"])
+                    self.assertFalse(result["share_result"]["ok"])
+                    self.assertFalse(result["share_result"]["retryable"])
+                    self.assertTrue(all(c.args[0] == "GET" for c in session.request.call_args_list))
+                    self.assertIn("签到状态待核对", notify.build_markdown_report(result))
+
+    def test_sign_receipt_for_energy_only_does_not_promise_co_points(self) -> None:
+        report = notify.build_markdown_report({
+            "sign_result": {"code": "success", "data": {"rewardEnergyNumber": 1}},
+            "share_result": {"ok": False, "state": "verification_required", "detail": {"message": "分享待验证"}},
+            "energy_before": {"data": {"point": 5}}, "energy_after": {"data": {"point": 5}},
+            "growth_before": {"data": {"growth": 1602}}, "growth_after": {"data": {"growth": 1603}},
+        })
+        self.assertIn("签到成功", report)
+        self.assertIn("能量体 +1", report)
+        self.assertIn("当日被浏览", report)
+        self.assertNotIn("Co客积分 +", report)
+        self.assertNotIn("签到失败", report)
+
+    def test_completed_share_in_read_only_check_skips_additional_posts(self) -> None:
+        calls = []
+
+        def fake_request(method, url, **kwargs):
+            calls.append((method, url))
+            if url.endswith("/sign/day/info"):
+                return _mock_json_response({"success": True, "data": {"signStatus": "1"}})
+            if url.endswith("/getTaskList"):
+                return _mock_json_response({"code": 200, "data": [{"taskName": "分享热爱", "taskProcess": "已完成"}]})
+            return _mock_json_response({"code": 200, "data": {"point": 5}})
+
+        with mock.patch.dict(os.environ, self.base_env, clear=True):
+            session = mock.MagicMock()
+            session.request.side_effect = fake_request
+            status = daily_tasks.run_status_only("bearerTEST-AT", session=session)
+            self.assertTrue(status["share_task_completed"])
+            result = daily_tasks.run_daily_tasks("bearerTEST-AT", session=session)
+            self.assertTrue(result["share_result"]["task_completed"])
+            self.assertEqual("completed", result["share_result"]["state"])
+            self.assertFalse(any(method != "GET" or "/task/" in url for method, url in calls))
+
     def test_share_client_falls_back_to_full_three_step(self) -> None:
         def fake_request(method, url, headers=None, timeout=None, **kwargs):
             path = url.replace(common.BASE_URL, "")

@@ -57,6 +57,8 @@ def _make_gateway_session() -> MagicMock:
     """构造完全离线的 Mock 领克网关 + 推送渠道 Session。"""
     lock = threading.Lock()
     state = {"seq": 0}
+    # This successful gateway fixture confirms the view in the task centre after reporting.
+    viewed = threading.local()
     uid_map: dict[str, str] = {}
 
     def fake_get(url: str, params=None, headers=None, timeout=None, **kwargs):
@@ -94,6 +96,7 @@ def _make_gateway_session() -> MagicMock:
         if "/app/energy/myEnergy" in url:
             return _mock_resp({"code": "success", "data": {"point": "320"}})
         if "/up/api/v1/user/sign/day/info" in url:
+            viewed.done = False
             return _mock_resp({"code": "success", "data": {"signStatus": 0}})
         if "/up/api/v1/userReward/getContinueDaysAndSignCard" in url:
             return _mock_resp({"code": "success", "data": {"continueDays": 7, "signCardNumber": 2}})
@@ -106,7 +109,8 @@ def _make_gateway_session() -> MagicMock:
                 {
                     "code": "success",
                     "data": [
-                        {"taskName": "每日签到", "taskProcess": "1/1", "rewardContent": ["+10"]}
+                        {"taskName": "每日签到", "taskProcess": "1/1", "rewardContent": ["+10"]},
+                        {"taskName": "分享热爱", "taskProcess": "已完成" if getattr(viewed, "done", False) else "去完成"},
                     ],
                 }
             )
@@ -159,6 +163,7 @@ def _make_gateway_session() -> MagicMock:
                 }
             )
         if "/app/v1/task/share" in url:
+            viewed.done = True
             return _mock_resp({"code": "success", "success": True, "data": {"ok": True}})
         if "api.day.app" in url:
             return _mock_resp({"code": 200, "message": "success"})
@@ -875,6 +880,62 @@ class TestServerAPI(unittest.TestCase):
             pub = sh_client.get("/api/public/info").json()
             self.assertTrue(pub["allow_custom_time"])
             self.assertFalse(pub["require_invite_code"])
+
+    def test_manual_run_and_saved_log_keep_sign_when_share_returns_empty(self) -> None:
+        # Reproduce an energy-only sign, then an empty share-code response. No real network.
+        cfg, app = self._build_app()
+        with TestClient(app, base_url="https://lynkco.example.com") as client:
+            invite = self._admin_login_and_bootstrap(client, cfg)
+            self._register_sms_user(client, mobile="13200132000", invite_code=invite)
+            headers = self._csrf_headers(client)
+            normal_request = self.gateway_session.request.side_effect
+            sign_calls, share_calls = [], []
+
+            def gateway(method, url, **kwargs):
+                if url.endswith("/sign/day/info"):
+                    return _mock_resp({"code": "success", "data": {"signStatus": int(bool(sign_calls))}})
+                if url.endswith("/sign/upgrade"):
+                    sign_calls.append(method)
+                    return _mock_resp({"success": True, "data": {"rewardEnergyNumber": 1}})
+                if url.endswith("/energy/myEnergy"):
+                    return _mock_resp({"code": "success", "data": {"point": 5}})
+                if url.endswith("/energy/my/growth"):
+                    return _mock_resp({"code": "success", "data": {"growth": 1603 if sign_calls else 1602}})
+                if url.endswith("/getTaskList"):
+                    return _mock_resp({"code": "success", "data": [
+                        {"taskName": "分享热爱", "buttonText": "去完成"}
+                    ]})
+                if "/app/v1/task/" in url:
+                    share_calls.append(url.rsplit("/", 1)[-1])
+                    empty = _mock_resp({})
+                    empty.text = ""
+                    empty.json.side_effect = ValueError("Expecting value: line 1 column 1 (char 0)")
+                    return empty
+                return normal_request(method, url, **kwargs)
+
+            self.gateway_session.request.side_effect = gateway
+            response = client.post("/api/account/run-now", headers=headers)
+            self.assertEqual(200, response.status_code)
+            run = response.json()
+            self.assertTrue(run["sign_ok"])
+            self.assertFalse(run["share_ok"])
+            self.assertEqual("partial_failed", run["outcome_kind"])
+            self.assertEqual((0, 1), (run["point_delta"], run["growth_delta"]))
+            self.assertEqual("getShareCode", run["share_detail"]["stage"])
+            self.assertEqual(200, run["share_detail"]["http_status"])
+            self.assertEqual("empty", run["share_detail"]["response_type"])
+            self.assertNotIn("Expecting value", response.text)
+            logs = client.get("/api/account/logs").json()["logs"]
+            self.assertEqual(1, len(logs))
+            self.assertTrue(logs[0]["sign_ok"])
+            self.assertEqual("5", str(logs[0]["point_after"]))
+            self.assertEqual(run["share_detail"], logs[0]["detail"]["share_detail"])
+            self.assertEqual(1, logs[0]["detail"]["growth_delta"])
+            check = client.post("/api/account/status-check", headers=headers).json()
+            self.assertTrue(check["already_signed"])
+            self.assertIs(False, check["share_task_completed"])
+            self.assertEqual(["POST"], sign_calls)
+            self.assertEqual(["getShareCode"], share_calls)
 
     def test_manual_daily_limit_in_public_mode(self) -> None:
         """补充：public 模式当日最多手动 run-now 5 次，第 6 次 429，跨北京时间自然日重置。"""

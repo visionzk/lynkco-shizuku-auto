@@ -821,6 +821,56 @@
 
   /* ---------- Telemetry & Detailed Step-Trace Console Renderer ---------- */
 
+  function shareProgressLabel(detail, shareOk, summary = "") {
+    if (detail?.enabled === false) return "未开启分享";
+    const states = {
+      completed: "分享热爱已完成",
+      verification_required: "分享待验证",
+      response_invalid: "分享接口响应异常",
+      unconfirmed: "分享待核对",
+      reported: "已上报，浏览待核对",
+      incomplete: "分享热爱未完成",
+      failed: "分享未完成",
+      skipped: "未发起分享",
+    };
+    if (states[detail?.state]) return states[detail.state];
+    if (/share\.need\.validate\.check/i.test(summary)) return "分享待验证";
+    if (/分享.*Expecting value/i.test(summary)) return "分享接口响应异常";
+    return shareOk ? "已上报分享" : "分享未确认";
+  }
+
+  function metricValue(value, fallback = "?") {
+    return value === null || value === undefined || value === "" ? fallback : String(value);
+  }
+
+  function logBalanceChanges(item) {
+    const points = `${metricValue(item.point_before)} → ${metricValue(item.point_after)}`;
+    const before = metricValue(item.detail?.growth_before_value);
+    const after = metricValue(item.detail?.growth_value);
+    return before === "?" && after === "?" ? `Co 积分 ${points}`
+      : `Co 积分 ${points} · 能量体 ${before} → ${after}`;
+  }
+
+  function dailyRunLabel(status, signed, detail, summary) {
+    if (status === "partial_failed" && signed && detail?.enabled !== false) {
+      return "已签到 · " + shareProgressLabel(detail, false, summary);
+    }
+    return formatRunStatusLabel(status);
+  }
+
+  function dailyShareMessage(detail, summary = "") {
+    const message = detail?.message || summary;
+    if (/share\.need\.validate\.check/i.test(message)) {
+      return "领克要求验证，请在领克 App 按提示操作。";
+    }
+    if (/Expecting value: line 1 column 1/i.test(message)) {
+      return "分享接口未返回可识别的数据，旧版未记录具体步骤。";
+    }
+    return message || "暂无分享记录";
+  }
+
+  const shareRule = "“分享热爱”需车主当日首次分享内容且当日被浏览，奖励以领克 App 为准。";
+
   function formatRunStatusLabel(status) {
     const map = {
       success: "执行成功",
@@ -874,6 +924,13 @@
 
   function formatTaskProgressClient(name, rawProc) {
     const proc = String(rawProc ?? "").trim();
+    if (proc === "已完成") return { label: proc, done: true };
+    if (proc === "去完成" || proc === "未完成") return { label: "未完成", done: false };
+    if (["分享热爱", "每日分享", "每日分享文章", "每日文章分享"].includes(name)) {
+      const progress = /^(\d{1,3})\s*\/\s*(\d{1,3})次?$/.exec(proc);
+      if (!progress || Number(progress[2]) === 0) return { label: "待核对", done: false };
+      return { label: proc, done: Number(progress[1]) >= Number(progress[2]) };
+    }
     if (!proc || proc === "?") return { label: "未知", done: false };
     if (proc.includes("/")) {
       const parts = proc.split("/");
@@ -5524,7 +5581,7 @@
         ? payload.outcome_kind === "already_done"
           ? "✓ 今日已签"
           : "✓ 执行成功"
-        : `⚠ ${payload.outcome_kind || "异常"}`;
+        : `⚠ ${dailyRunLabel(payload.outcome_kind, payload.sign_ok, payload.share_detail, payload.summary)}`;
       statusPill.classList.add(ok ? "pill-success" : "pill-warning");
     } else if (isCoupon) {
       if (isCouponClaim) {
@@ -5686,24 +5743,22 @@
           ? ` (${payload.growth_delta >= 0 ? "+" : ""}${payload.growth_delta})`
           : "";
       const energyValText = hasEnergyBefore
-        ? `${payload.growth_before_value} → ${payload.growth_value || "?"}${energyDeltaStr}`
-        : payload.growth_value || "--";
+        ? `${payload.growth_before_value} → ${metricValue(payload.growth_value)}${energyDeltaStr}`
+        : metricValue(payload.growth_value, "--");
       paramsGrid.append(
         createParamCell("业务日期", payload.biz_date),
-        createParamCell("Co客积分变化", `${payload.point_before || "?"} → ${payload.point_after || "?"} (${deltaStr})`),
+        createParamCell("Co客积分变化", `${metricValue(payload.point_before)} → ${metricValue(payload.point_after)} (${deltaStr})`),
         createParamCell("能量体变化", energyValText),
         createParamCell("能量体等级", payload.growth_level || "--"),
         createParamCell("连续签到", payload.continue_days !== null && payload.continue_days !== undefined ? `${payload.continue_days} 天` : "--"),
         createParamCell("可用补签卡", payload.sign_card_number !== null && payload.sign_card_number !== undefined ? `${payload.sign_card_number} 张` : "--"),
         createParamCell("签到结果", payload.sign_detail?.message || (payload.sign_ok ? "成功" : "失败")),
-        createParamCell(
-          "分享任务",
-          payload.share_detail?.enabled
-            ? payload.share_detail.article_title
-              ? `${payload.share_ok ? "✓" : "✗"} ${payload.share_detail.article_title}`
-              : payload.share_detail.message
-            : "未开启分享"
-        ),
+        createParamCell("分享任务", shareProgressLabel(payload.share_detail, payload.share_ok, payload.summary)),
+        ...(payload.share_detail?.enabled ? [
+          createParamCell("分享回执", dailyShareMessage(payload.share_detail)),
+          ...(payload.share_detail.article_title ? [createParamCell("分享文章", payload.share_detail.article_title)] : []),
+          ...(!payload.share_ok ? [createParamCell("奖励条件", shareRule)] : []),
+        ] : []),
         createParamCell("复查等待延迟", `${payload.energy_delay_sec ?? 0} 秒`),
         createParamCell("Token 来源", formatTokenSourceLabel(tok.source)),
         createParamCell("Token 剩余寿命", formatDurationHuman(tok.token_expires_in_sec)),
@@ -5723,9 +5778,12 @@
     } else {
       paramsGrid.append(
         createParamCell("业务日期", payload.biz_date),
-        createParamCell("今日签到态", payload.already_signed ? "✓ 已完成签到" : "○ 尚未签到"),
-        createParamCell("当前 Co客积分", payload.point || "--"),
-        createParamCell("当前能量体", payload.growth_value || "--"),
+        createParamCell("今日签到态", payload.already_signed ? "✓ 已完成签到" :
+          String(payload.day_info?.sign_status) === "0" ? "○ 尚未签到" : "签到状态待核对"),
+        createParamCell("分享热爱", payload.share_task_completed === true ? "✓ 已完成" :
+          payload.share_task_completed === false ? "○ 尚未完成" : "本次未查到分享进度，请在领克 App 核对"),
+        createParamCell("当前 Co客积分", metricValue(payload.point, "--")),
+        createParamCell("当前能量体", metricValue(payload.growth_value, "--")),
         createParamCell("能量体等级", payload.growth_level || "--"),
         createParamCell("连续签到天数", payload.continue_days !== null && payload.continue_days !== undefined ? `${payload.continue_days} 天` : "--"),
         createParamCell("可用补签卡", payload.sign_card_number !== null && payload.sign_card_number !== undefined ? `${payload.sign_card_number} 张` : "--"),
@@ -6125,7 +6183,14 @@
     meta.append(
       createParamCell("业务日期", logItem.biz_date),
       createParamCell("触发来源", formatTriggerSourceLabel(logItem.trigger_source)),
-      createParamCell("执行状态", formatRunStatusLabel(logItem.status)),
+      createParamCell("执行状态", dailyRunLabel(logItem.status, logItem.sign_ok, d.share_detail, logItem.summary)),
+      ...(d.growth_before_value != null && d.growth_value != null ? [
+        createParamCell("能量体变化", `${d.growth_before_value} → ${d.growth_value}`),
+      ] : []),
+      ...(d.share_detail?.enabled ? [
+        createParamCell("分享回执", dailyShareMessage(d.share_detail, logItem.summary)),
+        ...(!logItem.share_ok ? [createParamCell("奖励条件", shareRule)] : []),
+      ] : []),
       createParamCell("Co客积分变化", `${logItem.point_before || "?"} → ${logItem.point_after || "?"}`),
       createParamCell("执行耗时", d.duration_ms !== undefined ? `${d.duration_ms} ms` : "--"),
       createParamCell("Token 来源", formatTokenSourceLabel(d.token_status?.source))
@@ -6198,11 +6263,13 @@
       const isCouponRow = String(item.status || "").startsWith("coupon_") || String(item.trigger_source || "").startsWith("coupon_");
       const cells = [
         ["来源", formatTriggerSourceLabel(item.trigger_source)],
-        ["结果", formatRunStatusLabel(item.status)],
-        ["签到/分享", isCouponRow ? "-- / --" : `${item.sign_ok ? "签✓" : "签✗"} / ${item.share_ok ? "享✓" : "享-"}`],
-        ["Co客积分变化", `${item.point_before || "?"} → ${item.point_after || "?"}`],
+        ["结果", dailyRunLabel(item.status, item.sign_ok, item.detail?.share_detail, item.summary)],
+        ["签到/分享", isCouponRow ? "-- / --" : `${item.sign_ok ? "已签到" : "未确认签到"} / ${shareProgressLabel(item.detail?.share_detail, item.share_ok, item.summary)}`],
+        ["积分与能量体", isCouponRow ? "--" : logBalanceChanges(item)],
         ["连签", item.continue_days !== null && item.continue_days !== undefined ? `${item.continue_days} 天` : "--"],
-        ["摘要", item.summary || ""],
+        ["摘要", !isCouponRow && item.sign_ok && /分享.*(?:Expecting value|share\.need\.validate\.check)/i.test(item.summary || "")
+          ? "已签到。" + dailyShareMessage(item.detail?.share_detail, item.summary)
+          : item.summary || ""],
         ["执行时间", (item.created_at || "--").replace("T", " ").slice(0, 19)],
       ];
       for (const [label, val] of cells) {

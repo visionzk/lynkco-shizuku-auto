@@ -213,9 +213,12 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
         on_notify_get=None,
         on_notify_post=None,
         energy_points=(100, 120),
+        share_progress: str | None = "已完成",
+        growth_values=(880, 880),
     ) -> MagicMock:
         lock = threading.Lock()
         energy_calls = {"n": 0}
+        daily = threading.local()
 
         def fake_get(url: str, params=None, headers=None, timeout=None, **kwargs):
             if "api.day.app" in url:
@@ -254,6 +257,7 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
                     energy_calls["n"] += 1
                 return _mock_response({"code": "success", "data": {"point": energy_points[idx]}})
             if path == sign.EP_SIGN_DAY_INFO:
+                daily.reported = False
                 if on_sign_day:
                     return on_sign_day(method, path, headers=headers, **kwargs)
                 return _mock_response({"success": True, "data": {"signStatus": 0}})
@@ -266,11 +270,15 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
                     {"code": "success", "data": {"continueDays": 9, "signCardNumber": 1}}
                 )
             if path == sign.EP_MY_GROWTH:
+                value = growth_values[1 if getattr(daily, "reported", False) else 0]
                 return _mock_response(
-                    {"code": "success", "data": {"accountLevelVo": {"name": "三级", "growth": 880}}}
+                    {"code": "success", "data": {"accountLevelVo": {"name": "三级", "growth": value}}}
                 )
             if path == sign.EP_TASK_LIST:
-                return _mock_response({"code": "success", "data": []})
+                rows = []
+                if getattr(daily, "reported", False) and share_progress is not None:
+                    rows.append({"taskName": "分享热爱", "taskProcess": share_progress})
+                return _mock_response({"code": "success", "data": rows})
             if path == share.EP_EXPLORE_SQUARE_INDEX:
                 return _mock_response(
                     {
@@ -283,9 +291,16 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
                     return on_share(method, path, headers=headers, **kwargs)
                 return _mock_response({"code": "success", "data": "SC_MOCK_001"})
             if path == share.EP_SHARE_REPORTING_SIMPLE:
-                if on_share:
-                    return on_share(method, path, headers=headers, **kwargs)
-                return _mock_response({"code": "success", "message": "ok"})
+                resp = (on_share(method, path, headers=headers, **kwargs) if on_share
+                        else _mock_response({"code": "success", "message": "ok"}))
+                # Model the task centre independently. A rejected or malformed receipt must not
+                # manufacture a completed task in otherwise unrelated scheduler success tests.
+                try:
+                    reported = json.loads(resp.text)
+                    daily.reported = reported.get("code") in {"success", "200"} and reported.get("success") is not False
+                except (ValueError, AttributeError):
+                    daily.reported = False
+                return resp
             raise AssertionError(f"Unexpected request {method} {url}")
 
         sess = MagicMock()
@@ -293,6 +308,105 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
         sess.post.side_effect = fake_post
         sess.request.side_effect = fake_request
         return sess
+
+    def test_share_empty_and_html_are_identified_without_logging_a_response_body(self) -> None:
+        from server.services.task_executor import TaskExecutor
+
+        cfg, db, crypto, secrets_svc, _ = self._bootstrap()
+        for stage, text, expected in (
+            ("getShareCode", "", "空响应"),
+            ("shareReporting", "<html>private_response_fixture</html>", "HTML"),
+        ):
+            with self.subTest(stage=stage):
+                aid = self._insert_account(db, crypto)
+                calls = []
+
+                def fake_share(method, path, headers=None, **kwargs):
+                    calls.append(path)
+                    if not path.endswith(stage):
+                        return _mock_response({"code": "success", "data": "PRIVATE_CODE_ABC"})
+                    resp = _mock_response({})
+                    resp.json.side_effect = ValueError("Expecting value: line 1 column 1 (char 0)")
+                    resp.text = text
+                    resp.headers = {"Content-Type": "text/html"}
+                    return resp
+
+                sess = self._make_standard_session(on_share=fake_share, energy_points=(5, 5))
+                executor = TaskExecutor(cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess)
+                result = asyncio.run(executor.execute_account(aid, trigger_source="manual", force=True))
+                self.assertTrue(result.sign_ok)
+                self.assertFalse(result.share_ok)
+                self.assertIn(stage, result.summary)
+                self.assertIn("HTTP 200", result.summary)
+                self.assertIn(expected, result.summary)
+                self.assertEqual(stage, result.share_detail["stage"])
+                self.assertEqual(200, result.share_detail["http_status"])
+                self.assertEqual(1, calls.count(share.EP_GET_SHARE_CODE))
+                self.assertEqual(int(stage == "shareReporting"), calls.count(share.EP_SHARE_REPORTING_SIMPLE))
+                with db.connect() as conn:
+                    row = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
+                    entry = conn.execute("SELECT * FROM run_logs WHERE account_id = ?", (aid,)).fetchone()
+                self.assertEqual("active", row["status"])
+                self.assertIsNone(row["last_success_date"])
+                self.assertIsNone(row["retry_after_ts"])
+                self.assertEqual(result.biz_date, row["retry_date"])
+                for value in ("Expecting value", "private_response_fixture", "PRIVATE_CODE_ABC"):
+                    self.assertNotIn(value, repr(result))
+                    self.assertNotIn(value, str(dict(entry)))
+
+    def test_share_verification_is_an_action_not_a_scheduled_retry_or_token_expiration(self) -> None:
+        from server.services.task_executor import TaskExecutor
+
+        cfg, db, crypto, secrets_svc, _ = self._bootstrap()
+        aid = self._insert_account(db, crypto)
+        calls = []
+
+        def on_share(method, path, headers=None, **kwargs):
+            calls.append(path)
+            return _mock_response({"code": "share.need.validate.check", "data": {"shareCode": "private_gate_value"}})
+
+        sess = self._make_standard_session(on_share=on_share, energy_points=(5, 5))
+        executor = TaskExecutor(cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess)
+        result = asyncio.run(executor.execute_account(aid, trigger_source="scheduled"))
+        self.assertEqual([share.EP_GET_SHARE_CODE], calls)
+        self.assertTrue(result.sign_ok)
+        self.assertFalse(result.share_ok)
+        self.assertEqual("verification_required", result.share_detail["state"])
+        self.assertIn("签到成功", result.summary)
+        self.assertIn("验证", result.summary)
+        self.assertIn("当日被浏览", result.report_markdown)
+        self.assertNotIn("private_gate_value", repr(result))
+        with db.connect() as conn:
+            row = conn.execute("SELECT status, retry_after_ts, retry_date FROM accounts WHERE id = ?", (aid,)).fetchone()
+        self.assertEqual("active", row["status"])
+        self.assertIsNone(row["retry_after_ts"])
+        self.assertEqual(result.biz_date, row["retry_date"])
+
+    def test_report_is_not_a_view_and_signin_energy_is_preserved_on_partial_outcome(self) -> None:
+        from server.services.task_executor import TaskExecutor
+
+        cfg, db, crypto, secrets_svc, _ = self._bootstrap()
+        for progress, state in ((None, "reported"), ("去完成", "incomplete"), ("已完成", "completed")):
+            with self.subTest(progress=progress):
+                aid = self._insert_account(db, crypto)
+                sess = self._make_standard_session(
+                    energy_points=(5, 5), growth_values=(1602, 1603), share_progress=progress
+                )
+                executor = TaskExecutor(cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess)
+                result = asyncio.run(executor.execute_account(aid, trigger_source="scheduled"))
+                self.assertTrue(result.sign_ok)
+                self.assertEqual(progress == "已完成", result.share_ok)
+                self.assertEqual(state, result.share_detail["state"])
+                self.assertEqual(0, result.point_delta)
+                self.assertEqual(1, result.growth_delta)
+                with db.connect() as conn:
+                    account = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
+                    log_row = conn.execute("SELECT * FROM run_logs WHERE account_id = ?", (aid,)).fetchone()
+                self.assertEqual(result.biz_date if progress == "已完成" else None, account["last_success_date"])
+                self.assertIsNone(account["retry_after_ts"])
+                detail = json.loads(log_row["detail_json"])
+                self.assertEqual(1, detail["growth_delta"])
+                self.assertEqual(state, detail["share_detail"]["state"])
 
     def test_execute_account_refreshes_token_atomically_and_records_success(self) -> None:
         from server.services.task_executor import TaskExecutor

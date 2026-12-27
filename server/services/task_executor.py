@@ -4,7 +4,7 @@
 - 内存按 `(event_loop, account_id)` 维护互斥 `asyncio.Lock`，杜绝定时/手动并发双刷 `refreshToken`；
 - `refresh_token` 续期成功后立即在 `BEGIN IMMEDIATE` 事务中原子回写加密凭据（AAD: `accounts:<id>:<col>`）；
 - 严格区分上游网关/网络异常（`gateway_error`）与单用户 HTTP 200 业务鉴权失效（`per_user_auth_invalid`，且对缓存 token 补试 1 次强刷）；
-- 仅当签到与已启用的分享全部成功时才落 `last_success_date = biz_date`；部分失败或网关异常按东八区日期安排单次 30 分钟重试，重试耗尽后推送脱敏报告；
+- 签到与已启用的分享均确认后记录当天成功。暂时性错误最多重试一次，人工验证和不明回执只提示核对。
 - `run_logs` 每账号滚动保留最近 30 条，所有摘要、`auth_invalid_reason` 与通知文本全量经 `redact_text` 脱敏；
 - 所有同步 `requests` 调用经 `asyncio.to_thread(...)` 执行，不阻塞事件循环。
 """
@@ -55,7 +55,7 @@ from src.lynkco.coupon import (
     LynkCoAftersaleCouponClient,
     scan_and_claim_aftersale_coupons,
 )
-from src.lynkco.daily_tasks import run_daily_tasks, run_status_only
+from src.lynkco.daily_tasks import day_sign_status, run_daily_tasks, run_status_only
 from src.lynkco.vehicle import (
     REMOTE_CONTROL_ACTIONS,
     execute_gric_remote_control,
@@ -405,6 +405,9 @@ def _serialize_detail_json(detail: Mapping[str, Any] | None, extra_secrets: tupl
             "mode": redacted.get("mode"),
             "duration_ms": redacted.get("duration_ms"),
             "point_delta": redacted.get("point_delta"),
+            "growth_before_value": redacted.get("growth_before_value"),
+            "growth_value": redacted.get("growth_value"),
+            "growth_delta": redacted.get("growth_delta"),
             "token_status": redacted.get("token_status"),
             "sign_detail": redacted.get("sign_detail"),
             "share_detail": redacted.get("share_detail"),
@@ -1480,8 +1483,7 @@ class TaskExecutor:
             sign_card_number = _safe_int(continue_data.get("signCardNumber"))
             tasks = _redact_obj(_extract_tasks(safe_status.get("tasks") or {}), extra_secrets)
             already_signed = bool(safe_status.get("already_signed"))
-            day_data = day_obj.get("data") if isinstance(day_obj, Mapping) else {}
-            sign_status_raw = (day_data or {}).get("signStatus")
+            sign_status_raw = day_sign_status(day_obj)
 
             completed_tasks = sum(
                 1
@@ -1502,7 +1504,8 @@ class TaskExecutor:
                 "查询今日签到状态",
                 _is_response_ok(day_obj) if isinstance(day_obj, Mapping) else False,
                 duration_ms=max(1, fetch_ms // 4),
-                summary="今日已完成签到" if already_signed else "今日尚未签到",
+                summary=("今日已完成签到" if already_signed else
+                         "今日尚未签到" if sign_status_raw == 0 else "签到状态待核对"),
                 params={
                     "biz_date": biz_date,
                     "already_signed": already_signed,
@@ -1548,6 +1551,7 @@ class TaskExecutor:
                 "checked_at": self._now_dt().isoformat(),
                 "duration_ms": total_ms,
                 "already_signed": already_signed,
+                "share_task_completed": safe_status.get("share_task_completed"),
                 "point": point,
                 "growth_level": growth_level,
                 "growth_value": growth_value,
@@ -1794,8 +1798,11 @@ class TaskExecutor:
                 tasks_before: list[dict[str, Any]] | None = None,
                 tasks_after: list[dict[str, Any]] | None = None,
                 already_signed_flag: bool = False,
+                retry_allowed: bool = True,
+                growth_before: str = "?",
             ) -> ExecutionOutcome:
-                if retries_exhausted:
+                final_attempt = retries_exhausted or not retry_allowed
+                if final_attempt:
                     new_retry_after = None
                     new_retry_date = biz_date
                 else:
@@ -1812,6 +1819,11 @@ class TaskExecutor:
                     "duration_ms": total_ms,
                     "already_signed": already_signed_flag,
                     "point_delta": pt_delta,
+                    "growth_before_value": growth_before,
+                    "growth_value": growth_value,
+                    "growth_delta": _compute_point_delta(growth_before, growth_value),
+                    "growth_level": growth_level,
+                    "retry_scheduled": not final_attempt,
                     "sign_card_number": sign_card_number,
                     "energy_delay_sec": int(energy_delay),
                     "token_status": tok_status,
@@ -1871,7 +1883,7 @@ class TaskExecutor:
                         detail_json=detail_str,
                     )
 
-                if retries_exhausted:
+                if final_attempt:
                     notify_res: dict[str, Any] | None = await self._send_account_notify(
                         report_title,
                         report_body,
@@ -1898,6 +1910,8 @@ class TaskExecutor:
                     duration_ms=total_ms,
                     already_signed=already_signed_flag,
                     point_delta=pt_delta,
+                    growth_before_value=growth_before,
+                    growth_delta=_compute_point_delta(growth_before, growth_value),
                     sign_card_number=sign_card_number,
                     token_status=tok_status,
                     sign_detail=sign_detail,
@@ -2134,7 +2148,7 @@ class TaskExecutor:
             sign_res = safe_result.get("sign_result")
             if already_signed:
                 sign_ok = True
-            elif isinstance(sign_res, Mapping) and _is_response_ok(sign_res):
+            elif isinstance(sign_res, Mapping) and sign_res.get("success") is not False and _is_response_ok(sign_res):
                 sign_ok = True
             elif isinstance(sign_res, Mapping) and "已签" in str(sign_res.get("message") or ""):
                 sign_ok = True
@@ -2142,11 +2156,15 @@ class TaskExecutor:
                 sign_ok = False
 
             share_res = safe_result.get("share_result")
+            share_state = str(share_res.get("state") or "") if isinstance(share_res, Mapping) else ""
+            share_retry = bool(isinstance(share_res, Mapping) and share_res.get("retryable", True))
             share_ok: bool | None
             if not do_share_enabled:
                 share_ok = None
             else:
-                share_ok = bool(isinstance(share_res, Mapping) and share_res.get("ok"))
+                # The reporting endpoint acknowledges a request, not a viewed share or a reward.
+                share_ok = bool(isinstance(share_res, Mapping) and share_res.get("ok") and
+                                share_state in ("", "completed"))
 
             point_before = redact_text(
                 _extract_point(safe_result.get("energy_before") or {}),
@@ -2166,7 +2184,7 @@ class TaskExecutor:
             growth_before_level = redact_text(growth_before_level, extra_secrets=extra_secrets)
             growth_before_value = redact_text(growth_before_value, extra_secrets=extra_secrets)
             growth_level, growth_value = _extract_growth(
-                safe_result.get("growth_after") or safe_result.get("growth_before") or {}
+                safe_result.get("growth_after") or {}
             )
             growth_level = redact_text(growth_level, extra_secrets=extra_secrets)
             growth_value = redact_text(growth_value, extra_secrets=extra_secrets)
@@ -2188,6 +2206,7 @@ class TaskExecutor:
                     sign_reward_points = s_data.get("rewardPointNumber")
                     sign_reward_card = s_data.get("rewardSignCardNumber")
 
+            sign_pending = sign_code == "status_unknown"
             sign_detail = {
                 "already_signed": already_signed,
                 "ok": sign_ok,
@@ -2222,18 +2241,24 @@ class TaskExecutor:
             share_detail = {
                 "enabled": do_share_enabled,
                 "ok": share_ok,
+                "state": share_state or ("disabled" if not do_share_enabled else "unknown"),
                 "article_id": share_article_id,
                 "article_title": share_article_title,
                 "content_type": share_content_type,
                 "message": "未开启自动分享任务" if not do_share_enabled else share_msg,
             }
+            if isinstance(share_res, Mapping) and isinstance(share_res.get("detail"), Mapping):
+                for key in ("stage", "http_status", "response_type"):
+                    value = share_res["detail"].get(key)
+                    if isinstance(value, (str, int)):
+                        share_detail[key] = value
 
             _record_exec_step(
                 "PRECHECK",
                 "执行前状态探测",
                 True,
                 duration_ms=max(1, run_ms // 5),
-                summary=f"签到前 Co客积分 {point_before}，能量体 {growth_before_value}（{growth_before_level}），今日状态：{'已签到' if already_signed else '未签到'}",
+                summary=f"签到前 Co客积分 {point_before}，能量体 {growth_before_value}（{growth_before_level}），今日状态：{'已签到' if already_signed else '待核对' if sign_pending else '未签到'}",
                 params={
                     "biz_date": biz_date,
                     "co_points_before": point_before,
@@ -2440,21 +2465,15 @@ class TaskExecutor:
                 )
 
             # 部分失败（如签到成功但分享失败，或非鉴权类业务失败）
-            sign_label = "签到成功" if sign_ok else "签到失败"
+            sign_label = "今日已签到" if already_signed else "签到成功" if sign_ok else "签到状态待核对" if sign_pending else "签到失败"
             if share_ok is None:
                 share_label = "未启用分享"
             elif share_ok:
-                share_label = "分享成功"
+                share_label = "分享热爱已完成"
             else:
-                detail_msg = ""
-                if isinstance(share_res, Mapping):
-                    detail = share_res.get("detail")
-                    if isinstance(detail, Mapping):
-                        detail_msg = str(detail.get("message") or "").strip()
-                share_label = f"分享失败({detail_msg})" if detail_msg else "分享失败"
-
+                share_label = share_msg or "分享未完成"
             summary = redact_text(
-                f"部分失败: {sign_label}，{share_label}",
+                f"{sign_label}，{share_label}。能量体 {growth_before_value} → {growth_value}，Co积分 {point_before} → {point_after}",
                 extra_secrets=extra_secrets,
             )[:300]
             return await _handle_retryable_failure(
@@ -2468,7 +2487,11 @@ class TaskExecutor:
                 growth_level=growth_level,
                 growth_value=growth_value,
                 safe_summary=summary,
-                report_title="轻云签 · 每日任务（部分失败）",
+                report_title=(f"轻云签 · {sign_label} · 分享待验证" if share_state == "verification_required"
+                              else f"轻云签 · {sign_label} · 分享待核对" if do_share_enabled and not share_ok
+                              else "轻云签 · 每日任务（部分失败）"),
+                retry_allowed=not sign_pending and (not do_share_enabled or share_retry),
+                growth_before=growth_before_value,
                 report_body=markdown_body,
                 sign_detail=sign_detail,
                 share_detail=share_detail,
