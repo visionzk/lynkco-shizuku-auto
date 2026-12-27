@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 11,
-  "versionName": "2.0.1",
+  "versionCode": 12,
+  "versionName": "2.0.2",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-27T11:38:10Z",
-  "releaseNotes": "feat(v2.0.1): sync Mist Studio 2.1 UI to Windows/Web & bump unified release to 2.0.1",
-  "apkFile": "lynkco-shizuku-auto-v2.0.1-arm64.apk",
-  "sha256": "855a773eead70e14c8da71f542dfb45036bd5fbfbfdb9d470ebf5faa36e0a02d",
-  "bytes": 20002218,
+  "publishedAtIso": "2026-12-27T16:44:17Z",
+  "releaseNotes": "Android 2.0.2｜改进预约出行、充电反馈和车控手势\n\n• 修复直连模式下预约出行未按时触发的问题。保存计划时若已进入提前开启时段，会立即尝试执行。请允许本机使用“闹钟和提醒”。\n• 改进预约充电的时间与开关回读，以及健康充电的状态确认和失败提示。\n• 调整风险确认弹窗，支持车控左右切换、下拉刷新、车辆改名和主副驾座椅加热通风长按开关。\n• 服务页新增领克账号登录入口，改进行程与车机页面刷新及 GPS 轨迹地图显示。\n\n车型与车端支持可能不同，首次使用定时功能请留意执行记录和车辆实际状态。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.2-arm64.apk",
+  "sha256": "e0bebd6b38063a9c369e43e2b6565df531341281985a3746ebb4f25bded801f2",
+  "bytes": 20133418,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.1/lynkco-shizuku-auto-v2.0.1-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.2/lynkco-shizuku-auto-v2.0.2-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.1/lynkco-shizuku-auto-v2.0.1-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.2/lynkco-shizuku-auto-v2.0.2-arm64.apk"
     }
   ]
 }
