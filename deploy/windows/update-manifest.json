@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.16",
-  "tag": "win-v1.1.16",
-  "publishedAtIso": "2026-12-26T00:24:39Z",
-  "releaseNotes": "fix(v1.1.16): trigger departure preconditioning ahead of departure with immediate window start, dual-insurance cloud backup, and 1000B081 busy retry",
-  "artifactFile": "CloudCheck-win-v1.1.16-win64.exe",
-  "sha256": "8fcf23d3068b73d9f4bc896365c83c93ee526999d35fadd34783addb8c671102",
-  "bytes": 32634102,
+  "version": "2.0.0",
+  "tag": "win-v2.0.0",
+  "publishedAtIso": "2026-12-27T07:31:41Z",
+  "releaseNotes": "feat(v2.0.0): release CloudCheck 2.0 unified suite (Server, Windows, Android) with full connected-car docs",
+  "artifactFile": "CloudCheck-win-v2.0.0-win64.exe",
+  "sha256": "3955a38f627cff762aee2e2c21cf690b1e4dcf94f4029e6164cf284f1fc79e4e",
+  "bytes": 33442484,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.16/CloudCheck-win-v1.1.16-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v2.0.0/CloudCheck-win-v2.0.0-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.16/CloudCheck-win-v1.1.16-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.0/CloudCheck-win-v2.0.0-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.16-win64.exe"
+  "exeFile": "CloudCheck-win-v2.0.0-win64.exe"
 }
