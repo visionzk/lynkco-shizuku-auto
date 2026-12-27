@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "2.0.0",
-  "tag": "win-v2.0.0",
-  "publishedAtIso": "2026-12-27T07:31:41Z",
-  "releaseNotes": "feat(v2.0.0): release CloudCheck 2.0 unified suite (Server, Windows, Android) with full connected-car docs",
-  "artifactFile": "CloudCheck-win-v2.0.0-win64.exe",
-  "sha256": "3955a38f627cff762aee2e2c21cf690b1e4dcf94f4029e6164cf284f1fc79e4e",
-  "bytes": 33442484,
+  "version": "2.0.1",
+  "tag": "win-v2.0.1",
+  "publishedAtIso": "2026-12-27T11:35:11Z",
+  "releaseNotes": "feat(v2.0.1): sync Mist Studio 2.1 UI to Windows/Web & bump unified release to 2.0.1",
+  "artifactFile": "CloudCheck-win-v2.0.1-win64.exe",
+  "sha256": "fb43e2175a4dffa857d6d333e7e9a2402c6017dff962cc48b7ca6b9e5a2929bc",
+  "bytes": 33487334,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v2.0.0/CloudCheck-win-v2.0.0-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v2.0.1/CloudCheck-win-v2.0.1-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.0/CloudCheck-win-v2.0.0-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.1/CloudCheck-win-v2.0.1-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v2.0.0-win64.exe"
+  "exeFile": "CloudCheck-win-v2.0.1-win64.exe"
 }
