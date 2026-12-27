@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.0",
-    [string]$TagName = "win-v2.0.0",
+    [string]$Version = "2.0.1",
+    [string]$TagName = "win-v2.0.1",
     [string]$VenvPath = ".venv-winbuild",
     [string]$PipIndexUrl = "",
     [switch]$SkipSmokeTest,
@@ -91,6 +91,7 @@ try {
         "--hidden-import", "uvicorn.lifespan.on",
         "--hidden-import", "pystray._win32",
         "--hidden-import", "server.qr_svg",
+        "--hidden-import", "server.rate_limit",
         "--hidden-import", "server.services.mobile_link",
         "--hidden-import", "server.services.mobile_pair",
         "--hidden-import", "server.services.webauthn_service",
@@ -159,6 +160,11 @@ def get(path):
         return e.code, e.headers.get('Content-Type', ''), e.read().decode('utf-8', 'replace')
 st, ct, body = get('/')
 assert st == 200 and '轻云签' in body, f'/ check failed: {st}'
+assert 'rc-cabin-vector-stage' in body and 'chg-battery-vector-stage' in body, '/ missing Mist Studio 2.1 stages'
+st, ct, body = get('/static/styles.css')
+assert st == 200, f'styles.css check failed: {st}'
+st, ct, body = get('/static/app.js')
+assert st == 200, f'app.js check failed: {st}'
 st, ct, body = get('/admin')
 assert st == 200 and '轻云签' in body, f'/admin check failed: {st}'
 st, ct, body = get('/static/favicon.svg')

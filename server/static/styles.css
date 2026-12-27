@@ -110,6 +110,26 @@
   --scrollbar-track-light: #e8eaee;
   --scrollbar-track-dark: #1c1f24;
 
+  /* Mist Studio 2.1 tokens (remote control, wireframe stages & glass surfaces) */
+  --mist-glass-light: rgba(255, 255, 255, 0.56);
+  --mist-glass-dark: rgba(37, 41, 49, 0.58);
+  --mist-glass-strong-light: rgba(255, 255, 255, 0.76);
+  --mist-glass-strong-dark: rgba(45, 50, 59, 0.78);
+  --mist-car-fill-light: rgba(255, 255, 255, 0.36);
+  --mist-car-fill-dark: rgba(255, 255, 255, 0.04);
+  --mist-car-glass-light: rgba(15, 23, 42, 0.05);
+  --mist-car-glass-dark: rgba(226, 232, 240, 0.06);
+  --mist-warm-light: #c97a16;
+  --mist-warm-dark: #e6b450;
+  --mist-warm-soft-light: rgba(201, 122, 22, 0.11);
+  --mist-warm-soft-dark: rgba(230, 180, 80, 0.15);
+  --mist-amber-flash-light: #f59e0b;
+  --mist-amber-flash-dark: #ffb020;
+  --mist-track-light: rgba(15, 23, 42, 0.10);
+  --mist-track-dark: rgba(226, 232, 240, 0.14);
+  --mist-knob-light: #ffffff;
+  --mist-knob-dark: #f4f5f7;
+
   /* Active light-first tokens */
   --bg: var(--bg-light);
   --bg-hi: var(--bg-light-hi);
@@ -148,6 +168,15 @@
   --shadow-card: var(--shadow-card-light);
   --scrollbar-thumb: var(--scrollbar-thumb-light);
   --scrollbar-track: var(--scrollbar-track-light);
+  --mist-glass: var(--mist-glass-light);
+  --mist-glass-strong: var(--mist-glass-strong-light);
+  --mist-car-fill: var(--mist-car-fill-light);
+  --mist-car-glass: var(--mist-car-glass-light);
+  --mist-warm: var(--mist-warm-light);
+  --mist-warm-soft: var(--mist-warm-soft-light);
+  --mist-amber-flash: var(--mist-amber-flash-light);
+  --mist-track: var(--mist-track-light);
+  --mist-knob: var(--mist-knob-light);
 
   --radius-xl: 22px;
   --radius-lg: 18px;
@@ -197,6 +226,15 @@
     --focus-ring: light-dark(var(--focus-ring-light), var(--focus-ring-dark));
     --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
     --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+    --mist-glass: light-dark(var(--mist-glass-light), var(--mist-glass-dark));
+    --mist-glass-strong: light-dark(var(--mist-glass-strong-light), var(--mist-glass-strong-dark));
+    --mist-car-fill: light-dark(var(--mist-car-fill-light), var(--mist-car-fill-dark));
+    --mist-car-glass: light-dark(var(--mist-car-glass-light), var(--mist-car-glass-dark));
+    --mist-warm: light-dark(var(--mist-warm-light), var(--mist-warm-dark));
+    --mist-warm-soft: light-dark(var(--mist-warm-soft-light), var(--mist-warm-soft-dark));
+    --mist-amber-flash: light-dark(var(--mist-amber-flash-light), var(--mist-amber-flash-dark));
+    --mist-track: light-dark(var(--mist-track-light), var(--mist-track-dark));
+    --mist-knob: light-dark(var(--mist-knob-light), var(--mist-knob-dark));
   }
 
   &:has(> head > meta[name="color-scheme"][content="light dark"]) {
@@ -206,6 +244,15 @@
   &:has(> head > meta[name="color-scheme"][content="dark"]) {
     color-scheme: dark;
     --shadow-card: var(--shadow-card-dark);
+    --mist-glass: var(--mist-glass-dark);
+    --mist-glass-strong: var(--mist-glass-strong-dark);
+    --mist-car-fill: var(--mist-car-fill-dark);
+    --mist-car-glass: var(--mist-car-glass-dark);
+    --mist-warm: var(--mist-warm-dark);
+    --mist-warm-soft: var(--mist-warm-soft-dark);
+    --mist-amber-flash: var(--mist-amber-flash-dark);
+    --mist-track: var(--mist-track-dark);
+    --mist-knob: var(--mist-knob-dark);
   }
 
   &:has(> head > meta[name="color-scheme"][content="light"]) {
@@ -2030,11 +2077,13 @@ dialog::backdrop {
 
 dialog[open]:where(:not([data-closing]))::backdrop {
   background-color: rgba(15, 23, 42, 0.36);
-  backdrop-filter: blur(6px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 
   @starting-style {
     background-color: rgba(15, 23, 42, 0);
     backdrop-filter: blur(0px);
+    -webkit-backdrop-filter: blur(0px);
   }
 }
 
@@ -4221,5 +4270,901 @@ p {
   .wizard-steps,
   .network-meta-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ==========================================================================
+   Mist Studio 2.1 · Live Wireframe Cabin & Battery Stages, Hairline Switches
+   & Direct Vehicle Control Surface (Windows Desktop + Web Parity)
+   ========================================================================== */
+
+.mist-glass-panel {
+  background: var(--mist-glass);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.42) inset, 0 12px 30px -18px rgba(15, 23, 42, 0.16);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .mist-glass-panel {
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 14px 36px -20px rgba(0, 0, 0, 0.56);
+}
+
+/* Hairline toggle switch on <input type="checkbox" switch> */
+.hair-switch-input {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  display: inline-block;
+  inline-size: 42px;
+  block-size: 24px;
+  min-inline-size: 42px;
+  min-block-size: 24px;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--mist-track);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 220ms ease, background-color 220ms ease;
+}
+
+.hair-switch-input::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 3px;
+  inset-inline-start: 3px;
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 999px;
+  background: var(--mist-knob);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.2);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 220ms ease;
+}
+
+.hair-switch-input:checked::after {
+  transform: translateX(18px);
+}
+
+.hair-switch-input:checked,
+.hair-switch-input.tone-brand:checked {
+  background: var(--brand-soft);
+  border-color: var(--brand);
+}
+
+.hair-switch-input:checked::after,
+.hair-switch-input.tone-brand:checked::after {
+  background: var(--brand);
+}
+
+.hair-switch-input.tone-warm:checked {
+  background: var(--mist-warm-soft);
+  border-color: var(--mist-warm);
+}
+
+.hair-switch-input.tone-warm:checked::after {
+  background: var(--mist-warm);
+}
+
+.hair-switch-input.tone-success:checked {
+  background: var(--success-bg);
+  border-color: var(--success);
+}
+
+.hair-switch-input.tone-success:checked::after {
+  background: var(--success);
+}
+
+.hair-switch-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hair-switch-input:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.rc-master-switch-label {
+  align-items: center;
+  cursor: pointer;
+}
+
+.rc-hair-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+}
+
+.rc-hair-switch-title {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Architectural hairline range slider */
+.mist-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 100%;
+  block-size: 2px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  outline: none;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+}
+
+.mist-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 14px;
+  block-size: 14px;
+  border-radius: 999px;
+  background: var(--mist-knob);
+  border: 1.5px solid var(--slider-color, var(--brand));
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16);
+  transition: transform 160ms ease;
+}
+
+.mist-slider::-webkit-slider-thumb:active {
+  transform: scale(1.2);
+}
+
+.mist-slider::-moz-range-thumb {
+  inline-size: 14px;
+  block-size: 14px;
+  border-radius: 999px;
+  background: var(--mist-knob);
+  border: 1.5px solid var(--slider-color, var(--brand));
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16);
+}
+
+.mist-slider:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 6px;
+}
+
+/* Vector line-art animations */
+@keyframes mistDashFlow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes mistSpinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mistHeatRise {
+  0% {
+    transform: translateY(3px);
+    opacity: 0.18;
+  }
+  45% {
+    opacity: 0.92;
+  }
+  100% {
+    transform: translateY(-4px);
+    opacity: 0.12;
+  }
+}
+
+@keyframes mistSonarRing {
+  0% {
+    transform: scale(0.86);
+    opacity: 0.56;
+  }
+  100% {
+    transform: scale(1.16);
+    opacity: 0;
+  }
+}
+
+@keyframes mistAmberBlink {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  12%,
+  28% {
+    opacity: 1;
+  }
+  40% {
+    opacity: 0.08;
+  }
+  52%,
+  68% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0;
+  }
+}
+
+@keyframes mistRingPulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@keyframes mistOrbitDash {
+  from {
+    stroke-dashoffset: 180;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.anim-flow {
+  animation: mistDashFlow 1.6s linear infinite;
+}
+
+.anim-flow-fast {
+  animation: mistDashFlow 0.72s linear infinite;
+}
+
+.anim-spin {
+  animation: mistSpinSlow 2.8s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-spin-fast {
+  animation: mistSpinSlow 1.4s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.anim-heat {
+  animation: mistHeatRise 1.6s ease-in-out infinite;
+}
+
+.anim-sonar {
+  animation: mistSonarRing 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: 180px 84px;
+}
+
+.anim-blink {
+  animation: mistAmberBlink 1.15s linear forwards;
+}
+
+.anim-bio {
+  animation: mistRingPulse 2.2s ease-in-out infinite;
+}
+
+.anim-orbit {
+  animation: mistOrbitDash 8s linear infinite;
+}
+
+.svg-smooth {
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease, stroke 240ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-flow,
+  .anim-flow-fast,
+  .anim-spin,
+  .anim-spin-fast,
+  .anim-heat,
+  .anim-sonar,
+  .anim-blink,
+  .anim-bio,
+  .anim-orbit {
+    animation: none !important;
+  }
+}
+
+/* Cabin & Battery vector stages */
+.rc-vector-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.45rem 0.65rem 0.6rem;
+  margin-block-end: 0.75rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--mist-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.rc-cabin-svg {
+  display: block;
+  inline-size: 100%;
+  max-inline-size: 440px;
+  block-size: 170px;
+  overflow: visible;
+}
+
+.chg-battery-svg {
+  display: block;
+  inline-size: 100%;
+  max-inline-size: 440px;
+  block-size: 124px;
+  overflow: visible;
+}
+
+.rc-stage-caption {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  text-align: center;
+  letter-spacing: 0.02em;
+}
+
+.rc-rate-caption {
+  font-size: 0.74rem;
+  opacity: 0.85;
+}
+
+/* Mist Studio 2.1 Quick Control Strip (Page 1) */
+.rc-quick-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.68rem;
+}
+
+.rc-quick-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: hidden;
+}
+
+.rc-quick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.38rem;
+  min-block-size: 74px;
+  padding: 0.65rem 0.35rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease, transform 120ms ease;
+}
+
+.rc-quick-btn + .rc-quick-btn {
+  border-inline-start: 1px solid var(--border);
+}
+
+.rc-quick-btn:hover:not(:disabled) {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+
+.rc-quick-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.rc-quick-btn.is-active {
+  color: var(--brand-text);
+  background: var(--brand-soft);
+}
+
+.rc-quick-btn.is-risky .rc-risk-dot {
+  display: inline-block;
+  inline-size: 5px;
+  block-size: 5px;
+  margin-inline-start: 0.25rem;
+  border-radius: 50%;
+  background: var(--danger);
+  vertical-align: middle;
+}
+
+.rc-quick-btn svg {
+  inline-size: 19px;
+  block-size: 19px;
+}
+
+/* Window 3-state rail + horn pill */
+.rc-window-rail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 0.9rem;
+  padding: 0.58rem 0.95rem;
+}
+
+.rc-window-rail-left {
+  display: flex;
+  align-items: center;
+  gap: 0.95rem;
+  flex-wrap: wrap;
+}
+
+.rc-window-label {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.rc-window-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.rc-win-btn {
+  position: relative;
+  padding: 0.26rem 0.1rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.rc-win-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: transparent;
+}
+
+.rc-win-btn.is-active {
+  color: var(--brand-text);
+  font-weight: 600;
+  border-block-end: 1.5px solid var(--brand);
+}
+
+/* Charge shortcut bar inside cabin tab */
+.rc-charge-shortcut {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.68rem 0.95rem;
+}
+
+.rc-charge-shortcut-info {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+
+/* Climate & Dual-Seat Atelier (Page 2) */
+.rc-climate-studio-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: 1fr;
+}
+
+@container rcstage (inline-size >= 680px) {
+  .rc-climate-studio-grid {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+
+.rc-climate-atelier {
+  padding: 0.95rem 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.rc-atelier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.rc-atelier-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.rc-atelier-temp-row {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.rc-atelier-step-btn {
+  inline-size: 34px;
+  block-size: 34px;
+  min-inline-size: 34px;
+  min-block-size: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text);
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rc-atelier-step-btn:hover:not(:disabled) {
+  background: var(--brand-soft);
+  border-color: var(--brand);
+  color: var(--brand-text);
+}
+
+.rc-atelier-temp-center {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.rc-atelier-temp-val {
+  font-size: 1.95rem;
+  font-weight: 300;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.rc-atelier-footer {
+  padding-block-start: 0.7rem;
+  border-block-start: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+}
+
+.rc-dur-rail {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.rc-dur-btn {
+  padding: 0.14rem 0;
+  border: 0;
+  border-radius: 0;
+  border-block-end: 1.5px solid transparent;
+  background: transparent;
+  color: var(--text-subtle);
+  font-size: 0.8rem;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.rc-dur-btn.is-active {
+  color: var(--text);
+  font-weight: 600;
+  border-block-end-color: var(--text);
+}
+
+.rc-rapid-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.rc-rapid-pill {
+  padding: 0.28rem 0.72rem;
+  min-block-size: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.rc-rapid-pill.is-warm {
+  border-color: var(--mist-warm);
+  background: var(--mist-warm-soft);
+  color: var(--mist-warm);
+  font-weight: 500;
+}
+
+.rc-rapid-pill.is-cool {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  font-weight: 500;
+}
+
+.rc-right-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.rc-seat-sheet,
+.rc-comfort-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.rc-seat-row,
+.rc-comfort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.68rem 0.95rem;
+}
+
+.rc-seat-row + .rc-seat-row,
+.rc-comfort-row + .rc-comfort-row {
+  border-block-start: 1px solid var(--border);
+}
+
+.rc-seat-label,
+.rc-comfort-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.rc-seat-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.rc-seat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.62rem;
+  min-block-size: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.rc-seat-pill.is-warm {
+  border-color: var(--mist-warm);
+  background: var(--mist-warm-soft);
+  color: var(--mist-warm);
+}
+
+.rc-seat-pill.is-cool {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+
+.rc-level-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.rc-level-bar {
+  display: inline-block;
+  inline-size: 10px;
+  block-size: 2px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.rc-level-bar.on-warm {
+  background: var(--mist-warm);
+}
+
+.rc-level-bar.on-cool {
+  background: var(--brand);
+}
+
+/* 24h peak-valley ruler */
+.chg-valley-ruler {
+  margin-block: 0.4rem 0.75rem;
+}
+
+.chg-ruler-track {
+  position: relative;
+  block-size: 20px;
+  border-block-end: 1px solid var(--border-strong);
+}
+
+.chg-ruler-window {
+  position: absolute;
+  inset-block: 4px 0;
+  background: var(--brand-soft);
+  border-block-start: 1.5px solid var(--brand);
+}
+
+.chg-ruler-tick {
+  position: absolute;
+  inset-block-end: 0;
+  inline-size: 1px;
+  block-size: 6px;
+  background: var(--border-strong);
+}
+
+.chg-ruler-labels {
+  display: flex;
+  justify-content: space-between;
+  margin-block-start: 0.25rem;
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text-subtle);
+}
+
+.chg-manage-studio .rc-chg-pill-btn {
+  border-radius: 999px;
+  padding-inline: 1.15rem;
+}
+
+/* Custom car cover hero banner (panel-veh-live) */
+.veh-hero-cover-stage {
+  position: relative;
+  inline-size: 100%;
+  min-block-size: 176px;
+  margin-block-end: 0.85rem;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-glass);
+  background:
+    radial-gradient(ellipse 75% 60% at 20% 10%, rgba(255, 255, 255, 0.55), transparent 65%),
+    var(--mist-glass);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.veh-hero-cover-img {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  z-index: 0;
+}
+
+.veh-hero-cover-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.08) 0%, rgba(15, 23, 42, 0.52) 100%);
+  z-index: 1;
+  pointer-events: none;
+}
+
+.veh-hero-wireframe-wrap {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.85rem 1rem 0.2rem;
+}
+
+.veh-hero-top-actions {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  padding: 0.7rem 0.8rem 0;
+}
+
+.veh-hero-action-btn {
+  padding: 0.28rem 0.72rem;
+  min-block-size: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--border-glass);
+  background: var(--mist-glass-strong);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--text);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.veh-hero-action-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand-text);
+}
+
+.veh-hero-bottom-bar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  margin: 0.65rem 0.8rem 0.8rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-glass);
+  background: var(--mist-glass-strong);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.veh-hero-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.veh-hero-title-group strong {
+  font-size: 0.96rem;
+}
+
+.veh-hero-meta-pills {
+  display: flex;
+  align-items: center;
+  gap: 0.38rem;
+  flex-wrap: wrap;
+}
+
+/* Concentric security ring in confirmation dialog */
+.rc-confirm-ring-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-block-end: 0.2rem;
+}
+
+.rc-confirm-ring-svg {
+  inline-size: 52px;
+  block-size: 52px;
+}
+
+.rc-confirm-pin-field {
+  margin-block-end: 0.7rem;
+}
+
+.rc-confirm-pin-field input {
+  text-align: center;
+  font-family: var(--font-mono);
+  border-radius: 999px;
+}
+
+@media (max-width: 560px) {
+  .rc-quick-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rc-quick-btn:nth-child(3) {
+    border-inline-start: 0;
+  }
+  .rc-quick-btn:nth-child(n + 3) {
+    border-block-start: 1px solid var(--border);
   }
 }

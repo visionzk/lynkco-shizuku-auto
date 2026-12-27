@@ -638,6 +638,8 @@
 
         <!-- 子面板 1：实况与定位 -->
         <div id="panel-veh-live" role="tabpanel" aria-labelledby="tab-veh-live">
+          <div id="veh-hero-cover-stage" class="veh-hero-cover-stage" aria-label="爱车实况封面" hidden></div>
+          <input type="file" id="veh-cover-file-input" accept="image/*" hidden>
           <div id="vehicle-content-wrap" class="vehicle-content-wrap" hidden></div>
           <p id="vehicle-live-empty" class="hint" style="margin: 0.75rem 0 0;">尚未采集车辆快照，点击上方「抓取完整车辆与账户参数」即可读取最新完整档案与 GRIC 实时车况。</p>
         </div>
@@ -711,30 +713,40 @@
             <div id="vehicle-charge-ext-wrap" class="vehicle-content-wrap" style="margin-block-start: 0;"></div>
 
             <!-- 充电管理控制面板（启停充电 / 健康充电 / 目标 SOC / 预约充电 / 一键峰谷） -->
-            <section id="charge-manage-card" class="card-elevated" style="margin-block-start: 0.85rem;" aria-label="充电管理">
-              <div class="card-head" style="margin-block-end: 0.55rem;">
+            <section id="charge-manage-card" class="card-elevated mist-glass-panel chg-manage-studio" style="margin-block-start: 0.85rem;" aria-label="充电管理">
+              <div class="card-head" style="margin-block-end: 0.45rem;">
                 <h4 style="margin: 0; font-size: 0.96rem;">充电管理</h4>
                 <span id="chg-mgr-status-pill" class="pill">--</span>
               </div>
-              <p id="chg-mgr-summary" class="hint" style="margin: 0 0 0.7rem;">请先刷新车况以读取插枪状态、预约时段与目标电量上限。执行控制需先在「远程车控」完成免责同意并开启车控开关。</p>
+              <p id="chg-mgr-summary" class="hint" style="margin: 0 0 0.55rem;">请先刷新车况以读取插枪状态、预约时段与目标电量上限。执行控制需先在「远程车控」完成免责同意并开启车控开关。</p>
 
-              <div class="btn-row" style="margin-block-end: 0.8rem; flex-wrap: wrap;">
-                <button type="button" id="btn-chg-start" class="btn-primary btn-sm">立即开始充电</button>
-                <button type="button" id="btn-chg-stop" class="btn-sm">停止充电</button>
-                <button type="button" id="btn-chg-health-on" class="btn-sm btn-ghost">开启健康充电</button>
-                <button type="button" id="btn-chg-health-off" class="btn-sm btn-ghost">关闭健康充电</button>
+              <div id="chg-battery-vector-stage" class="rc-vector-stage chg-vector-stage" aria-label="动力电池实时能量流视图"></div>
+
+              <div class="btn-row rc-chg-action-row" style="margin-block-end: 0.85rem; flex-wrap: wrap;">
+                <button type="button" id="btn-chg-start" class="btn-primary btn-sm rc-chg-pill-btn">立即开始充电</button>
+                <button type="button" id="btn-chg-stop" class="btn-sm btn-ghost rc-chg-pill-btn">停止充电</button>
+              </div>
+
+              <div class="rc-hair-switch-row" style="margin-block-end: 0.85rem;">
+                <div>
+                  <div class="rc-hair-switch-title">健康充电</div>
+                  <div class="hint" style="margin: 0.1rem 0 0;">原车电池延寿保护 · RSM 44</div>
+                </div>
+                <input type="checkbox" id="chg-health-switch" class="hair-switch-input tone-success" switch aria-label="健康充电开关">
               </div>
 
               <div class="field" style="margin-block-end: 0.85rem;">
-                <div class="card-head" style="margin-block-end: 0.25rem;">
+                <div class="card-head" style="margin-block-end: 0.35rem;">
                   <label for="chg-target-soc-range" style="margin: 0;">目标充电电量上限（SOC）</label>
                   <strong id="chg-target-soc-label" class="mono tnum">90%</strong>
                 </div>
-                <input type="range" id="chg-target-soc-range" min="50" max="100" step="5" value="90" style="width: 100%;">
-                <div class="btn-row" style="margin-block-start: 0.4rem; flex-wrap: wrap;">
-                  <button type="button" class="filter-pill chg-soc-preset" data-soc="80">80%</button>
-                  <button type="button" class="filter-pill chg-soc-preset" data-soc="90">90%</button>
-                  <button type="button" class="filter-pill chg-soc-preset" data-soc="100">100%</button>
+                <input type="range" id="chg-target-soc-range" class="mist-slider" min="50" max="100" step="5" value="90" style="width: 100%;">
+                <div class="btn-row" style="margin-block-start: 0.5rem; flex-wrap: wrap; justify-content: space-between;">
+                  <div class="btn-row" style="gap: 0.4rem;">
+                    <button type="button" class="filter-pill chg-soc-preset" data-soc="80">80%</button>
+                    <button type="button" class="filter-pill chg-soc-preset" data-soc="90">90%</button>
+                    <button type="button" class="filter-pill chg-soc-preset" data-soc="100">100%</button>
+                  </div>
                   <button type="button" id="btn-chg-set-soc" class="btn-sm btn-primary">下发目标上限</button>
                 </div>
               </div>
@@ -746,6 +758,7 @@
                 <button type="button" id="btn-chg-query-valley" class="btn-sm">一键查询当地峰谷时段</button>
               </div>
               <p id="chg-valley-hint" class="hint" style="margin: 0 0 0.55rem;" hidden></p>
+              <div id="chg-valley-ruler" class="chg-valley-ruler" aria-label="24 小时峰谷预约时间标尺"></div>
 
               <div class="grid-2" style="margin-block-end: 0.6rem;">
                 <div class="field" style="margin-block-end: 0;">
@@ -834,14 +847,16 @@
             <!-- State 3: 管理员已开启且已完成免责确认 -->
             <div id="rc-state-ready" hidden>
               <div class="rc-toggle-bar">
-                <div class="btn-row">
-                  <label class="check-row" style="margin: 0;">
-                    <input type="checkbox" id="rc-user-enabled-toggle">
+                <div class="btn-row" style="gap: 0.65rem;">
+                  <label class="check-row rc-master-switch-label" style="margin: 0;">
+                    <input type="checkbox" id="rc-user-enabled-toggle" class="hair-switch-input tone-success" switch>
                     <strong style="font-size: 0.92rem;">本账号车控开关</strong>
                   </label>
                   <span id="rc-user-status-pill" class="pill">--</span>
                 </div>
                 <div class="btn-row rc-toggle-meta">
+                  <span id="rc-cooldown-whisper" class="pill pill-brand mono tnum" hidden></span>
+                  <span class="hint mono rc-rate-caption">常规 1s · 高风险 3s · 连刷 3次/5s</span>
                   <span id="rc-accepted-meta" class="hint tnum"></span>
                   <button type="button" id="btn-rc-refresh-state" class="btn-sm btn-ghost">刷新状态</button>
                 </div>
@@ -867,11 +882,14 @@
                   <p id="rc-fb-meta" class="hint mono" style="margin: 0; font-size: 0.78rem;"></p>
                 </div>
 
+                <!-- 实时俯视领克线框座舱动画舞台 -->
+                <div id="rc-cabin-vector-stage" class="rc-vector-stage rc-cabin-stage" aria-label="实时线框座舱动画视图"></div>
+
                 <!-- 远程车控 3 页分段导航与翻页步进器 -->
                 <div class="rc-pager-bar">
                   <div id="rc-subtabs" class="rc-subtabs" role="tablist" aria-label="远程车控分区">
-                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-quick" data-rc-page="quick" aria-selected="true" aria-controls="panel-rc-quick">快捷车控</button>
-                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-climate" data-rc-page="climate" aria-selected="false" aria-controls="panel-rc-climate">空调与舒适</button>
+                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-quick" data-rc-page="quick" aria-selected="true" aria-controls="panel-rc-quick">座舱安防</button>
+                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-climate" data-rc-page="climate" aria-selected="false" aria-controls="panel-rc-climate">空调与座椅</button>
                     <button type="button" class="rc-subtab" role="tab" id="tab-rc-departure" data-rc-page="departure" aria-selected="false" aria-controls="panel-rc-departure">
                       <span>预约出行</span>
                       <span id="rc-tab-dep-dot" class="rc-tab-dot" aria-hidden="true" hidden></span>
@@ -929,8 +947,8 @@
                         <h5 class="rc-dep-section-title">计划与周期</h5>
                         <div class="rc-inline-params rc-dep-grid">
                           <div class="field rc-dep-enable-field">
-                            <label class="check-row" style="margin: 0;">
-                              <input type="checkbox" id="rc-dep-enabled">
+                            <label class="check-row" style="margin: 0; gap: 0.55rem;">
+                              <input type="checkbox" id="rc-dep-enabled" class="hair-switch-input tone-brand" switch>
                               <span>启用预约出行</span>
                             </label>
                           </div>
@@ -1838,6 +1856,7 @@
   <!-- 远程车控指令二次确认弹窗 -->
   <dialog id="rc-confirm-dialog" aria-labelledby="rc-confirm-title">
     <div class="dialog-body">
+      <div id="rc-confirm-ring-wrap" class="rc-confirm-ring-wrap" aria-hidden="true"></div>
       <div class="dialog-header">
         <h1 id="rc-confirm-title" style="font-size: 1.18rem; margin: 0;">确认发送远程车控指令</h1>
         <span id="rc-confirm-risk-badge" class="pill">--</span>
@@ -1847,6 +1866,10 @@
       </p>
       <div id="rc-confirm-warning" class="alert alert-warning" style="margin-block-end: 0.75rem;"></div>
       <div id="rc-confirm-params" class="param-cell" style="margin-block-end: 0.75rem;" hidden></div>
+      <div class="field rc-confirm-pin-field">
+        <label for="rc-confirm-pin" class="visually-hidden">车控安全 PIN 码（可选）</label>
+        <input type="password" id="rc-confirm-pin" autocomplete="off" inputmode="numeric" maxlength="12" placeholder="可选：车控 PIN（仅本次透传，绝不落库）">
+      </div>
       <div id="rc-confirm-error" class="alert alert-danger" style="margin-block-end: 0.75rem;" hidden></div>
       <div class="btn-row" style="justify-content: flex-end;">
         <button type="button" id="btn-rc-confirm-cancel" autofocus>取消</button>

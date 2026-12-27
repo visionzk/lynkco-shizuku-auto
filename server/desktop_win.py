@@ -1421,6 +1421,8 @@ def check_runtime_dependencies() -> tuple[bool, list[str]]:
         "src.lynkco.vehicle",
         "src.lynkco.gric_seal",
         "server.version",
+        "server.rate_limit",
+        "server.services.mobile_pair",
         "server.services.ota_service",
         "server.services.gric_extract",
     )
@@ -1435,6 +1437,9 @@ def check_runtime_dependencies() -> tuple[bool, list[str]]:
     required_resources = (
         "server/static/index.html",
         "server/static/admin.html",
+        "server/static/styles.css",
+        "server/static/app.js",
+        "server/static/bg-lines.js",
         "server/static/favicon.svg",
         "deploy/windows/cloudcheck_tray.png",
         "deploy/windows/cloudcheck.ico",

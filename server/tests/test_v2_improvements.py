@@ -355,6 +355,67 @@ class TestV2ServerImprovements(unittest.TestCase):
         self.assertEqual(sh_unsealed["nativeAppSecret"], "SERVER_SECRET_001")
         self.assertEqual(sh_unsealed["gricSecret"], "SERVER_GRIC_SECRET_001_ABCDEF1234")
 
+    def test_mist_studio_win_web_ui_parity_and_csp(self) -> None:
+        idx_html = Path("server/static/index.html").read_text(encoding="utf-8")
+        app_js = Path("server/static/app.js").read_text(encoding="utf-8")
+        styles_css = Path("server/static/styles.css").read_text(encoding="utf-8")
+
+        for dom_id in (
+            'id="rc-cabin-vector-stage"',
+            'id="chg-battery-vector-stage"',
+            'id="chg-valley-ruler"',
+            'id="chg-health-switch"',
+            'id="veh-hero-cover-stage"',
+            'id="veh-cover-file-input"',
+            'id="rc-confirm-pin"',
+            'id="rc-confirm-ring-wrap"',
+            'id="chg-records-hidden-section"',
+            'id="rc-user-enabled-toggle"',
+            'id="rc-actions-grid"',
+            'id="rc-climate-deck"',
+            'id="rc-departure-card"',
+            'id="rc-confirm-dialog"',
+            'id="btn-rc-confirm-submit"',
+            'id="rc-disclaimer-dialog"',
+            'id="rc-pin-code"',
+            'id="chg-mgr-status-pill"',
+            'id="btn-chg-start"',
+            'id="btn-chg-stop"',
+            'id="chg-target-soc-range"',
+            'id="btn-chg-set-soc"',
+            'id="btn-chg-query-valley"',
+            'id="btn-chg-book-save"',
+            'id="tab-rc-quick"',
+            'id="tab-rc-climate"',
+            'id="tab-rc-departure"',
+            'id="btn-vehicle-refresh"',
+            'id="set-auto-vehicle"',
+        ):
+            self.assertIn(dom_id, idx_html, f"Missing DOM ID {dom_id} in index.html")
+        self.assertNotIn("onclick=", idx_html.lower())
+
+        for sym in (
+            "renderRcCabinVectorStage",
+            "renderChargeBatteryVectorStage",
+            "renderValleyTimelineRuler",
+            "applyOptimisticRcAction",
+            "importCustomCarCoverFile",
+        ):
+            self.assertIn(sym, app_js, f"Missing JS symbol {sym} in app.js")
+        self.assertNotIn("innerHTML", app_js)
+
+        for css_tok in (
+            ".hair-switch-input",
+            ".mist-slider",
+            ".mist-glass-panel",
+            ".rc-vector-stage",
+            ".chg-valley-ruler",
+            ".veh-hero-cover-stage",
+            "@media (prefers-reduced-motion: reduce)",
+        ):
+            self.assertIn(css_tok, styles_css, f"Missing CSS selector {css_tok} in styles.css")
+        self.assertNotIn("innerHTML", styles_css)
+
 
 if __name__ == "__main__":
     unittest.main()

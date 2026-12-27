@@ -68,9 +68,24 @@
     savedDeparturePlan: null,
     lastVehicleRenderKey: "",
     lastRcActionsKey: "",
+    rcActionsMap: new Map(),
+    rcSonarSeq: 0,
+    rcFlashSeq: 0,
+    rcNormalCooldownUntil: 0,
+    rcRiskyCooldownUntil: 0,
+    rcClimateDraft: { temp: 22.0, duration: 15 },
+    rcSeatState: { driverHeat: 0, driverVent: 0, passHeat: 0, passVent: 0, userEdited: false },
+    customCarCoverDataUrl: "",
+    triggerVehicleRefreshFn: null,
     userAuxLoadedForAccountId: "",
     userConfirmCallback: null,
   };
+
+  try {
+    state.customCarCoverDataUrl = window.localStorage.getItem("lky_custom_car_cover_v1") || "";
+  } catch {
+    state.customCarCoverDataUrl = "";
+  }
 
   function setTextIfChanged(el, nextText) {
     if (el && el.textContent !== nextText) el.textContent = nextText;
@@ -576,6 +591,21 @@
         state.cooldownBannerAction = "";
       }
     }
+
+    // 5. 远程车控顶部冷却轻语徽章
+    const rcWhisper = document.getElementById("rc-cooldown-whisper");
+    if (rcWhisper) {
+      const nowMs = Date.now();
+      const remRisk = Math.max(0, Math.ceil((state.rcRiskyCooldownUntil - nowMs) / 1000));
+      const remNorm = Math.max(0, Math.ceil((state.rcNormalCooldownUntil - nowMs) / 1000));
+      const remMax = Math.max(remRisk, remNorm, remVehicle);
+      if (remMax > 0) {
+        rcWhisper.hidden = false;
+        setTextIfChanged(rcWhisper, `冷却 ${remMax}s`);
+      } else {
+        rcWhisper.hidden = true;
+      }
+    }
   }
 
   function ensureTickerRunning() {
@@ -946,6 +976,11 @@
     const guardExtWrap = document.getElementById("vehicle-guard-ext-wrap");
     const cabinExtWrap = document.getElementById("vehicle-cabin-ext-wrap");
     if (!pill || !updatedEl || !wrap) return;
+
+    renderVehicleHeroCover(snapshot);
+    if (typeof renderChargeBatteryVectorStage === "function") {
+      renderChargeBatteryVectorStage(snapshot?.gric?.vehicle_status?.charging || null);
+    }
 
     const gric = (snapshot && snapshot.gric) || {};
     const gricExt = (gric && gric.extended) || {};
@@ -3414,8 +3449,9 @@
     return { params: {}, summary: "" };
   }
 
-  function openRcConfirmDialog(actionObj) {
-    const { params, summary } = buildRcParamsForAction(actionObj);
+  function openRcConfirmDialog(actionObj, paramsOverride, summaryOverride) {
+    const built = paramsOverride === undefined ? buildRcParamsForAction(actionObj) : { params: paramsOverride, summary: summaryOverride || "" };
+    const { params, summary } = built;
     state.rcPendingAction = { actionObj, params, summary };
     const dlg = document.getElementById("rc-confirm-dialog");
     const riskBadge = document.getElementById("rc-confirm-risk-badge");
@@ -3423,9 +3459,12 @@
     const warnEl = document.getElementById("rc-confirm-warning");
     const paramsEl = document.getElementById("rc-confirm-params");
     const errEl = document.getElementById("rc-confirm-error");
+    const pinEl = document.getElementById("rc-confirm-pin");
     const submitBtn = document.getElementById("btn-rc-confirm-submit");
     const [riskText, riskCls] = riskBadgeMeta(actionObj.risk_level);
 
+    renderRcConfirmSecurityRing(actionObj.risk_level);
+    if (pinEl) pinEl.value = "";
     if (riskBadge) {
       riskBadge.className = `pill ${riskCls}`;
       riskBadge.textContent = riskText;
@@ -3474,6 +3513,1068 @@
     }
     if (pollBtn) {
       pollBtn.hidden = !(isPending && Boolean(state.rcLastSessionId));
+    }
+  }
+
+  /* ---------- Mist Studio 2.1: Custom Car Cover, Optimistic State & Wireframe Vector Stages ---------- */
+
+  const CUSTOM_CAR_COVER_KEY = "lky_custom_car_cover_v1";
+
+  function importCustomCarCoverFile(file) {
+    if (!file || !file.type || !file.type.startsWith("image/")) {
+      showToast("请选择有效的图片文件", "warning");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => showToast("读取封面图片失败", "danger");
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => showToast("无法解码所选图片，请换用 JPG/PNG/WebP", "danger");
+      img.onload = () => {
+        const encodeScaled = (maxW, quality) => {
+          const scale = img.width > maxW ? maxW / img.width : 1;
+          const cw = Math.max(1, Math.round(img.width * scale));
+          const ch = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return "";
+          ctx.drawImage(img, 0, 0, cw, ch);
+          return canvas.toDataURL("image/jpeg", quality);
+        };
+        let dataUrl = encodeScaled(1280, 0.86);
+        if (dataUrl.length > 1800000) {
+          dataUrl = encodeScaled(960, 0.72);
+        }
+        if (!dataUrl) {
+          showToast("封面图片压缩失败", "danger");
+          return;
+        }
+        try {
+          window.localStorage.setItem(CUSTOM_CAR_COVER_KEY, dataUrl);
+        } catch {
+          showToast("浏览器存储空间不足，封面仅在本次会话生效", "warning");
+        }
+        state.customCarCoverDataUrl = dataUrl;
+        renderVehicleHeroCover(state.account?.vehicle_snapshot || null);
+        showToast("爱车自定义封面已应用", "success");
+      };
+      img.src = String(reader.result || "");
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function clearCustomCarCover() {
+    try {
+      window.localStorage.removeItem(CUSTOM_CAR_COVER_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    state.customCarCoverDataUrl = "";
+    renderVehicleHeroCover(state.account?.vehicle_snapshot || null);
+    showToast("已恢复默认矢量封面", "info");
+  }
+
+  function buildWireframeCarSvgNode(vis, extraClass = "rc-cabin-svg", opts = {}) {
+    const animateInteractive = opts.interactive !== false;
+    const svg = svgEl("svg", {
+      viewBox: "0 0 360 168",
+      class: extraClass,
+      fill: "none",
+      "aria-hidden": "true",
+    });
+    const acColor = vis.temp >= 24 ? "var(--mist-warm)" : "var(--brand)";
+    const mirrorRot = vis.locked ? 48 : 0;
+    const winDash = vis.windowState === "closed" ? "" : vis.windowState === "vent" ? "8 4" : "3 6";
+    const winStroke = vis.windowState === "closed" ? "var(--text)" : "var(--brand)";
+
+    // Expanding sonar ring on lock/unlock
+    if (animateInteractive && state.rcSonarSeq > 0) {
+      svg.append(svgEl("ellipse", {
+        cx: 180,
+        cy: 84,
+        rx: 146,
+        ry: 58,
+        stroke: vis.locked ? "var(--text)" : "var(--brand)",
+        "stroke-width": 1,
+        "stroke-dasharray": "6 5",
+        fill: "none",
+        class: "anim-sonar",
+      }));
+    }
+
+    // Amber headlight/taillight flash overlay on find car
+    if (animateInteractive && state.rcFlashSeq > 0) {
+      const flashG = svgEl("g", { class: "anim-blink", style: "opacity: 0;" });
+      flashG.append(
+        svgEl("ellipse", { cx: 312, cy: 54, rx: 16, ry: 8, fill: "var(--mist-amber-flash)", opacity: 0.45 }),
+        svgEl("ellipse", { cx: 312, cy: 114, rx: 16, ry: 8, fill: "var(--mist-amber-flash)", opacity: 0.45 }),
+        svgEl("ellipse", { cx: 46, cy: 56, rx: 13, ry: 7, fill: "var(--mist-amber-flash)", opacity: 0.42 }),
+        svgEl("ellipse", { cx: 46, cy: 112, rx: 13, ry: 7, fill: "var(--mist-amber-flash)", opacity: 0.42 })
+      );
+      svg.append(flashG);
+    }
+
+    // Outer architectural car silhouette (facing right)
+    svg.append(svgEl("path", {
+      d: "M52 50 C52 38, 66 34, 96 34 L258 34 C290 34, 314 44, 316 64 L316 104 C314 124, 290 134, 258 134 L96 134 C66 134, 52 130, 52 118 Z",
+      fill: "var(--mist-car-fill)",
+      stroke: "var(--text)",
+      "stroke-width": 1.45,
+      "stroke-linejoin": "round",
+    }));
+
+    // Trunk hatch dynamic swing line (read-only reflection of real vehicle trunk state)
+    const trunkG = svgEl("g", {
+      class: "svg-smooth",
+      style: `transform-origin: 54px 84px; transform: translateX(${vis.trunkOpen ? -8 : 0}px);`,
+    });
+    trunkG.append(svgEl("path", {
+      d: "M58 56 C48 70, 48 98, 58 112",
+      stroke: vis.trunkOpen ? "var(--mist-warm)" : "var(--text)",
+      "stroke-width": vis.trunkOpen ? 1.8 : 1.1,
+      "stroke-linecap": "round",
+      "stroke-dasharray": vis.trunkOpen ? "5 3" : "",
+    }));
+    if (vis.trunkOpen) {
+      trunkG.append(svgEl("path", {
+        d: "M40 70 L52 70 M40 98 L52 98",
+        stroke: "var(--mist-warm)",
+        "stroke-width": 1,
+        "stroke-dasharray": "2 2",
+      }));
+    }
+    svg.append(trunkG);
+
+    // Windshield & rear glass curves
+    svg.append(
+      svgEl("path", {
+        d: "M222 44 C244 50, 254 66, 254 84 C254 102, 244 118, 222 124 L208 116 C220 104, 220 64, 208 52 Z",
+        fill: "var(--mist-car-glass)",
+        stroke: "var(--text)",
+        "stroke-width": 1.15,
+      }),
+      svgEl("path", {
+        d: "M84 48 C74 62, 74 106, 84 120 L108 114 C102 98, 102 70, 108 54 Z",
+        fill: "var(--mist-car-glass)",
+        stroke: "var(--text)",
+        "stroke-width": 1.05,
+      })
+    );
+
+    // Side window hairline states
+    const winAttrsTop = {
+      d: "M114 40 L216 40",
+      stroke: winStroke,
+      "stroke-width": vis.windowState === "closed" ? 1.1 : 1.9,
+      "stroke-linecap": "round",
+      class: "svg-smooth",
+    };
+    const winAttrsBot = {
+      d: "M114 128 L216 128",
+      stroke: winStroke,
+      "stroke-width": vis.windowState === "closed" ? 1.1 : 1.9,
+      "stroke-linecap": "round",
+      class: "svg-smooth",
+    };
+    if (winDash) {
+      winAttrsTop["stroke-dasharray"] = winDash;
+      winAttrsBot["stroke-dasharray"] = winDash;
+    }
+    svg.append(svgEl("path", winAttrsTop), svgEl("path", winAttrsBot));
+
+    // Folding side mirrors (sync strictly with lock state)
+    const mirrorTop = svgEl("g", {
+      class: "svg-smooth",
+      style: `transform-origin: 224px 36px; transform: rotate(${mirrorRot}deg);`,
+    });
+    mirrorTop.append(svgEl("path", {
+      d: "M224 34 L216 18 C215 15, 222 14, 226 19 L229 34",
+      fill: "var(--mist-car-fill)",
+      stroke: "var(--text)",
+      "stroke-width": 1.2,
+    }));
+    const mirrorBot = svgEl("g", {
+      class: "svg-smooth",
+      style: `transform-origin: 224px 132px; transform: rotate(${-mirrorRot}deg);`,
+    });
+    mirrorBot.append(svgEl("path", {
+      d: "M224 134 L216 150 C215 153, 222 154, 226 149 L229 134",
+      fill: "var(--mist-car-fill)",
+      stroke: "var(--text)",
+      "stroke-width": 1.2,
+    }));
+    svg.append(mirrorTop, mirrorBot);
+
+    // Lynk & Co twin-blade DRL & tail hairlines
+    svg.append(
+      svgEl("path", {
+        d: "M294 45 L306 50 M294 123 L306 118",
+        stroke: "var(--text)",
+        "stroke-width": 1.8,
+        "stroke-linecap": "round",
+      }),
+      svgEl("path", {
+        d: "M56 54 L66 54 M56 114 L66 114",
+        stroke: "var(--danger)",
+        "stroke-width": 1.6,
+        "stroke-linecap": "round",
+        "stroke-opacity": 0.72,
+      })
+    );
+
+    // Front windshield defrost wavy vector lines
+    if (animateInteractive && vis.defrost) {
+      const dfG = svgEl("g");
+      [
+        { d: "M236 62 C240 66, 232 70, 236 74", delay: "0s" },
+        { d: "M240 78 C244 82, 236 86, 240 90", delay: "0.3s" },
+        { d: "M236 94 C240 98, 232 102, 236 106", delay: "0.6s" },
+      ].forEach((w) => {
+        dfG.append(svgEl("path", {
+          d: w.d,
+          stroke: "var(--brand)",
+          "stroke-width": 1.4,
+          "stroke-linecap": "round",
+          class: "anim-heat",
+          style: `animation-delay: ${w.delay};`,
+        }));
+      });
+      svg.append(dfG);
+    }
+
+    // Live cabin seats (left-hand drive top view: driver at lower side y=102, passenger at y=66)
+    svg.append(
+      buildSeatVisualSvgGroup(178, 102, vis.driverHeat, vis.driverVent),
+      buildSeatVisualSvgGroup(178, 66, vis.passHeat, vis.passVent)
+    );
+
+    // Steering wheel ring + spinning heat halo
+    svg.append(svgEl("circle", {
+      cx: 204,
+      cy: 102,
+      r: 7,
+      fill: "none",
+      stroke: vis.steeringHeat ? "var(--mist-warm)" : "var(--text-muted)",
+      "stroke-width": vis.steeringHeat ? 2.1 : 1.1,
+      class: "svg-smooth",
+    }));
+    if (animateInteractive && vis.steeringHeat) {
+      svg.append(svgEl("circle", {
+        cx: 204,
+        cy: 102,
+        r: 10.5,
+        fill: "none",
+        stroke: "var(--mist-warm)",
+        "stroke-width": 0.9,
+        "stroke-dasharray": "3 3",
+        class: "anim-spin",
+      }));
+    }
+
+    // Rear seat silhouette hairline
+    svg.append(svgEl("rect", {
+      x: 116,
+      y: 54,
+      width: 24,
+      height: 60,
+      rx: 8,
+      fill: "none",
+      stroke: "var(--border-strong)",
+      "stroke-width": 1,
+    }));
+
+    // Animated AC airflow ribbons inside cabin
+    if (animateInteractive && vis.acOn) {
+      const acG = svgEl("g", { opacity: 0.92 });
+      const flowCls = vis.rapidWarm || vis.rapidCool ? "anim-flow-fast" : "anim-flow";
+      [
+        { d: "M214 72 C192 68, 166 58, 128 64", sw: 1.5, da: "8 6", delay: "0s" },
+        { d: "M216 84 C188 84, 158 84, 122 84", sw: 1.6, da: "9 6", delay: "0.25s" },
+        { d: "M214 96 C192 100, 166 110, 128 104", sw: 1.5, da: "8 6", delay: "0.5s" },
+      ].forEach((rib) => {
+        acG.append(svgEl("path", {
+          d: rib.d,
+          stroke: acColor,
+          "stroke-width": rib.sw,
+          "stroke-dasharray": rib.da,
+          "stroke-linecap": "round",
+          class: flowCls,
+          style: `animation-delay: ${rib.delay};`,
+        }));
+      });
+      svg.append(acG);
+    }
+
+    // Subtle cabin ventilation breeze across side windows
+    if (animateInteractive && vis.cabinVent) {
+      svg.append(
+        svgEl("path", {
+          d: "M132 32 C164 26, 186 26, 212 32",
+          stroke: "var(--brand)",
+          "stroke-width": 1.2,
+          "stroke-dasharray": "6 6",
+          "stroke-linecap": "round",
+          class: "anim-flow",
+        }),
+        svgEl("path", {
+          d: "M132 136 C164 142, 186 142, 212 136",
+          stroke: "var(--brand)",
+          "stroke-width": 1.2,
+          "stroke-dasharray": "6 6",
+          "stroke-linecap": "round",
+          class: "anim-flow",
+        })
+      );
+    }
+
+    return svg;
+  }
+
+  function buildSeatVisualSvgGroup(cx, cy, heat, vent) {
+    const g = svgEl("g");
+    const tint = heat > 0 ? "var(--mist-warm-soft)" : vent > 0 ? "var(--brand-soft)" : "none";
+    const stroke = heat > 0 ? "var(--mist-warm)" : vent > 0 ? "var(--brand)" : "var(--border-strong)";
+    g.append(
+      svgEl("rect", {
+        x: cx - 12,
+        y: cy - 13,
+        width: 24,
+        height: 26,
+        rx: 6,
+        fill: tint,
+        stroke,
+        "stroke-width": 1.15,
+        class: "svg-smooth",
+      }),
+      svgEl("rect", {
+        x: cx - 8,
+        y: cy - 16,
+        width: 16,
+        height: 4,
+        rx: 2,
+        fill: "none",
+        stroke,
+        "stroke-width": 1,
+      })
+    );
+    const offsets = [-6, 0, 6];
+    if (heat > 0) {
+      offsets.slice(0, Math.min(3, heat)).forEach((dx, i) => {
+        g.append(svgEl("path", {
+          d: `M${cx + dx - 1.5} ${cy + 6} C${cx + dx + 2} ${cy + 2}, ${cx + dx - 2} ${cy - 2}, ${cx + dx + 1.5} ${cy - 6}`,
+          stroke: "var(--mist-warm)",
+          "stroke-width": 1.35,
+          "stroke-linecap": "round",
+          fill: "none",
+          class: "anim-heat",
+          style: `animation-delay: ${i * 0.25}s;`,
+        }));
+      });
+    } else if (vent > 0) {
+      const dur = Math.max(0.65, 1.5 - vent * 0.25).toFixed(2);
+      offsets.slice(0, Math.min(3, vent)).forEach((dx, i) => {
+        g.append(svgEl("path", {
+          d: `M${cx + dx} ${cy - 7} L${cx + dx} ${cy + 7}`,
+          stroke: "var(--brand)",
+          "stroke-width": 1.3,
+          "stroke-dasharray": "4 4",
+          "stroke-linecap": "round",
+          fill: "none",
+          class: "anim-flow",
+          style: `animation-duration: ${dur}s; animation-delay: ${i * 0.2}s;`,
+        }));
+      });
+    }
+    return g;
+  }
+
+  function extractLiveVehicleVisualState(snapshot) {
+    const vs = snapshot?.gric?.vehicle_status || {};
+    const sec = vs.security || {};
+    const cli = vs.climate || {};
+    const energy = vs.energy || {};
+    const chg = vs.charging || {};
+
+    let windowState = sec._optimistic_window_state || "";
+    if (!windowState) {
+      if (Number(sec.windows_open_count || 0) > 0) {
+        const wPos = cli.window_positions || sec.window_positions || {};
+        const maxPos = Object.values(wPos).reduce((acc, v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? Math.max(acc, n) : acc;
+        }, 0);
+        windowState = maxPos > 0 && maxPos <= 25 ? "vent" : "open";
+      } else {
+        windowState = "closed";
+      }
+    }
+
+    let driverHeat = state.rcSeatState.driverHeat;
+    let driverVent = state.rcSeatState.driverVent;
+    if (!state.rcSeatState.userEdited) {
+      const srvHeat = Number(cli.seat_heat_level);
+      const srvVent = Number(cli.seat_vent_level);
+      if (cli.seat_heat_active && Number.isFinite(srvHeat) && srvHeat > 0) {
+        driverHeat = Math.min(3, Math.max(1, Math.round(srvHeat)));
+      }
+      if (cli.seat_vent_active && Number.isFinite(srvVent) && srvVent > 0) {
+        driverVent = Math.min(3, Math.max(1, Math.round(srvVent)));
+      }
+    }
+
+    const interiorRaw = cli.interior_temp_c;
+    const interiorTemp = interiorRaw !== null && interiorRaw !== undefined && interiorRaw !== ""
+      ? Number(interiorRaw)
+      : null;
+
+    return {
+      locked: sec.central_locked !== false,
+      trunkOpen: sec.trunk_open === true,
+      windowState,
+      acOn: cli.ac_on === true || cli.pre_climate_active === true,
+      rapidWarm: cli.rapid_warm_active === true,
+      rapidCool: cli.rapid_cool_active === true,
+      temp: Number(state.rcClimateDraft.temp ?? 22.0),
+      duration: Number(state.rcClimateDraft.duration ?? 15),
+      driverHeat,
+      driverVent,
+      passHeat: state.rcSeatState.passHeat,
+      passVent: state.rcSeatState.passVent,
+      steeringHeat: cli.steering_heat_active === true,
+      defrost: cli.defrost_active === true,
+      cabinVent: cli.cabin_vent_active === true,
+      interiorTemp: Number.isFinite(interiorTemp) ? interiorTemp : null,
+      soc: energy.soc_pct !== null && energy.soc_pct !== undefined && energy.soc_pct !== "" ? Number(energy.soc_pct) : null,
+      evRangeKm: energy.ev_range_km ?? null,
+      charging: chg.is_charging === true,
+      superCharging: chg.charge_phase_code === "super_charging",
+      scheduled: chg.is_scheduled_charging === true || chg.charge_phase_code === "scheduled",
+      plugged: chg.is_plugged_in === true || chg.is_charging === true,
+      healthCharge: chg.health_charging_active === true,
+      targetSoc: chg.target_soc !== null && chg.target_soc !== undefined && chg.target_soc !== "" ? Number(chg.target_soc) : null,
+      powerKw: chg.power_kw ?? null,
+      remainMin: chg.time_to_full_min ?? null,
+      chargeLabel: chg.charge_status_label || "",
+      scheduledStart: chg.scheduled_start || "",
+      scheduledEnd: chg.scheduled_end || "",
+      pos: vs.position || null,
+    };
+  }
+
+  function renderVehicleHeroCover(snapshot) {
+    const hero = document.getElementById("veh-hero-cover-stage");
+    if (!hero) return;
+    const hasCover = Boolean(state.customCarCoverDataUrl);
+    const hasSnap = Boolean(snapshot && typeof snapshot === "object");
+    if (!hasSnap && !hasCover) {
+      hero.hidden = true;
+      hero.replaceChildren();
+      return;
+    }
+    hero.hidden = false;
+    hero.replaceChildren();
+
+    const vis = extractLiveVehicleVisualState(snapshot);
+    const firstVeh = Array.isArray(snapshot?.vehicles) && snapshot.vehicles.length > 0 ? snapshot.vehicles[0] : null;
+
+    if (hasCover) {
+      const img = document.createElement("img");
+      img.className = "veh-hero-cover-img";
+      img.alt = "爱车自定义封面";
+      img.src = state.customCarCoverDataUrl;
+      const scrim = document.createElement("div");
+      scrim.className = "veh-hero-cover-scrim";
+      hero.append(img, scrim);
+    }
+
+    const topBar = document.createElement("div");
+    topBar.className = "veh-hero-top-actions";
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.id = "btn-veh-cover-pick";
+    pickBtn.className = "veh-hero-action-btn";
+    pickBtn.textContent = hasCover ? "更换爱车封面" : "自定义封面";
+    pickBtn.addEventListener("click", () => {
+      document.getElementById("veh-cover-file-input")?.click();
+    });
+    topBar.append(pickBtn);
+    if (hasCover) {
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.id = "btn-veh-cover-reset";
+      resetBtn.className = "veh-hero-action-btn";
+      resetBtn.textContent = "恢复默认";
+      resetBtn.addEventListener("click", clearCustomCarCover);
+      topBar.append(resetBtn);
+    }
+    hero.append(topBar);
+
+    if (!hasCover) {
+      const wfWrap = document.createElement("div");
+      wfWrap.className = "veh-hero-wireframe-wrap";
+      wfWrap.append(buildWireframeCarSvgNode(vis, "rc-cabin-svg", { interactive: false }));
+      hero.append(wfWrap);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "veh-hero-bottom-bar";
+    const titleGroup = document.createElement("div");
+    titleGroup.className = "veh-hero-title-group";
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = firstVeh?.vehicle_type_name || firstVeh?.item_name || firstVeh?.model_name || "领克座驾";
+    titleGroup.append(nameEl);
+    const plate = firstVeh?.plate_no || firstVeh?.plate_masked;
+    if (plate) {
+      const pSpan = document.createElement("span");
+      pSpan.className = "hint mono";
+      pSpan.textContent = plate;
+      titleGroup.append(pSpan);
+    }
+
+    const pills = document.createElement("div");
+    pills.className = "veh-hero-meta-pills";
+    const addPill = (text, cls = "pill") => {
+      const sp = document.createElement("span");
+      sp.className = cls;
+      sp.textContent = text;
+      pills.append(sp);
+    };
+    if (hasSnap) {
+      addPill(vis.locked ? "已锁车" : "未锁车", `pill ${vis.locked ? "" : "pill-warning"}`);
+      if (Number.isFinite(vis.soc)) {
+        const rng = vis.evRangeKm !== null && vis.evRangeKm !== undefined && vis.evRangeKm !== "" ? ` · ${vis.evRangeKm}km` : "";
+        addPill(`${vis.soc}%${rng}`, "pill pill-brand tnum");
+      }
+      if (Number.isFinite(vis.interiorTemp)) {
+        addPill(`车内 ${vis.interiorTemp.toFixed(1)}°`, "pill tnum");
+      }
+      const coords = vis.pos ? validateLatLng(vis.pos.latitude, vis.pos.longitude) : null;
+      if (coords) {
+        const gpsA = document.createElement("a");
+        gpsA.className = "pill pill-success";
+        gpsA.style.textDecoration = "none";
+        gpsA.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${coords.lng.toFixed(6)},${coords.lat.toFixed(6)}`)}&name=${encodeURIComponent("车辆位置")}`;
+        gpsA.target = "_blank";
+        gpsA.rel = "noopener noreferrer";
+        gpsA.textContent = `定位 ${coords.lat.toFixed(3)}, ${coords.lng.toFixed(3)} ↗`;
+        pills.append(gpsA);
+      }
+    }
+
+    bar.append(titleGroup, pills);
+    hero.append(bar);
+  }
+
+  function renderRcCabinVectorStage() {
+    const stage = document.getElementById("rc-cabin-vector-stage");
+    if (!stage) return;
+    const vis = extractLiveVehicleVisualState(state.account?.vehicle_snapshot || null);
+    stage.replaceChildren();
+    stage.append(buildWireframeCarSvgNode(vis, "rc-cabin-svg", { interactive: true }));
+    const cap = document.createElement("div");
+    cap.className = "rc-stage-caption mono";
+    const summary = [
+      vis.locked ? "已落锁" : "未落锁",
+      vis.trunkOpen ? "尾门开启" : null,
+      Number.isFinite(vis.interiorTemp) ? `车内 ${vis.interiorTemp.toFixed(1)}°C` : null,
+      vis.acOn ? `空调 ${vis.temp.toFixed(1)}°C` : null,
+    ].filter(Boolean).join(" · ");
+    cap.textContent = summary || "实时座舱线框同步";
+    stage.append(cap);
+  }
+
+  function renderChargeBatteryVectorStage(chgOverride) {
+    const stage = document.getElementById("chg-battery-vector-stage");
+    if (!stage) return;
+    const vis = extractLiveVehicleVisualState(state.account?.vehicle_snapshot || null);
+    const chg = chgOverride && typeof chgOverride === "object" ? chgOverride : null;
+    const soc = Number.isFinite(vis.soc) ? Math.max(0, Math.min(100, vis.soc)) : 0;
+    const hasSoc = Number.isFinite(vis.soc);
+    const socRangeEl = document.getElementById("chg-target-soc-range");
+    const targetDraft = socRangeEl ? Number(socRangeEl.value || 90) : (Number.isFinite(vis.targetSoc) ? vis.targetSoc : 90);
+    const clampedTarget = Math.max(50, Math.min(100, Number.isFinite(targetDraft) ? targetDraft : 90));
+
+    const isCharging = chg ? chg.is_charging === true : vis.charging;
+    const isSuper = chg ? chg.charge_phase_code === "super_charging" : vis.superCharging;
+    const isScheduled = chg ? (chg.is_scheduled_charging === true || chg.charge_phase_code === "scheduled") : vis.scheduled;
+    const isPlugged = chg ? (chg.is_plugged_in === true || isCharging) : vis.plugged;
+    const powerKw = chg?.power_kw ?? vis.powerKw;
+    const remainMin = chg?.time_to_full_min ?? vis.remainMin;
+    const statusTxt = isSuper
+      ? "超充中"
+      : isCharging
+        ? "交流充电中"
+        : isScheduled
+          ? "预约待充"
+          : isPlugged
+            ? "已插枪未充"
+            : "未插枪待机";
+    const lineClr = isSuper || isCharging ? "var(--success)" : isScheduled ? "var(--brand)" : "var(--text)";
+    const fillW = Math.round(1.94 * soc);
+    const targetX = 88 + Math.round(1.94 * clampedTarget);
+
+    stage.replaceChildren();
+    const svg = svgEl("svg", {
+      viewBox: "0 0 360 120",
+      class: "chg-battery-svg",
+      fill: "none",
+      "aria-hidden": "true",
+    });
+
+    svg.append(svgEl("path", {
+      d: "M12 60 L66 60",
+      stroke: "var(--border-strong)",
+      "stroke-width": 1.4,
+      "stroke-linecap": "round",
+    }));
+    if (isPlugged) {
+      svg.append(svgEl("path", {
+        d: "M12 60 L78 60",
+        stroke: lineClr,
+        "stroke-width": isSuper ? 2.4 : 1.7,
+        "stroke-dasharray": isSuper ? "10 6" : "6 6",
+        "stroke-linecap": "round",
+        class: isSuper ? "anim-flow-fast" : "anim-flow",
+      }));
+    }
+    svg.append(svgEl("rect", {
+      x: 64,
+      y: 51,
+      width: 16,
+      height: 18,
+      rx: 4,
+      fill: "var(--mist-car-fill)",
+      stroke: isPlugged ? lineClr : "var(--text)",
+      "stroke-width": 1.25,
+    }));
+    if (isScheduled) {
+      svg.append(svgEl("circle", {
+        cx: 72,
+        cy: 60,
+        r: 16,
+        stroke: "var(--brand)",
+        "stroke-width": 1,
+        "stroke-dasharray": "6 5",
+        class: "anim-orbit",
+      }));
+    }
+    svg.append(
+      svgEl("rect", {
+        x: 86,
+        y: 28,
+        width: 198,
+        height: 64,
+        rx: 12,
+        fill: "var(--mist-car-fill)",
+        stroke: "var(--text)",
+        "stroke-width": 1.35,
+      }),
+      svgEl("rect", {
+        x: 286,
+        y: 48,
+        width: 7,
+        height: 24,
+        rx: 3,
+        fill: "none",
+        stroke: "var(--text)",
+        "stroke-width": 1.2,
+      })
+    );
+    if (hasSoc && fillW > 0) {
+      svg.append(svgEl("rect", {
+        x: 88,
+        y: 30,
+        width: fillW,
+        height: 60,
+        rx: 10,
+        fill: isCharging ? "var(--success-bg)" : "var(--brand-soft)",
+        class: "svg-smooth",
+      }));
+    }
+    for (let i = 1; i <= 7; i += 1) {
+      const x = 86 + i * 24.75;
+      svg.append(svgEl("line", {
+        x1: x,
+        y1: 36,
+        x2: x,
+        y2: 84,
+        stroke: "var(--border)",
+        "stroke-width": 1,
+      }));
+    }
+    svg.append(svgEl("line", {
+      x1: targetX,
+      y1: 20,
+      x2: targetX,
+      y2: 100,
+      stroke: "var(--text)",
+      "stroke-width": 1.3,
+      "stroke-dasharray": "3 3",
+    }));
+    const targetTxt = svgEl("text", {
+      x: targetX,
+      y: 14,
+      "text-anchor": "middle",
+      "font-size": 12,
+      "font-family": "ui-monospace, monospace",
+      fill: "var(--text-muted)",
+    });
+    targetTxt.textContent = `${clampedTarget}%`;
+    const socTxt = svgEl("text", {
+      x: 185,
+      y: 67,
+      "text-anchor": "middle",
+      "font-size": 28,
+      "font-weight": 300,
+      "font-family": "ui-monospace, monospace",
+      fill: "var(--text)",
+    });
+    socTxt.textContent = hasSoc ? `${soc}%` : "--%";
+    svg.append(targetTxt, socTxt);
+
+    const cap = document.createElement("div");
+    cap.className = "rc-stage-caption mono";
+    if (isCharging || isSuper) cap.style.color = "var(--success)";
+    const extras = [];
+    if (isCharging && powerKw !== null && powerKw !== undefined && powerKw !== "") extras.push(`${powerKw} kW`);
+    if (isCharging && remainMin !== null && remainMin !== undefined && remainMin !== "") extras.push(`约 ${remainMin} 分钟`);
+    cap.textContent = extras.length > 0 ? `${statusTxt} · ${extras.join(" · ")}` : statusTxt;
+    stage.append(svg, cap);
+  }
+
+  function renderValleyTimelineRuler(startHm, endHm) {
+    const host = document.getElementById("chg-valley-ruler");
+    if (!host) return;
+    const parsePct = (hm) => {
+      const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hm || "").trim());
+      if (!m) return null;
+      return ((Number(m[1]) * 60 + Number(m[2])) / 1440) * 100;
+    };
+    const sp = parsePct(startHm) ?? (22 / 24) * 100;
+    const ep = parsePct(endHm) ?? (8 / 24) * 100;
+    const wraps = ep <= sp;
+
+    host.replaceChildren();
+    const track = document.createElement("div");
+    track.className = "chg-ruler-track";
+    const addWin = (leftPct, widthPct) => {
+      const wEl = document.createElement("div");
+      wEl.className = "chg-ruler-window";
+      wEl.style.left = `${leftPct.toFixed(2)}%`;
+      wEl.style.width = `${Math.max(1, widthPct).toFixed(2)}%`;
+      track.append(wEl);
+    };
+    if (wraps) {
+      addWin(sp, 100 - sp);
+      addWin(0, ep);
+    } else {
+      addWin(sp, ep - sp);
+    }
+    for (const p of [0, 25, 50, 75, 100]) {
+      const tk = document.createElement("span");
+      tk.className = "chg-ruler-tick";
+      tk.style.left = `${p}%`;
+      track.append(tk);
+    }
+    const labels = document.createElement("div");
+    labels.className = "chg-ruler-labels";
+    for (const lb of ["00", "06", "12", "18", "24"]) {
+      const s = document.createElement("span");
+      s.textContent = lb;
+      labels.append(s);
+    }
+    host.append(track, labels);
+  }
+
+  function renderRcConfirmSecurityRing(riskLevel) {
+    const wrap = document.getElementById("rc-confirm-ring-wrap");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    const clr = riskLevel === "high" ? "var(--danger)" : riskLevel === "medium" ? "var(--mist-warm)" : "var(--brand)";
+    const svg = svgEl("svg", {
+      viewBox: "0 0 64 64",
+      class: "rc-confirm-ring-svg",
+      fill: "none",
+      stroke: clr,
+      "stroke-width": 1.35,
+      "stroke-linecap": "round",
+    });
+    svg.append(
+      svgEl("circle", { cx: 32, cy: 32, r: 27, "stroke-opacity": 0.22, class: "anim-bio" }),
+      svgEl("circle", { cx: 32, cy: 32, r: 21, "stroke-dasharray": "6 4", "stroke-opacity": 0.48, class: "anim-orbit" }),
+      svgEl("path", { d: "M24 34c0-5 3.6-8.5 8-8.5s8 3.5 8 8.5c0 4-.8 7.5-2.5 10" }),
+      svgEl("path", { d: "M28 34c0-2.5 1.8-4.5 4-4.5s4 2 4 4.5c0 3.2-.6 6-1.8 8.5" }),
+      svgEl("path", { d: "M32 33v6" })
+    );
+    wrap.append(svg);
+  }
+
+  function cloneSnapshotForOptimistic() {
+    if (!state.account) return null;
+    let snap = state.account.vehicle_snapshot;
+    try {
+      snap = snap ? JSON.parse(JSON.stringify(snap)) : {};
+    } catch {
+      snap = {};
+    }
+    if (!snap.gric || typeof snap.gric !== "object") snap.gric = { status: "ok" };
+    if (!snap.gric.vehicle_status || typeof snap.gric.vehicle_status !== "object") snap.gric.vehicle_status = {};
+    const vs = snap.gric.vehicle_status;
+    if (!vs.security || typeof vs.security !== "object") vs.security = {};
+    if (!vs.climate || typeof vs.climate !== "object") vs.climate = {};
+    if (!vs.energy || typeof vs.energy !== "object") vs.energy = {};
+    if (!vs.charging || typeof vs.charging !== "object") vs.charging = {};
+    return snap;
+  }
+
+  function applyOptimisticRcAction(action, params = {}) {
+    if (!state.account) return;
+    const snap = cloneSnapshotForOptimistic();
+    if (!snap) return;
+    const vs = snap.gric.vehicle_status;
+    const sec = vs.security;
+    const cli = vs.climate;
+    const chg = vs.charging;
+
+    if (action === "lock_doors") {
+      sec.central_locked = true;
+      state.rcSonarSeq += 1;
+    } else if (action === "unlock_doors") {
+      sec.central_locked = false;
+      state.rcSonarSeq += 1;
+    } else if (action === "unlock_trunk") {
+      sec.trunk_open = true;
+      sec.trunk_locked = false;
+    } else if (action === "lock_trunk") {
+      sec.trunk_open = false;
+      sec.trunk_locked = true;
+    } else if (action === "find_car_flash" || action === "find_car_horn_flash") {
+      state.rcFlashSeq += 1;
+    } else if (action === "close_windows") {
+      sec.windows_open_count = 0;
+      sec._optimistic_window_state = "closed";
+    } else if (action === "vent_windows") {
+      sec.windows_open_count = 4;
+      sec._optimistic_window_state = "vent";
+    } else if (action === "open_windows") {
+      sec.windows_open_count = 4;
+      sec._optimistic_window_state = "open";
+    } else if (action === "climate_start") {
+      cli.ac_on = true;
+      cli.pre_climate_active = true;
+    } else if (action === "climate_stop") {
+      cli.ac_on = false;
+      cli.pre_climate_active = false;
+      cli.rapid_warm_active = false;
+      cli.rapid_cool_active = false;
+    } else if (action === "rapid_warm") {
+      const en = Boolean(params.enable);
+      cli.rapid_warm_active = en;
+      if (en) {
+        cli.rapid_cool_active = false;
+        cli.ac_on = true;
+      }
+    } else if (action === "rapid_cool") {
+      const en = Boolean(params.enable);
+      cli.rapid_cool_active = en;
+      if (en) {
+        cli.rapid_warm_active = false;
+        cli.ac_on = true;
+      }
+    } else if (action === "seat_heat") {
+      const lvl = Math.max(0, Math.min(3, Number(params.level || 0)));
+      const seatKey = params.seat === "passenger" ? "passHeat" : "driverHeat";
+      const oppKey = params.seat === "passenger" ? "passVent" : "driverVent";
+      state.rcSeatState.userEdited = true;
+      state.rcSeatState[seatKey] = lvl;
+      if (lvl > 0) state.rcSeatState[oppKey] = 0;
+      cli.seat_heat_active = state.rcSeatState.driverHeat > 0 || state.rcSeatState.passHeat > 0;
+      cli.seat_heat_level = String(state.rcSeatState.driverHeat || state.rcSeatState.passHeat || 0);
+    } else if (action === "seat_ventilation") {
+      const lvl = Math.max(0, Math.min(3, Number(params.level || 0)));
+      const seatKey = params.seat === "passenger" ? "passVent" : "driverVent";
+      const oppKey = params.seat === "passenger" ? "passHeat" : "driverHeat";
+      state.rcSeatState.userEdited = true;
+      state.rcSeatState[seatKey] = lvl;
+      if (lvl > 0) state.rcSeatState[oppKey] = 0;
+      cli.seat_vent_active = state.rcSeatState.driverVent > 0 || state.rcSeatState.passVent > 0;
+      cli.seat_vent_level = String(state.rcSeatState.driverVent || state.rcSeatState.passVent || 0);
+    } else if (action === "steering_heat") {
+      cli.steering_heat_active = Boolean(params.enable);
+    } else if (action === "defrost") {
+      cli.defrost_active = Boolean(params.enable);
+    } else if (action === "cabin_ventilation") {
+      cli.cabin_vent_active = Boolean(params.enable);
+    } else if (action === "charge_start") {
+      chg.is_charging = true;
+      chg.is_plugged_in = true;
+      chg.is_scheduled_charging = false;
+      chg.charge_phase_code = "charging";
+      chg.charge_status_label = "充电中";
+    } else if (action === "charge_stop") {
+      chg.is_charging = false;
+      const plugged = chg.is_plugged_in === true;
+      chg.charge_phase_code = plugged ? "plugged_idle" : "unplugged";
+      chg.charge_status_label = plugged ? "已插枪未充电" : "未充电";
+    } else if (action === "health_charge_start") {
+      chg.health_charging_active = true;
+    } else if (action === "health_charge_stop") {
+      chg.health_charging_active = false;
+    } else if (action === "charge_target_soc") {
+      const target = Math.max(50, Math.min(100, Number(params.soc || 90)));
+      chg.target_soc = target;
+    }
+
+    state.account.vehicle_snapshot = snap;
+    renderRcCabinVectorStage();
+    renderRcLiveStrip(snap);
+    renderChargeBatteryVectorStage(chg);
+    renderVehicleHeroCover(snap);
+    renderRemoteControlActions(state.account?.remote_control?.actions || [], { force: true });
+    if (typeof window.syncChargeManagerPanel === "function") {
+      window.syncChargeManagerPanel(chg);
+    }
+  }
+
+  function makeStudioIcon(kind, color = "currentColor", extraClass = "") {
+    const svg = svgEl("svg", {
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: color,
+      "stroke-width": 1.4,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: extraClass,
+      "aria-hidden": "true",
+    });
+    const add = (tag, attrs) => svg.append(svgEl(tag, attrs));
+    if (kind === "lock") {
+      add("rect", { x: 6, y: 11, width: 12, height: 9, rx: 2 });
+      add("path", { d: "M8.5 11V8a3.5 3.5 0 0 1 7 0v3" });
+    } else if (kind === "unlock") {
+      add("rect", { x: 6, y: 11, width: 12, height: 9, rx: 2 });
+      add("path", { d: "M8.5 11V8a3.5 3.5 0 0 1 6.7-1.4" });
+    } else if (kind === "trunk") {
+      add("path", { d: "M4 17h16" });
+      add("path", { d: "M6 17l2-7h8l2 7" });
+      add("path", { d: "M10 10L8 5" });
+    } else if (kind === "flash") {
+      add("circle", { cx: 12, cy: 12, r: 4 });
+      add("path", { d: "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4" });
+    } else if (kind === "fan") {
+      add("circle", { cx: 12, cy: 12, r: 2 });
+      add("path", { d: "M12 10c0-4 4-6 6-3s-1 5-4 5" });
+      add("path", { d: "M14 12c4 0 6 4 3 6s-5-1-5-4" });
+      add("path", { d: "M12 14c0 4-4 6-6 3s1-5 4-5" });
+      add("path", { d: "M10 12c-4 0-6-4-3-6s5 1 5 4" });
+    } else if (kind === "seat") {
+      add("path", { d: "M7 5v9a2 2 0 0 0 2 2h7" });
+      add("path", { d: "M9 16v3" });
+      add("path", { d: "M16 16l2 3" });
+    } else if (kind === "steer") {
+      add("circle", { cx: 12, cy: 12, r: 8 });
+      add("circle", { cx: 12, cy: 12, r: 2 });
+      add("path", { d: "M4.5 11h5.5M14 11h5.5M12 14v6" });
+    } else if (kind === "defrost") {
+      add("path", { d: "M4 15l3-8h10l3 8a24 24 0 0 1-16 0Z" });
+      add("path", { d: "M9 12c1-1.5-1-2.5 0-4M12 12c1-1.5-1-2.5 0-4M15 12c1-1.5-1-2.5 0-4" });
+    } else if (kind === "cvent") {
+      add("path", { d: "M3 9h12a2.5 2.5 0 1 0-2.5-2.5" });
+      add("path", { d: "M3 13h15a2.5 2.5 0 1 1-2.5 2.5" });
+      add("path", { d: "M3 17h8" });
+    } else if (kind === "charge") {
+      add("path", { d: "M13 2L4 14h7l-1 8 9-12h-7l1-8z" });
+    } else {
+      add("circle", { cx: 12, cy: 12, r: 6 });
+    }
+    return svg;
+  }
+
+  function dispatchRcAction(actionKey, params = {}, opts = {}) {
+    if (!state.account?.remote_control?.user_enabled) {
+      showToast("请先开启本账号远程车控开关", "warning");
+      return;
+    }
+    const actionObj = state.rcActionsMap.get(actionKey) || {
+      action: actionKey,
+      label: opts.label || actionKey,
+      risk_level: opts.risk_level || "low",
+      confirm_warning: opts.confirm_warning || "即将向车辆发送远程物理控制指令，请确认周边环境安全。",
+    };
+    if (actionObj.risk_level === "high" || opts.forceConfirm) {
+      openRcConfirmDialog(actionObj, params, opts.summary);
+      return;
+    }
+    executeRemoteControlDirect(actionObj, params);
+  }
+
+  async function executeRemoteControlDirect(actionObj, params = {}, opts = {}) {
+    const isRisky = actionObj.risk_level === "high";
+    const nowMs = Date.now();
+    const lockUntil = isRisky ? state.rcRiskyCooldownUntil : state.rcNormalCooldownUntil;
+    const remSec = Math.ceil((lockUntil - nowMs) / 1000);
+    if (remSec > 0) {
+      const msg = `冷却中 · 请 ${remSec}s 后重试`;
+      showToast(msg, "warning");
+      if (typeof opts.onError === "function") opts.onError(new Error(msg));
+      return false;
+    }
+
+    const prevSnapshot = state.account?.vehicle_snapshot
+      ? (() => { try { return JSON.parse(JSON.stringify(state.account.vehicle_snapshot)); } catch { return state.account.vehicle_snapshot; } })()
+      : null;
+    const prevSeatState = { ...state.rcSeatState };
+    const pinCode = String(opts.pinCode || "").trim();
+
+    applyOptimisticRcAction(actionObj.action, params);
+    try {
+      const res = await apiFetch("/api/account/vehicle/control/execute", {
+        method: "POST",
+        body: JSON.stringify({
+          action: actionObj.action,
+          params: params || {},
+          confirm_ack: true,
+          pin_code: pinCode,
+        }),
+      });
+      if (isRisky) state.rcRiskyCooldownUntil = Date.now() + 3000;
+      else state.rcNormalCooldownUntil = Date.now() + 1000;
+      renderLiveTimers();
+      renderRcFeedback(res);
+
+      const refreshedSnap = res.refreshed_snapshot || res.snapshot;
+      if (refreshedSnap && typeof refreshedSnap === "object") {
+        if (state.account) state.account.vehicle_snapshot = refreshedSnap;
+        state.lastVehicleRenderKey = "";
+        renderVehicleCard(refreshedSnap, Boolean(state.account?.gric_configured ?? true));
+      }
+      renderRcCabinVectorStage();
+      renderRemoteControlActions(state.account?.remote_control?.actions || [], { force: true });
+      showToast(res.message || `${actionObj.label || actionObj.action}已发送`, res.ok === false ? "warning" : "success");
+      await refreshAccountOnly();
+      return true;
+    } catch (err) {
+      if (err.status === 429 && err.detail?.retry_after) {
+        const waitMs = Math.max(1, Number(err.detail.retry_after)) * 1000;
+        if (isRisky || err.detail?.risk_tier === "risky") state.rcRiskyCooldownUntil = Date.now() + waitMs;
+        else state.rcNormalCooldownUntil = Date.now() + waitMs;
+        renderLiveTimers();
+      }
+      if (state.account) state.account.vehicle_snapshot = prevSnapshot;
+      state.rcSeatState = prevSeatState;
+      renderRcCabinVectorStage();
+      renderRcLiveStrip(prevSnapshot);
+      renderChargeBatteryVectorStage(prevSnapshot?.gric?.vehicle_status?.charging || null);
+      renderVehicleHeroCover(prevSnapshot);
+      renderRemoteControlActions(state.account?.remote_control?.actions || [], { force: true });
+      if (typeof window.syncChargeManagerPanel === "function" && prevSnapshot?.gric?.vehicle_status?.charging) {
+        window.syncChargeManagerPanel(prevSnapshot.gric.vehicle_status.charging);
+      }
+      showToast(err.message || "指令执行失败", "danger");
+      if (typeof opts.onError === "function") opts.onError(err);
+      return false;
     }
   }
 
@@ -3606,231 +4707,415 @@
     strip.hidden = false;
   }
 
-  function renderRemoteControlActions(actions) {
+  function renderRemoteControlActions(actions, opts = {}) {
     const grid = document.getElementById("rc-actions-grid");
     const climateDeck = document.getElementById("rc-climate-deck");
     if (!grid) return;
     const list = Array.isArray(actions) ? actions : [];
-    const liveInteriorForKey = state.account?.vehicle_snapshot?.gric?.vehicle_status?.climate?.interior_temp_c ?? "";
-    const rcActionsKey = `${liveInteriorForKey}|${list.map((a) => `${a.action}:${a.label}:${a.risk_level}`).join(",")}`;
-    if (state.lastRcActionsKey === rcActionsKey && grid.childElementCount > 0) {
+    state.rcActionsMap = new Map();
+    for (const act of list) {
+      if (act && act.action) state.rcActionsMap.set(act.action, act);
+    }
+
+    renderRcCabinVectorStage();
+
+    const vis = extractLiveVehicleVisualState(state.account?.vehicle_snapshot || null);
+    const rcActionsKey = [
+      vis.locked,
+      vis.trunkOpen,
+      vis.windowState,
+      vis.acOn,
+      vis.rapidWarm,
+      vis.rapidCool,
+      vis.driverHeat,
+      vis.driverVent,
+      vis.passHeat,
+      vis.passVent,
+      vis.steeringHeat,
+      vis.defrost,
+      vis.cabinVent,
+      vis.charging,
+      vis.plugged,
+      state.rcClimateDraft.temp,
+      state.rcClimateDraft.duration,
+      list.map((a) => `${a.action}:${a.risk_level}`).join(","),
+    ].join("|");
+
+    if (!opts.force && state.lastRcActionsKey === rcActionsKey && grid.childElementCount > 0) {
       return;
     }
     state.lastRcActionsKey = rcActionsKey;
-    // 在重建网格前保留用户已选择的空调/座椅/方向盘参数，避免 refreshSessionAndPublic() 重置输入
-    const savedParamValues = {
-      temp: document.getElementById("rc-param-temp")?.value ?? "22",
-      duration: document.getElementById("rc-param-duration")?.value ?? "15",
-      seat: document.getElementById("rc-param-seat")?.value ?? "driver",
-      seatLevel: document.getElementById("rc-param-seat-level")?.value ?? "2",
-      steeringEnable: document.getElementById("rc-param-steering-enable")?.value ?? "true",
-    };
+
     grid.replaceChildren();
     if (climateDeck) climateDeck.replaceChildren();
-    const catMeta = {
-      lock: "门锁与后备箱",
-      window: "车窗控制",
-      find: "寻车提醒",
-      charge: "充电控制",
-      climate: "空调与舒适",
-    };
-    const grouped = new Map();
-    for (const act of list) {
-      const cat = act.category || "other";
-      if (!grouped.has(cat)) grouped.set(cat, []);
-      grouped.get(cat).push(act);
-    }
 
-    const createRcBtn = (act) => {
-      const [, , btnRiskCls] = riskBadgeMeta(act.risk_level);
+    // ---------- Page 1: 座舱安防 (4-column quick strip + window 3-state rail + charge shortcut) ----------
+    const quickStack = document.createElement("div");
+    quickStack.className = "rc-quick-stack";
+
+    const strip = document.createElement("div");
+    strip.className = "mist-glass-panel rc-quick-strip";
+    const quickItems = [
+      {
+        key: "lock_doors",
+        label: "锁车",
+        icon: "lock",
+        active: vis.locked,
+        risky: false,
+        onClick: () => dispatchRcAction("lock_doors", {}, { label: "锁车" }),
+      },
+      {
+        key: "unlock_doors",
+        label: "解锁",
+        icon: "unlock",
+        active: !vis.locked,
+        risky: true,
+        onClick: () => dispatchRcAction("unlock_doors", {}, { label: "解锁车门", risk_level: "high", confirm_warning: "将物理解锁全部车门并展开后视镜，请确认周边环境安全。" }),
+      },
+      {
+        key: vis.trunkOpen ? "lock_trunk" : "unlock_trunk",
+        label: vis.trunkOpen ? "锁尾门" : "开尾门",
+        icon: "trunk",
+        active: vis.trunkOpen,
+        risky: !vis.trunkOpen,
+        onClick: () => vis.trunkOpen
+          ? dispatchRcAction("lock_trunk", {}, { label: "锁闭尾门" })
+          : dispatchRcAction("unlock_trunk", {}, { label: "开启尾门", risk_level: "high", confirm_warning: "将弹开/解锁后备箱尾门，请确认车尾无障碍物。" }),
+      },
+      {
+        key: "find_car_flash",
+        label: "闪灯寻车",
+        icon: "flash",
+        active: false,
+        risky: false,
+        onClick: () => dispatchRcAction("find_car_flash", {}, { label: "闪灯寻车" }),
+      },
+    ];
+    for (const item of quickItems) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `rc-action-btn ${btnRiskCls}`;
-      btn.append(makeRcIcon(act.action));
-      const span = document.createElement("span");
-      span.textContent = act.label || act.action;
-      btn.append(span);
-      btn.addEventListener("click", () => openRcConfirmDialog(act));
-      return btn;
-    };
-
-    // Page 1: Quick control Bento (lock / window / find / charge)
-    const quickOrder = ["lock", "window", "find", "charge"];
-    for (const cat of quickOrder) {
-      const items = grouped.get(cat);
-      if (!items || items.length === 0) continue;
-      const card = document.createElement("article");
-      card.className = "rc-category-card";
-      const h = document.createElement("h4");
-      h.textContent = catMeta[cat] || cat;
-      card.append(h);
-      const row = document.createElement("div");
-      row.className = "rc-action-btn-grid";
-      for (const act of items) row.append(createRcBtn(act));
-      card.append(row);
-      grid.append(card);
-    }
-    // Any extra unknown non-climate categories
-    for (const [cat, items] of grouped.entries()) {
-      if (cat === "climate" || quickOrder.includes(cat)) continue;
-      const card = document.createElement("article");
-      card.className = "rc-category-card";
-      const h = document.createElement("h4");
-      h.textContent = catMeta[cat] || cat;
-      card.append(h);
-      const row = document.createElement("div");
-      row.className = "rc-action-btn-grid";
-      for (const act of items) row.append(createRcBtn(act));
-      card.append(row);
-      grid.append(card);
-    }
-
-    // Page 2: Climate & Comfort Deck
-    const climateItems = grouped.get("climate") || [];
-    if (climateDeck && climateItems.length > 0) {
-      const card = document.createElement("article");
-      card.className = "rc-climate-card";
-      const top = document.createElement("div");
-      top.className = "rc-climate-top";
-
-      // Left: Tactile temperature stepper + presets
-      const tempPanel = document.createElement("div");
-      tempPanel.className = "rc-temp-panel";
-      const tempHead = document.createElement("div");
-      tempHead.className = "rc-temp-head";
-      const tempLbl = document.createElement("label");
-      tempLbl.htmlFor = "rc-param-temp";
-      tempLbl.textContent = "目标空调温度 (°C)";
-      const liveInterior = state.account?.vehicle_snapshot?.gric?.vehicle_status?.climate?.interior_temp_c;
-      tempHead.append(tempLbl);
-      if (liveInterior !== null && liveInterior !== undefined && liveInterior !== "") {
-        const liBadge = document.createElement("span");
-        liBadge.className = "pill tnum";
-        liBadge.textContent = `车内 ${liveInterior}°C`;
-        tempHead.append(liBadge);
+      btn.className = `rc-quick-btn${item.active ? " is-active" : ""}${item.risky ? " is-risky" : ""}`;
+      btn.append(makeStudioIcon(item.icon));
+      const lbl = document.createElement("span");
+      lbl.textContent = item.label;
+      if (item.risky) {
+        const dot = document.createElement("span");
+        dot.className = "rc-risk-dot";
+        dot.setAttribute("aria-hidden", "true");
+        lbl.append(dot);
       }
+      btn.append(lbl);
+      btn.addEventListener("click", item.onClick);
+      strip.append(btn);
+    }
+    quickStack.append(strip);
 
-      const stepper = document.createElement("div");
-      stepper.className = "rc-temp-stepper";
-      const tempInp = document.createElement("input");
-      tempInp.type = "number";
-      tempInp.id = "rc-param-temp";
-      tempInp.min = "15.5";
-      tempInp.max = "30";
-      tempInp.step = "0.5";
-      tempInp.value = String(savedParamValues.temp);
-      const clampTemp = (val) => {
-        const n = Number(val);
-        if (!Number.isFinite(n)) return 22;
-        return Math.min(30, Math.max(15.5, Math.round(n * 2) / 2));
-      };
+    // Window 3-state hairline rail + horn shortcut
+    const winRail = document.createElement("div");
+    winRail.className = "mist-glass-panel rc-window-rail";
+    const winLeft = document.createElement("div");
+    winLeft.className = "rc-window-rail-left";
+    const winLbl = document.createElement("span");
+    winLbl.className = "rc-window-label";
+    winLbl.textContent = "车窗";
+    const winTabs = document.createElement("div");
+    winTabs.className = "rc-window-tabs";
+    for (const [wk, wlabel, actionKey, isRisky, warn] of [
+      ["closed", "闭窗", "close_windows", false, ""],
+      ["vent", "透气 ·", "vent_windows", true, "将降下车窗透气缝隙，请注意防雨与防盗。"],
+      ["open", "全开 ·", "open_windows", true, "将完全降下四门车窗，请确认周边环境安全。"],
+    ]) {
+      const wb = document.createElement("button");
+      wb.type = "button";
+      wb.className = `rc-win-btn${vis.windowState === wk ? " is-active" : ""}`;
+      wb.textContent = wlabel;
+      wb.addEventListener("click", () => dispatchRcAction(actionKey, {}, {
+        label: wk === "closed" ? "一键闭窗" : wk === "vent" ? "车窗透气" : "车窗全开",
+        risk_level: isRisky ? "high" : "low",
+        confirm_warning: warn || undefined,
+      }));
+      winTabs.append(wb);
+    }
+    winLeft.append(winLbl, winTabs);
+    const hornBtn = document.createElement("button");
+    hornBtn.type = "button";
+    hornBtn.className = "btn-sm btn-ghost";
+    hornBtn.textContent = "鸣笛闪灯";
+    hornBtn.addEventListener("click", () => dispatchRcAction("find_car_horn_flash", {}, { label: "鸣笛闪灯寻车" }));
+    winRail.append(winLeft, hornBtn);
+    quickStack.append(winRail);
+
+    // Compact charging shortcut bar
+    const chgBar = document.createElement("div");
+    chgBar.className = "mist-glass-panel rc-charge-shortcut";
+    const chgInfo = document.createElement("div");
+    chgInfo.className = "rc-charge-shortcut-info";
+    chgInfo.append(makeStudioIcon("charge", vis.charging ? "var(--success)" : "var(--text-muted)"));
+    const chgTxt = document.createElement("span");
+    chgTxt.textContent = vis.chargeLabel || (vis.charging ? "充电中" : vis.scheduled ? "预约待充" : vis.plugged ? "已插枪未充" : "未插枪");
+    chgInfo.append(chgTxt);
+    if (Number.isFinite(vis.soc)) {
+      const sp = document.createElement("span");
+      sp.className = "pill pill-brand mono tnum";
+      sp.textContent = `${vis.soc}%`;
+      chgInfo.append(sp);
+    }
+    const chgBtns = document.createElement("div");
+    chgBtns.className = "btn-row";
+    chgBtns.style.gap = "0.45rem";
+    const chgToggleBtn = document.createElement("button");
+    chgToggleBtn.type = "button";
+    chgToggleBtn.className = vis.charging ? "btn-sm btn-ghost" : "btn-sm btn-primary";
+    chgToggleBtn.textContent = vis.charging ? "停止充电" : "开始充电";
+    chgToggleBtn.addEventListener("click", () => dispatchRcAction(vis.charging ? "charge_stop" : "charge_start", {}, {
+      label: vis.charging ? "停止充电" : "开始充电",
+    }));
+    const jumpChgBtn = document.createElement("button");
+    jumpChgBtn.type = "button";
+    jumpChgBtn.className = "btn-sm btn-ghost";
+    jumpChgBtn.textContent = "充电管理 ›";
+    jumpChgBtn.addEventListener("click", () => {
+      document.getElementById("tab-veh-charge")?.click();
+    });
+    chgBtns.append(chgToggleBtn, jumpChgBtn);
+    chgBar.append(chgInfo, chgBtns);
+    quickStack.append(chgBar);
+
+    grid.append(quickStack);
+
+    // ---------- Page 2: 空调与座椅 (Mist Studio 2.1 Climate Atelier + Dual-Seat + Direct Comfort Switches) ----------
+    if (climateDeck) {
+      const studioGrid = document.createElement("div");
+      studioGrid.className = "rc-climate-studio-grid";
+
+      const acColor = state.rcClimateDraft.temp >= 24 ? "var(--mist-warm)" : "var(--brand)";
+
+      // Left column: Climate Atelier card
+      const atelier = document.createElement("div");
+      atelier.className = "mist-glass-panel rc-climate-atelier";
+
+      const head = document.createElement("div");
+      head.className = "rc-atelier-head";
+      const title = document.createElement("div");
+      title.className = "rc-atelier-title";
+      const fanCls = vis.acOn ? (vis.rapidWarm || vis.rapidCool ? "anim-spin-fast" : "anim-spin") : "";
+      title.append(makeStudioIcon("fan", vis.acOn ? acColor : "var(--text-muted)", fanCls));
+      const tName = document.createElement("span");
+      tName.textContent = "座舱空调";
+      const tState = document.createElement("span");
+      tState.className = "hint mono";
+      tState.textContent = vis.acOn ? `${state.rcClimateDraft.duration}m 运行` : "待机";
+      title.append(tName, tState);
+
+      const acSwitch = document.createElement("input");
+      acSwitch.type = "checkbox";
+      acSwitch.setAttribute("switch", "");
+      acSwitch.setAttribute("aria-label", "座舱空调开关");
+      acSwitch.className = `hair-switch-input ${state.rcClimateDraft.temp >= 24 ? "tone-warm" : "tone-brand"}`;
+      acSwitch.checked = vis.acOn;
+      acSwitch.addEventListener("change", () => {
+        if (acSwitch.checked) {
+          dispatchRcAction("climate_start", {
+            temperature: Number(state.rcClimateDraft.temp),
+            duration_min: Number(state.rcClimateDraft.duration),
+          }, { label: `开启空调 ${Number(state.rcClimateDraft.temp).toFixed(1)}°C` });
+        } else {
+          dispatchRcAction("climate_stop", {}, { label: "关闭空调" });
+        }
+      });
+      head.append(title, acSwitch);
+
+      const tempRow = document.createElement("div");
+      tempRow.className = "rc-atelier-temp-row";
       const minusBtn = document.createElement("button");
       minusBtn.type = "button";
       minusBtn.id = "btn-rc-temp-minus";
-      minusBtn.className = "rc-temp-step-btn btn-ghost";
+      minusBtn.className = "rc-atelier-step-btn";
       minusBtn.setAttribute("aria-label", "降低 0.5°C");
       minusBtn.textContent = "−";
-      minusBtn.addEventListener("click", () => {
-        tempInp.value = String(clampTemp(Number(tempInp.value || 22) - 0.5));
-      });
+
+      const tempCenter = document.createElement("div");
+      tempCenter.className = "rc-atelier-temp-center";
+      const tempValEl = document.createElement("span");
+      tempValEl.className = "rc-atelier-temp-val mono tnum";
+      tempValEl.textContent = `${Number(state.rcClimateDraft.temp).toFixed(1)}°`;
+      const tempSlider = document.createElement("input");
+      tempSlider.type = "range";
+      tempSlider.id = "rc-param-temp";
+      tempSlider.className = "mist-slider";
+      tempSlider.min = "15.5";
+      tempSlider.max = "30";
+      tempSlider.step = "0.5";
+      tempSlider.value = String(state.rcClimateDraft.temp);
+      tempSlider.style.setProperty("--slider-color", acColor);
+
+      const syncTempPreview = (nextTemp) => {
+        const clamped = Math.min(30, Math.max(15.5, Math.round(Number(nextTemp) * 2) / 2));
+        state.rcClimateDraft.temp = clamped;
+        tempValEl.textContent = `${clamped.toFixed(1)}°`;
+        tempSlider.value = String(clamped);
+        const clr = clamped >= 24 ? "var(--mist-warm)" : "var(--brand)";
+        tempSlider.style.setProperty("--slider-color", clr);
+        acSwitch.className = `hair-switch-input ${clamped >= 24 ? "tone-warm" : "tone-brand"}`;
+        renderRcCabinVectorStage();
+      };
+      tempSlider.addEventListener("input", () => syncTempPreview(tempSlider.value));
+      minusBtn.addEventListener("click", () => syncTempPreview(state.rcClimateDraft.temp - 0.5));
+
       const plusBtn = document.createElement("button");
       plusBtn.type = "button";
       plusBtn.id = "btn-rc-temp-plus";
-      plusBtn.className = "rc-temp-step-btn btn-ghost";
+      plusBtn.className = "rc-atelier-step-btn";
       plusBtn.setAttribute("aria-label", "升高 0.5°C");
       plusBtn.textContent = "+";
-      plusBtn.addEventListener("click", () => {
-        tempInp.value = String(clampTemp(Number(tempInp.value || 22) + 0.5));
-      });
-      stepper.append(minusBtn, tempInp, plusBtn);
+      plusBtn.addEventListener("click", () => syncTempPreview(state.rcClimateDraft.temp + 0.5));
 
-      const presetRow = document.createElement("div");
-      presetRow.className = "rc-preset-row";
-      for (const pTemp of [18, 22, 26]) {
-        const pb = document.createElement("button");
-        pb.type = "button";
-        pb.className = "rc-preset-btn tnum";
-        pb.dataset.tempPreset = String(pTemp);
-        pb.textContent = `${pTemp}°C`;
-        pb.addEventListener("click", () => {
-          tempInp.value = String(pTemp);
-        });
-        presetRow.append(pb);
-      }
-      tempPanel.append(tempHead, stepper, presetRow);
+      tempCenter.append(tempValEl, tempSlider);
+      tempRow.append(minusBtn, tempCenter, plusBtn);
 
-      // Right: Duration + presets + seat/level/mode selectors
-      const ctrlGrid = document.createElement("div");
-      ctrlGrid.className = "rc-climate-controls-grid";
-
-      const durField = document.createElement("div");
-      durField.className = "field rc-duration-field";
-      const durLb = document.createElement("label");
-      durLb.htmlFor = "rc-param-duration";
-      durLb.textContent = "运行时长 (5–30 分钟)";
-      const durRow = document.createElement("div");
-      durRow.className = "rc-duration-row";
-      const durInp = document.createElement("input");
-      durInp.type = "number";
-      durInp.id = "rc-param-duration";
-      durInp.min = "5";
-      durInp.max = "30";
-      durInp.step = "1";
-      durInp.value = String(savedParamValues.duration);
-      durRow.append(durInp);
+      const footer = document.createElement("div");
+      footer.className = "rc-atelier-footer";
+      const durRail = document.createElement("div");
+      durRail.className = "rc-dur-rail";
       for (const dMin of [10, 15, 30]) {
         const db = document.createElement("button");
         db.type = "button";
-        db.className = "rc-preset-btn tnum";
-        db.dataset.durationPreset = String(dMin);
-        db.textContent = `${dMin}分`;
+        db.className = `rc-dur-btn${state.rcClimateDraft.duration === dMin ? " is-active" : ""}`;
+        db.textContent = `${dMin}m`;
         db.addEventListener("click", () => {
-          durInp.value = String(dMin);
+          state.rcClimateDraft.duration = dMin;
+          renderRemoteControlActions(state.account?.remote_control?.actions || [], { force: true });
         });
-        durRow.append(db);
+        durRail.append(db);
       }
-      durField.append(durLb, durRow);
 
-      const makeSelField = (id, label, opts, val) => {
-        const f = document.createElement("div");
-        f.className = "field";
-        const lb = document.createElement("label");
-        lb.htmlFor = id;
-        lb.textContent = label;
-        const sel = document.createElement("select");
-        sel.id = id;
-        for (const [ov, ol] of opts) {
-          const o = document.createElement("option");
-          o.value = String(ov);
-          o.textContent = ol;
-          if (String(ov) === String(val)) o.selected = true;
-          sel.append(o);
-        }
-        f.append(lb, sel);
-        return f;
+      const rapidRow = document.createElement("div");
+      rapidRow.className = "rc-rapid-pills";
+      const warmBtn = document.createElement("button");
+      warmBtn.type = "button";
+      warmBtn.className = `rc-rapid-pill${vis.rapidWarm ? " is-warm" : ""}`;
+      warmBtn.textContent = "极速升温";
+      warmBtn.addEventListener("click", () => {
+        const nextEn = !vis.rapidWarm;
+        dispatchRcAction("rapid_warm", { enable: nextEn, duration_min: state.rcClimateDraft.duration }, {
+          label: nextEn ? "开启极速升温" : "关闭极速升温",
+        });
+      });
+      const coolBtn = document.createElement("button");
+      coolBtn.type = "button";
+      coolBtn.className = `rc-rapid-pill${vis.rapidCool ? " is-cool" : ""}`;
+      coolBtn.textContent = "极速降温";
+      coolBtn.addEventListener("click", () => {
+        const nextEn = !vis.rapidCool;
+        dispatchRcAction("rapid_cool", { enable: nextEn, duration_min: state.rcClimateDraft.duration }, {
+          label: nextEn ? "开启极速降温" : "关闭极速降温",
+        });
+      });
+      rapidRow.append(warmBtn, coolBtn);
+      footer.append(durRail, rapidRow);
+
+      atelier.append(head, tempRow, footer);
+      studioGrid.append(atelier);
+
+      // Right column: Dual-seat direct cyclers + direct comfort switches
+      const rightStack = document.createElement("div");
+      rightStack.className = "rc-right-stack";
+
+      const seatSheet = document.createElement("div");
+      seatSheet.className = "mist-glass-panel rc-seat-sheet";
+      const buildSeatBarRow = (label, seatKey, heatLvl, ventLvl) => {
+        const row = document.createElement("div");
+        row.className = "rc-seat-row";
+        const lb = document.createElement("div");
+        lb.className = "rc-seat-label";
+        lb.append(makeStudioIcon("seat", "var(--text-muted)"));
+        const sp = document.createElement("span");
+        sp.textContent = label;
+        lb.append(sp);
+
+        const ctrls = document.createElement("div");
+        ctrls.className = "rc-seat-controls";
+
+        const makeCyclePill = (tag, lvl, tone, actionKey) => {
+          const pb = document.createElement("button");
+          pb.type = "button";
+          pb.className = `rc-seat-pill${lvl > 0 ? (tone === "warm" ? " is-warm" : " is-cool") : ""}`;
+          const t = document.createElement("span");
+          t.textContent = tag;
+          const bars = document.createElement("span");
+          bars.className = "rc-level-bars";
+          for (let i = 1; i <= 3; i += 1) {
+            const b = document.createElement("span");
+            b.className = `rc-level-bar${i <= lvl ? (tone === "warm" ? " on-warm" : " on-cool") : ""}`;
+            bars.append(b);
+          }
+          pb.append(t, bars);
+          pb.addEventListener("click", () => {
+            const nextLvl = (lvl + 1) % 4;
+            const funcTxt = actionKey === "seat_heat" ? "加热" : "通风";
+            dispatchRcAction(actionKey, {
+              seat: seatKey,
+              level: nextLvl,
+              duration_min: state.rcClimateDraft.duration,
+            }, {
+              label: nextLvl > 0 ? `${label}${funcTxt} ${nextLvl}档` : `关闭${label}${funcTxt}`,
+            });
+          });
+          return pb;
+        };
+
+        ctrls.append(
+          makeCyclePill("热", heatLvl, "warm", "seat_heat"),
+          makeCyclePill("风", ventLvl, "cool", "seat_ventilation")
+        );
+        row.append(lb, ctrls);
+        return row;
       };
-
-      ctrlGrid.append(
-        durField,
-        makeSelField("rc-param-seat", "目标座椅", [["driver", "主驾"], ["passenger", "副驾"]], savedParamValues.seat),
-        makeSelField("rc-param-seat-level", "座椅档位", [[0, "0档(关闭)"], [1, "1档"], [2, "2档"], [3, "3档"]], savedParamValues.seatLevel),
-        makeSelField("rc-param-steering-enable", "开关模式", [["true", "开启"], ["false", "关闭"]], savedParamValues.steeringEnable)
+      seatSheet.append(
+        buildSeatBarRow("主驾座椅", "driver", vis.driverHeat, vis.driverVent),
+        buildSeatBarRow("副驾座椅", "passenger", vis.passHeat, vis.passVent)
       );
+      rightStack.append(seatSheet);
 
-      top.append(tempPanel, ctrlGrid);
-      card.append(top);
+      const comfortList = document.createElement("div");
+      comfortList.className = "mist-glass-panel rc-comfort-list";
+      const buildComfortRow = (iconKind, label, checked, tone, actionKey) => {
+        const row = document.createElement("div");
+        row.className = "rc-comfort-row";
+        const lb = document.createElement("div");
+        lb.className = "rc-comfort-label";
+        const iconClr = checked ? (tone === "warm" ? "var(--mist-warm)" : "var(--brand)") : "var(--text-muted)";
+        lb.append(makeStudioIcon(iconKind, iconClr));
+        const sp = document.createElement("span");
+        sp.textContent = label;
+        lb.append(sp);
 
-      const paramHint = document.createElement("p");
-      paramHint.className = "hint";
-      paramHint.style.margin = "0";
-      paramHint.textContent = "座椅档位选「0档(关闭)」可关闭对应座椅加热/通风；「开关模式」选「关闭」可关闭方向盘加热、座舱通风、除霜与极速升/降温。";
-      card.append(paramHint);
+        const sw = document.createElement("input");
+        sw.type = "checkbox";
+        sw.setAttribute("switch", "");
+        sw.setAttribute("aria-label", label);
+        sw.className = `hair-switch-input ${tone === "warm" ? "tone-warm" : "tone-brand"}`;
+        sw.checked = checked;
+        sw.addEventListener("change", () => {
+          dispatchRcAction(actionKey, {
+            enable: sw.checked,
+            duration_min: state.rcClimateDraft.duration,
+          }, {
+            label: sw.checked ? `开启${label}` : `关闭${label}`,
+          });
+        });
+        row.append(lb, sw);
+        return row;
+      };
+      comfortList.append(
+        buildComfortRow("steer", "方向盘加热", vis.steeringHeat, "warm", "steering_heat"),
+        buildComfortRow("defrost", "前风挡除霜", vis.defrost, "brand", "defrost"),
+        buildComfortRow("cvent", "座舱通风", vis.cabinVent, "brand", "cabin_ventilation")
+      );
+      rightStack.append(comfortList);
 
-      const actionGrid = document.createElement("div");
-      actionGrid.className = "rc-climate-actions";
-      for (const act of climateItems) actionGrid.append(createRcBtn(act));
-      card.append(actionGrid);
-      climateDeck.append(card);
+      studioGrid.append(rightStack);
+      climateDeck.append(studioGrid);
     }
   }
 
@@ -6404,7 +7689,22 @@
     };
     const rcRefreshStateBtn = document.getElementById("btn-rc-refresh-state");
     if (rcRefreshStateBtn) {
-      rcRefreshStateBtn.addEventListener("click", () => refreshRcState(rcRefreshStateBtn, "已刷新车控状态与实时车况"));
+      rcRefreshStateBtn.addEventListener("click", () => {
+        state.rcSonarSeq += 1;
+        if (typeof state.triggerVehicleRefreshFn === "function") {
+          state.triggerVehicleRefreshFn("fast");
+        } else {
+          refreshRcState(rcRefreshStateBtn, "已刷新车控状态与实时车况");
+        }
+      });
+    }
+    const vehCoverFileInput = document.getElementById("veh-cover-file-input");
+    if (vehCoverFileInput) {
+      vehCoverFileInput.addEventListener("change", () => {
+        const picked = vehCoverFileInput.files && vehCoverFileInput.files[0];
+        if (picked) importCustomCarCoverFile(picked);
+        vehCoverFileInput.value = "";
+      });
     }
     const rcLogsRefreshBtn = document.getElementById("btn-rc-logs-refresh");
     if (rcLogsRefreshBtn) {
@@ -6660,6 +7960,8 @@
     if (rcConfirmDialog) {
       rcConfirmDialog.addEventListener("close", () => {
         state.rcPendingAction = null;
+        const cPin = document.getElementById("rc-confirm-pin");
+        if (cPin) cPin.value = "";
       });
     }
     const rcConfirmCancel = document.getElementById("btn-rc-confirm-cancel");
@@ -6677,8 +7979,9 @@
         rcConfirmSubmit.disabled = true;
         const errEl = document.getElementById("rc-confirm-error");
         if (errEl) errEl.hidden = true;
+        const confirmPinInput = document.getElementById("rc-confirm-pin");
         const pinInput = document.getElementById("rc-pin-code");
-        const pinCode = pinInput ? pinInput.value.trim() : "";
+        const pinCode = (confirmPinInput?.value || pinInput?.value || "").trim();
         try {
           if (pending.customEndpoint) {
             const res = await apiFetch(pending.customEndpoint, {
@@ -6696,27 +7999,21 @@
             await refreshAccountOnly();
             return;
           }
-          const res = await apiFetch("/api/account/vehicle/control/execute", {
-            method: "POST",
-            body: JSON.stringify({
-              action: pending.actionObj.action,
-              params: pending.params || {},
-              confirm_ack: true,
-              pin_code: pinCode,
-            }),
-          });
+          if (confirmPinInput) confirmPinInput.value = "";
           if (pinInput) pinInput.value = "";
-          state.rcPendingAction = null;
-          await closeDialogSmooth(rcConfirmDialog);
-          renderRcFeedback(res);
-          const refreshedSnap = res.refreshed_snapshot || res.snapshot;
-          if (refreshedSnap && typeof refreshedSnap === "object") {
-            if (state.account) state.account.vehicle_snapshot = refreshedSnap;
-            state.lastVehicleRenderKey = "";
-            renderVehicleCard(refreshedSnap, Boolean(state.account?.gric_configured ?? true));
+          const ok = await executeRemoteControlDirect(pending.actionObj, pending.params || {}, {
+            pinCode,
+            onError: (err) => {
+              if (errEl) {
+                errEl.textContent = err.message || "指令执行失败";
+                errEl.hidden = false;
+              }
+            },
+          });
+          if (ok) {
+            state.rcPendingAction = null;
+            await closeDialogSmooth(rcConfirmDialog);
           }
-          showToast(res.message || "车控指令已发送", res.ok ? "success" : "warning");
-          await refreshAccountOnly();
         } catch (err) {
           if (errEl) {
             errEl.textContent = err.message;
@@ -7304,6 +8601,7 @@
       }
     }
 
+    state.triggerVehicleRefreshFn = triggerVehicleSnapshotRefresh;
     const vehBtn = document.getElementById("btn-vehicle-refresh");
     if (vehBtn) {
       vehBtn.addEventListener("click", () => triggerVehicleSnapshotRefresh("fast"));
@@ -7313,15 +8611,22 @@
       vehFullBtn.addEventListener("click", () => triggerVehicleSnapshotRefresh("full"));
     }
 
-    // 充电管理面板：状态同步 + 启停/健康充/目标SOC/一键峰谷/预约充电
+    // 充电管理面板：状态同步 + 启停/健康充开关/目标SOC矢量标尺/一键峰谷/预约充电
     let lastValleyResult = null;
     window.syncChargeManagerPanel = function syncChargeManagerPanel(chg) {
       const pill = document.getElementById("chg-mgr-status-pill");
       const summary = document.getElementById("chg-mgr-summary");
       const socRange = document.getElementById("chg-target-soc-range");
       const socLabel = document.getElementById("chg-target-soc-label");
+      const healthSw = document.getElementById("chg-health-switch");
+      const sEl = document.getElementById("chg-book-start");
+      const eEl = document.getElementById("chg-book-end");
       if (!chg || !pill || !summary) return;
+      const hasVal = (v) => v !== null && v !== undefined && v !== "";
       pill.textContent = chg.charge_status_label || (chg.is_charging ? "充电中" : (chg.is_plugged_in ? "已插枪未充电" : "未插枪"));
+      if (healthSw && chg.health_charging_active !== undefined && chg.health_charging_active !== null) {
+        healthSw.checked = chg.health_charging_active === true;
+      }
       const parts = [];
       if (hasVal(chg.power_kw)) parts.push(`功率 ${chg.power_kw} kW`);
       if (hasVal(chg.time_to_full_min)) parts.push(`剩余约 ${chg.time_to_full_min} 分钟`);
@@ -7336,46 +8641,38 @@
       }
       summary.textContent = parts.length > 0 ? parts.join(" · ") : "已同步最新充电状态。";
       if (chg.scheduled_start && chg.scheduled_end) {
-        const sEl = document.getElementById("chg-book-start");
-        const eEl = document.getElementById("chg-book-end");
         if (sEl && !sEl.dataset.userEdited) sEl.value = chg.scheduled_start;
         if (eEl && !eEl.dataset.userEdited) eEl.value = chg.scheduled_end;
       }
+      renderChargeBatteryVectorStage(chg);
+      renderValleyTimelineRuler(sEl?.value || "22:00", eEl?.value || "08:00");
     };
 
     async function runDirectChargeAction(action, params, label) {
-      try {
-        const res = await apiFetch("/api/account/vehicle/control/execute", {
-          method: "POST",
-          body: JSON.stringify({ action, params: params || {}, confirm_ack: true }),
-        });
-        const snap = res.refreshed_snapshot || res.snapshot;
-        if (snap && typeof snap === "object") {
-          if (state.account) state.account.vehicle_snapshot = snap;
-          state.lastVehicleRenderKey = "";
-          renderVehicleCard(snap, true);
-        }
-        showToast(res.message || `${label}已下发`, res.ok === false ? "warning" : "success");
-        await refreshAccountOnly();
-      } catch (err) {
-        showToast(err.message, "danger");
-      }
+      await executeRemoteControlDirect(
+        { action, label, risk_level: "low" },
+        params || {}
+      );
     }
 
     const chgStartBtn = document.getElementById("btn-chg-start");
     if (chgStartBtn) chgStartBtn.addEventListener("click", () => runDirectChargeAction("charge_start", {}, "开始充电"));
     const chgStopBtn = document.getElementById("btn-chg-stop");
     if (chgStopBtn) chgStopBtn.addEventListener("click", () => runDirectChargeAction("charge_stop", {}, "停止充电"));
-    const chgHealthOnBtn = document.getElementById("btn-chg-health-on");
-    if (chgHealthOnBtn) chgHealthOnBtn.addEventListener("click", () => runDirectChargeAction("health_charge_start", {}, "开启健康充电"));
-    const chgHealthOffBtn = document.getElementById("btn-chg-health-off");
-    if (chgHealthOffBtn) chgHealthOffBtn.addEventListener("click", () => runDirectChargeAction("health_charge_stop", {}, "关闭健康充电"));
+    const chgHealthSw = document.getElementById("chg-health-switch");
+    if (chgHealthSw) {
+      chgHealthSw.addEventListener("change", () => {
+        const enable = chgHealthSw.checked;
+        runDirectChargeAction(enable ? "health_charge_start" : "health_charge_stop", {}, enable ? "开启健康充电" : "关闭健康充电");
+      });
+    }
 
     const chgSocRange = document.getElementById("chg-target-soc-range");
     const chgSocLabel = document.getElementById("chg-target-soc-label");
     if (chgSocRange && chgSocLabel) {
       chgSocRange.addEventListener("input", () => {
         chgSocLabel.textContent = `${chgSocRange.value}%`;
+        renderChargeBatteryVectorStage();
       });
     }
     document.querySelectorAll(".chg-soc-preset").forEach((el) => {
@@ -7384,6 +8681,7 @@
         if (val && chgSocRange && chgSocLabel) {
           chgSocRange.value = val;
           chgSocLabel.textContent = `${val}%`;
+          renderChargeBatteryVectorStage();
         }
       });
     });
@@ -7396,8 +8694,11 @@
 
     const chgBookStart = document.getElementById("chg-book-start");
     const chgBookEnd = document.getElementById("chg-book-end");
-    if (chgBookStart) chgBookStart.addEventListener("input", () => { chgBookStart.dataset.userEdited = "1"; });
-    if (chgBookEnd) chgBookEnd.addEventListener("input", () => { chgBookEnd.dataset.userEdited = "1"; });
+    const syncRuler = () => renderValleyTimelineRuler(chgBookStart?.value || "22:00", chgBookEnd?.value || "08:00");
+    if (chgBookStart) chgBookStart.addEventListener("input", () => { chgBookStart.dataset.userEdited = "1"; syncRuler(); });
+    if (chgBookEnd) chgBookEnd.addEventListener("input", () => { chgBookEnd.dataset.userEdited = "1"; syncRuler(); });
+    syncRuler();
+    renderChargeBatteryVectorStage();
 
     const chgValleyBtn = document.getElementById("btn-chg-query-valley");
     const chgValleyHint = document.getElementById("chg-valley-hint");
@@ -7415,6 +8716,7 @@
           if (res.ok && res.start_time && res.end_time) {
             if (chgBookStart) { chgBookStart.value = res.start_time; chgBookStart.dataset.userEdited = "1"; }
             if (chgBookEnd) { chgBookEnd.value = res.end_time; chgBookEnd.dataset.userEdited = "1"; }
+            syncRuler();
             if (chgValleyApplyBtn) chgValleyApplyBtn.hidden = false;
             showToast(res.message || "已填入当地峰谷时段", "success");
           } else {

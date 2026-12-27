@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Mapping
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 SERVER_VERSION = APP_VERSION
 DESKTOP_VERSION = APP_VERSION
 REPO_SLUG = "zimiaonei/lynkco-shizuku-auto"

@@ -563,6 +563,17 @@ class TestDesktopWin(unittest.TestCase):
         self.assertTrue(ctrl.lan_enabled)
         self.assertEqual(calls, ["stop", "start:True"])
 
+    def test_desktop_runtime_and_build_script_cover_v2_modules_and_assets(self) -> None:
+        desktop_src = Path("server/desktop_win.py").read_text(encoding="utf-8")
+        build_src = Path("scripts/windows/build_exe.ps1").read_text(encoding="utf-8")
+
+        for mod in ("server.rate_limit", "server.services.mobile_pair"):
+            self.assertIn(f'"{mod}"', desktop_src, f"desktop_win missing runtime check for {mod}")
+            self.assertIn(f'"--hidden-import", "{mod}"', build_src, f"build_exe.ps1 missing hidden-import {mod}")
+
+        for rel in ("server/static/styles.css", "server/static/app.js", "server/static/bg-lines.js"):
+            self.assertIn(f'"{rel}"', desktop_src, f"desktop_win missing resource check for {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()
