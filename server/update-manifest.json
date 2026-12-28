@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "2.0.3",
-  "tag": "server-v2.0.3",
-  "publishedAtIso": "2026-12-28T02:01:04Z",
-  "releaseNotes": "服务器 2.0.3｜修复预约充电状态误判\n\n• 充电状态与预约时段分开显示。车辆明确上报未插枪时，开启预约仍显示「未插枪」。\n• 网页和端云联动可区分已插枪未充电、预约待充、充电中、超充中、充电完成、电池预热、充电故障及对外放电。\n• 修复拔枪后旧数据覆盖实时状态的问题。仅在实际充电时显示功率和预计剩余时间。\n\n升级后刷新车况即可，无需重新设置预约。",
-  "artifactFile": "cloudcheck-server-server-v2.0.3.tar.gz",
-  "sha256": "2c418721d76653b37cb2cba9836e5d1f783cc531eefd1d014d690d850ca8ed63",
-  "bytes": 503240,
+  "version": "2.0.4",
+  "tag": "server-v2.0.4",
+  "publishedAtIso": "2026-12-28T12:18:30Z",
+  "releaseNotes": "服务器 2.0.4｜改进自动分享进度和积分核对\n\n适用于自部署 Web 服务器和端云联动。仅用 Android 单机直连的用户升级手机端至 2.0.7 即可。\n\n• 上报后若「分享热爱」仍未完成，服务器会自动复查，最多两轮。确认完成后刷新 Co 积分余额。\n• 修复上报后查询超时可能引起重复提交的问题。复查不会重新签到或分享。\n• 轻云签网页区分「已上报，分享热爱未完成」和「分享热爱已完成」。若仍未完成，请在领克 App 的「我的 → Co 积分 → 日常任务」查看进度。\n\n「分享热爱」仍需当日实际浏览。上报后积分可能延迟入账，任务和奖励以领克 App 为准。",
+  "artifactFile": "cloudcheck-server-server-v2.0.4.tar.gz",
+  "sha256": "f52ffd8e0dbe296c7101f6d93d60f2d01f72ba30121f13ba16de9190dd91c669",
+  "bytes": 503954,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.3/cloudcheck-server-server-v2.0.3.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.4/cloudcheck-server-server-v2.0.4.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.3/cloudcheck-server-server-v2.0.3.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.4/cloudcheck-server-server-v2.0.4.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v2.0.3.tar.gz",
+  "packageFile": "cloudcheck-server-server-v2.0.4.tar.gz",
   "requirementsSha256": "a380af579b65e8d899f1fb186c9d649d99e3f70aff8d51481af2798df1f831bc"
 }
