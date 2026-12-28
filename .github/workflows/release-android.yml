@@ -336,6 +336,7 @@ jobs:
 
       - name: Restore the verified APK on CNB without rebuilding
         if: inputs.restore_cnb_apk && !inputs.sync_manifest_only
+        timeout-minutes: 15
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag_name }}

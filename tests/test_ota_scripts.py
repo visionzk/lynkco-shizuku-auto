@@ -113,6 +113,10 @@ class TestAndroidOtaScripts(unittest.TestCase):
                 if method == "PUT" and url == "https://cos.example.test/presigned-put":
                     # Pre-signed COS upload must NOT send CNB Bearer Authorization header
                     self.assertNotIn("authorization", hdrs)
+                    self.assertEqual(hdrs["content-length"], str(apk.stat().st_size))
+                    self.assertNotIn("transfer-encoding", hdrs)
+                    self.assertEqual(req.data.read(4), b"PK\x03\x04")
+                    self.assertEqual(req.data.read(), b"release-apk-data")
                     return _FakeHttpResponse(200, b"")
                 if method == "POST" and "/asset-upload-confirmation/" in url:
                     self.assertIn("authorization", hdrs)

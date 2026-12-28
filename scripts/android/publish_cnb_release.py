@@ -150,20 +150,23 @@ def publish_cnb_release_asset(
     if not upload_url or not verify_url:
         raise RuntimeError(f"CNB asset-upload-url missing upload_url/verify_url: {upload_meta}")
 
-    # 3. PUT raw binary to pre-signed URL (NO Authorization header)
-    put_req = urllib.request.Request(
-        upload_url,
-        data=apk_path.read_bytes(),
-        headers={
-            "Content-Type": "application/octet-stream",
-            "User-Agent": USER_AGENT,
-        },
-        method="PUT",
-    )
-    with urllib.request.urlopen(put_req, timeout=180) as put_resp:
-        put_status = getattr(put_resp, "status", 200)
-        if put_status not in (200, 201, 204):
-            raise RuntimeError(f"CNB pre-signed PUT failed with HTTP {put_status}")
+    # Stream the file so the socket write timeout applies per block. COS needs a
+    # fixed content length on this signed PUT and no CNB Authorization header.
+    with apk_path.open("rb") as apk:
+        put_req = urllib.request.Request(
+            upload_url,
+            data=apk,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(file_size),
+                "User-Agent": USER_AGENT,
+            },
+            method="PUT",
+        )
+        with urllib.request.urlopen(put_req, timeout=180) as put_resp:
+            put_status = getattr(put_resp, "status", 200)
+            if put_status not in (200, 201, 204):
+                raise RuntimeError(f"CNB pre-signed PUT failed with HTTP {put_status}")
 
     # 4. Confirm upload via verify_url
     full_verify_url = verify_url if verify_url.startswith("http") else f"{CNB_API_BASE}{verify_url}"
