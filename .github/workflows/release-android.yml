@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      restore_cnb_apk:
+        description: "Re-upload the current verified GitHub Release APK to CNB (master only, no rebuild or manifest changes)"
+        required: false
+        default: false
+        type: boolean
       prerelease:
         description: "Mark as pre-release"
         required: false
@@ -36,7 +41,7 @@ concurrency:
 
 jobs:
   release-android:
-    if: ${{ !inputs.sync_manifest_only }}
+    if: ${{ !inputs.sync_manifest_only && !inputs.restore_cnb_apk }}
     name: Test, Sign Release APK & Publish Multi-Mirror OTA
     runs-on: ubuntu-latest
     steps:
@@ -279,7 +284,8 @@ jobs:
     if: >-
       ${{ !cancelled() && !inputs.prerelease &&
           (needs.release-android.result == 'success' ||
-           (inputs.sync_manifest_only && github.ref == 'refs/heads/master' && needs.release-android.result == 'skipped')) }}
+           ((inputs.sync_manifest_only || inputs.restore_cnb_apk) && github.ref == 'refs/heads/master' &&
+            needs.release-android.result == 'skipped')) }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -287,12 +293,12 @@ jobs:
       - name: Check out published master
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.sync_manifest_only && github.sha || 'master' }}
+          ref: ${{ (inputs.sync_manifest_only || inputs.restore_cnb_apk) && github.sha || 'master' }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Verify the existing GitHub release before manual mirror sync
-        if: inputs.sync_manifest_only
+        if: inputs.sync_manifest_only || inputs.restore_cnb_apk
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag_name }}
@@ -316,7 +322,35 @@ jobs:
               sys.exit("Published APK does not match the manifest")
           PY
 
+      - name: Download the original signed APK and verify its digest
+        if: inputs.restore_cnb_apk && !inputs.sync_manifest_only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          apk="lynkco-shizuku-auto-${RELEASE_TAG}-arm64.apk"
+          test "$(jq -r .apkFile android/update-manifest.json)" = "$apk"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$apk" --dir "$RUNNER_TEMP"
+          echo "$(jq -r .sha256 android/update-manifest.json)  $RUNNER_TEMP/$apk" | sha256sum --check
+
+      - name: Restore the verified APK on CNB without rebuilding
+        if: inputs.restore_cnb_apk && !inputs.sync_manifest_only
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/android/publish_cnb_release.py \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
+            --commitish "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" \
+            --title "$RELEASE_TAG" --body "$(jq -r .releaseNotes android/update-manifest.json)" \
+            --apk "$RUNNER_TEMP/lynkco-shizuku-auto-${RELEASE_TAG}-arm64.apk" \
+            --output-url-file "$RUNNER_TEMP/restored_cnb_url.txt"
+          test -s "$RUNNER_TEMP/restored_cnb_url.txt"
+
       - name: Sync master to CNB mirror & purge jsDelivr manifest cache
+        if: ${{ !inputs.restore_cnb_apk || inputs.sync_manifest_only }}
         continue-on-error: ${{ !inputs.sync_manifest_only }}
         env:
           MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
