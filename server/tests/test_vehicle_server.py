@@ -271,6 +271,52 @@ class TestVehicleServerIntegration(unittest.TestCase):
             self.assertEqual(st_env["gric_source"], "env")
             self.assertEqual(self.secrets_svc.get_secrets()["gricSecret"], "env_gric_secret_1234567890abcdef")
 
+    def test_vehicle_notices_are_owner_only_read_only_and_allow_partial_results(self) -> None:
+        priv = _seed_account(self.db, self.crypto, self.clock)
+        self.secrets_svc.save_manual({"gricSecret": "11112222333344445555666677778888"})
+        jwt = _make_fake_jwt(int(self.clock().timestamp()) + 86400)
+        http = MagicMock()
+        urls = []
+
+        def respond(method, url, **kwargs):
+            urls.append(url)
+            if url.endswith("/auth/oauth2/access-code"):
+                return _mock_resp({"code": "success", "data": {"accessCode": "TEST_CODE"}})
+            if url.endswith("/user/auth/get/token"):
+                return _mock_resp({"code": "0", "data": {"accessToken": jwt}})
+            if url.endswith("/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": "TEST01"}, {"vin": "TEST02", "defaultCarFlag": True}]})
+            if "/car/message/list" in url:
+                return _mock_resp({"code": "0", "data": [{"title": "充电完成", "read": False, "token": jwt}]})
+            if "/alarm/event/query" in url and "alarmVin=TEST02" in url:
+                if sum("/favorite-vehicles" in u for u in urls) > 1:
+                    return _mock_resp({"code": "0", "data": {"events": [{"alarmType": "异常靠近"}]}})
+            return _mock_resp({"code": "500"})
+
+        http.request.side_effect = respond
+        http.post.side_effect = lambda url, **kw: respond("POST", url, **kw)
+        app = create_app(self.cfg, clock=self.clock, session_factory=lambda: http, start_scheduler=False)
+        client = TestClient(app, base_url="https://testserver")
+        cookies, csrf = _user_cookies(self.crypto, self.clock, vault_priv_raw=priv)
+        path = "/api/account/vehicle/notices"
+        self.assertEqual(client.post(path, cookies=cookies).status_code, 403)
+        locked = {k: v for k, v in cookies.items() if k != USER_VAULT_COOKIE_NAME}
+        self.assertEqual(client.post(path, cookies=locked, headers=csrf).status_code, 403)
+        self.assertEqual(urls, [])
+        first = client.post(path, cookies=cookies, headers=csrf)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertNotIn(jwt, first.text)
+        self.assertNotIn("new_gric_jwt", first.text)
+        self.assertEqual(first.json()["gric"]["extended"]["car_messages"], [{"title": "充电完成", "read": False}])
+        self.assertFalse(first.json()["endpoint_statuses"]["gric_sentinel_events"]["ok"])
+        self.assertEqual(client.post(path, cookies=cookies, headers=csrf).status_code, 429)
+        self.clock.advance(181)
+        second = client.post(path, cookies=cookies, headers=csrf)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json()["gric"]["extended"]["sentinel"]["alarm_events"]["events"][0]["alarmType"], "异常靠近")
+        self.assertEqual(sum("/user/auth/get/token" in u for u in urls), 1)
+        self.assertFalse(any("/vehicle/status" in u or "/control/" in u for u in urls))
+
     def test_vehicle_snapshot_api_gric_cache_cooldown_csrf_and_logout_cleanup(self) -> None:
         priv_raw = _seed_account(self.db, self.crypto, self.clock)
         gric_val = "11112222333344445555666677778888"

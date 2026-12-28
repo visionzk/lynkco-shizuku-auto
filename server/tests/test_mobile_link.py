@@ -378,6 +378,17 @@ class MobileLinkTests(unittest.TestCase):
                 body = r_me.json()
                 self.assertFalse(body.get("vault_locked"))
                 self.assertIn("L6T79H2S9PN999888", json.dumps(body, ensure_ascii=False))
+                path = "/api/account/vehicle/notices"
+                headers = {"Authorization": f"Bearer {dev_token}"}
+                with patch.object(app.state.executor, "run_vehicle_notices", return_value={"ok": True}) as query:
+                    locked = mobile.post(path, headers=headers)
+                    self.assertEqual(locked.status_code, 403)
+                    self.assertEqual(locked.json()["code"], "vault_locked")
+                    query.assert_not_awaited()
+                    headers["X-CloudCheck-Vault"] = vault_token
+                    response = mobile.post(path, headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    query.assert_awaited_once_with("acc-ml-001")
 
             with TestClient(app, base_url="https://cc.example.test") as web:
                 r_list = web.get("/api/account/mobile-devices", cookies=cookies)
@@ -403,6 +414,7 @@ class MobileLinkTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(r_after.status_code, 401)
+                self.assertEqual(mobile.post(path, headers=headers).status_code, 401)
 
     def test_mixed_cookie_and_fake_bearer_never_bypasses_csrf(self) -> None:
         clock = _FakeClock(datetime(2026, 12, 26, 20, 20, 0, tzinfo=SHANGHAI_TZ))

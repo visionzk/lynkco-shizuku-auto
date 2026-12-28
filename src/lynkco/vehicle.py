@@ -3570,6 +3570,60 @@ def _extract_paged_items(data: Any, *list_keys: str) -> tuple[list[Any], int | N
     return [], None
 
 
+def fetch_gric_vehicle_notices(
+    *,
+    token: str,
+    device_id: str,
+    secrets: Mapping[str, str],
+    gric_secret: str,
+    lynkco_appsecret: str,
+    cached_gric_jwt: str,
+    cached_gric_jwt_exp: int,
+    session: requests.Session,
+    now_ts: float,
+) -> dict[str, Any]:
+    """仅查询本人默认车辆的车联消息和哨兵报警，避免每次轮询刷新整车档案。"""
+    boot = _bootstrap_gric_vehicle_session(
+        token=token, device_id=device_id, secrets=secrets, gric_secret=gric_secret,
+        lynkco_appsecret=lynkco_appsecret, cached_gric_jwt=cached_gric_jwt,
+        cached_gric_jwt_exp=cached_gric_jwt_exp, session=session, now_ts=now_ts,
+    )
+    result = {k: boot[k] for k in ("gric_jwt_updated", "new_gric_jwt", "new_gric_jwt_exp")}
+    client = boot["veh_client"]
+    if client is None or not boot["car_vin"]:
+        return {**result, "ok": False, "gric": {"status": "no_vehicle"}}
+
+    statuses: dict[str, dict[str, bool]] = {}
+
+    def read(key: str, call: Callable[[], dict[str, Any]]) -> Any:
+        try:
+            response = call()
+            if is_api_ok(response):
+                statuses[key] = {"ok": True}
+                return response.get("data")
+        except Exception:
+            # Do not include upstream exceptions, signed URLs or request data in error responses.
+            pass
+        statuses[key] = {"ok": False}
+        return None
+
+    messages = read("gric_car_message_list", client.get_car_message_list)
+    alarms = read("gric_sentinel_events", lambda: client.get_sentinel_alarm_events(
+        vin=boot["car_vin"], now_ts=now_ts,
+    ))
+    ok = any(status["ok"] for status in statuses.values())
+    return {
+        **result,
+        "ok": ok,
+        "endpoint_statuses": statuses,
+        "gric": {
+            "status": "ok" if ok else "error",
+            "vehicle_detail": {"vin": boot["car_vin"]},
+            "extended": {"car_messages": messages, "sentinel": {"alarm_events": alarms}},
+        },
+    }
+
+
 def fetch_gric_driving_trips(
     *,
     token: str,

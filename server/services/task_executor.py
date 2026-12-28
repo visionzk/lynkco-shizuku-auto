@@ -61,6 +61,7 @@ from src.lynkco.vehicle import (
     execute_gric_remote_control,
     fetch_gric_charging_records,
     fetch_gric_driving_trips,
+    fetch_gric_vehicle_notices,
     fetch_gric_trip_trackpoints,
     fetch_vehicle_and_profile_snapshot,
     fetch_vehicle_fast_status,
@@ -3898,6 +3899,17 @@ class TaskExecutor:
 
             clean_res = _scrub_credentials_only(raw_res, tuple(dict.fromkeys((*extra_secrets, *extra_error_secrets))))
             return row, clean_res, extra_secrets
+
+    async def run_vehicle_notices(self, account_id: str) -> dict[str, Any]:
+        _, notices, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="查询原车通知",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: fetch_gric_vehicle_notices(
+                token=tok, device_id=dev, secrets=sec, gric_secret=gs, lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt, cached_gric_jwt_exp=exp, session=sess, now_ts=ts,
+            ),
+        )
+        return notices
 
     async def run_vehicle_trips(
         self,

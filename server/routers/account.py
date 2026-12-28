@@ -812,6 +812,23 @@ async def fetch_vehicle_snapshot(
     return res
 
 
+@router.post("/vehicle/notices")
+async def fetch_vehicle_notices(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """只读获取当前账号的原车提醒和报警，不更新整车快照或操作已读状态。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _ensure_active_lynkco_account(account, action_label="查询原车通知")
+    if get_user_vault_private_key(request, account) is None:
+        raise ServiceError(403, "vault_locked", "请先解锁隐私库后再查看原车通知")
+    _enforce_manual_cooldown(
+        st, action="vehicle_notices", account_id=account_id, message="原车通知查询冷却中",
+    )
+    return await st.executor.run_vehicle_notices(account_id)
+
+
 @router.post("/vehicle/trips")
 async def fetch_vehicle_trips(
     req: VehicleTripsRequest,
