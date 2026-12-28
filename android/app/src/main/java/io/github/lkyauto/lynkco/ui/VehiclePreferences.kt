@@ -1,8 +1,10 @@
 package io.github.lkyauto.lynkco.ui
 
+import io.github.lkyauto.lynkco.protocol.ChargePhase
 import io.github.lkyauto.lynkco.protocol.RemoteControlResult
 import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
 import io.github.lkyauto.lynkco.protocol.normalizeClockTime
+import io.github.lkyauto.lynkco.protocol.phase
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -32,22 +34,39 @@ internal fun nextSeatLevel(current: Int, longPress: Boolean): Int =
         (current.coerceIn(0, 3) + 1) % 4
     }
 
-internal fun chargeReservationLabel(charging: VehicleChargingStatus?): String {
-    val activePhase = charging?.isScheduledCharging == true || charging?.chargePhaseCode == "scheduled"
+internal fun liveChargeLabel(charging: VehicleChargingStatus?, compact: Boolean = false): String {
+    if (charging == null) return ChargePhase.UNKNOWN.label
+    val phase = charging.phase
+    if (!phase.isCharging) return phase.label
+    return buildString {
+        append(phase.label)
+        charging.powerKw?.takeIf { it.isFinite() && it > 0.0 }?.let {
+            append(if (compact) " " else " · ")
+            append("${formatWholeOrOne(it)} kW")
+        }
+        if (!compact) charging.timeToFullMin?.takeIf { it > 0 }?.let { append(" · 约 $it 分钟") }
+    }
+}
+
+internal fun chargeReservationLabel(charging: VehicleChargingStatus?, compact: Boolean = false): String {
+    val activePhase = charging?.phase == ChargePhase.SCHEDULED
     val enabled = charging?.bookingEnabled
     val start = normalizeClockTime(charging?.scheduledStart)
     val end = normalizeClockTime(charging?.scheduledEnd)
     val window = when {
         charging?.bookingStartOnPlug == true -> "插枪后开始" + (end?.let { "，$it 结束" } ?: "")
         start != null && end != null && start != end -> "$start–" + (if (start > end) "次日 " else "") + end
-        start == null && end != null -> "开始方式待确认，$end 结束"
+        !compact && start == null && end != null -> "开始方式待确认，$end 结束"
         else -> null
     }
+    val activeWindow = if (window != null && (enabled ?: activePhase)) {
+        (if (charging?.bookingRepeat == false) "单次 " else "每日 ") + window
+    } else null
+    if (compact) return activeWindow.orEmpty()
     return when {
         enabled == false && activePhase -> "车况显示预约中，预约开关与时段待核对"
         enabled == false -> "原车预约已关闭"
-        window != null && (enabled == true || activePhase) ->
-            "原车预约已开启 · " + (if (charging?.bookingRepeat == false) "单次 " else "每日 ") + window
+        activeWindow != null -> "原车预约已开启 · $activeWindow"
         enabled == true -> "原车预约已开启，时段暂未返回"
         activePhase -> "车况显示预约中，时段暂未返回"
         window != null -> "原车时段 · $window，开关待确认"

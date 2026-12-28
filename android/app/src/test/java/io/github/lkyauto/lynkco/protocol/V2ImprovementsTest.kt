@@ -140,8 +140,9 @@ class V2ImprovementsTest {
         assertEquals(85, enriched.targetSoc)
         assertEquals("22:00", enriched.scheduledStart)
         assertEquals("06:00", enriched.scheduledEnd)
-        assertEquals(true, enriched.isScheduledCharging)
-        assertEquals("scheduled", enriched.chargePhaseCode)
+        assertEquals(true, enriched.bookingEnabled)
+        assertEquals(false, enriched.isScheduledCharging)
+        assertEquals("plugged_idle", enriched.chargePhaseCode)
 
         // Mars coordinates parsing
         val pos = GricStatusParser.parseGricVehicleStatus(
@@ -150,6 +151,101 @@ class V2ImprovementsTest {
             ).jsonObject
         ).position
         assertEquals(true, pos.marsCoordinates)
+    }
+
+    private fun vehicleWithCharging(fields: String): VehicleGricStatus =
+        GricStatusParser.parseGricVehicleStatus(
+            json.parseToJsonElement("""{"vehicleStatus":{"electricVehicleStatus":{$fields}}}""").jsonObject
+        )
+
+    @Test
+    fun bookingAndWaitingFlagsDoNotProveChargingOrConnection() {
+        val planOnly = vehicleWithCharging(""""bookChargeSts":true,"chargeSts":1""").charging
+        assertEquals(true, planOnly.bookingEnabled)
+        assertNull(planOnly.isPluggedIn)
+        assertNull(planOnly.isCharging)
+        assertEquals(false, planOnly.isScheduledCharging)
+        assertEquals("unknown", planOnly.chargePhaseCode)
+        for ((fields, expected) in listOf(
+            """"isPluggedIn":false,"chargerState":6""" to "unplugged",
+            """"statusOfChargerConnection":0,"stateOfCharge":6""" to "unplugged",
+            """"isPluggedIn":false,"chargerState":31,"isCharging":true""" to "unplugged",
+            """"dcDcConnectStatus":0,"chargerState":6""" to "unplugged",
+            """"chargerState":0,"stateOfCharge":1""" to "idle",
+            """"isPluggedIn":true,"chargerState":0""" to "plugged_idle",
+            """"isPluggedIn":true,"chargeSts":1""" to "scheduled",
+            """"chargerState":6,"stateOfCharge":1""" to "scheduled",
+            """"chargerState":1,"dcDcConnectStatus":0""" to "charging",
+            """"chargerState":31""" to "super_charging"
+        )) {
+            val chg = vehicleWithCharging(""""bookChargeSts":1,$fields""").charging
+            assertEquals(fields, expected, chg.chargePhaseCode)
+            assertEquals(fields, expected == "scheduled", chg.isScheduledCharging)
+            assertEquals(fields, expected in setOf("charging", "super_charging"), chg.isCharging)
+            assertEquals(fields, true, chg.bookingEnabled)
+        }
+    }
+
+    @Test
+    fun confirmedDisconnectionWinsOverWaitingAndSavedPlanOnEitherRead() {
+        val plan = json.parseToJsonElement("""{"startTime":"21:00","endTime":"08:00","command":"start"}""")
+        val latest = vehicleWithCharging(""""bookChargeSts":1,"chargerState":6,"chargeSts":1""")
+        assertNull(latest.charging.isPluggedIn)
+        val disconnected = GricStatusParser.enrichChargingStatusWithMeta(
+            latest, qrvsData = json.parseToJsonElement("""{"statusOfChargerConnection":"0"}"""), chargingPlanData = plan
+        ).charging
+        assertEquals("未插枪", disconnected.chargeStatusLabel)
+        assertEquals(false, disconnected.isScheduledCharging)
+        assertEquals(true, disconnected.bookingEnabled)
+        assertEquals("21:00", disconnected.scheduledStart)
+        assertEquals("08:00", disconnected.scheduledEnd)
+        assertTrue(disconnected.chargeReadbackSummary.contains("连接码 0"))
+        val explicit = GricStatusParser.enrichChargingStatusWithMeta(
+            vehicleWithCharging(""""isPluggedIn":false,"bookChargeSts":1,"chargerState":"PRIVATE","chargeSts":1"""),
+            qrvsData = json.parseToJsonElement("""{"chargerState":2}"""), chargingPlanData = plan
+        ).charging
+        assertEquals("未插枪", explicit.chargeStatusLabel)
+        assertEquals(false, explicit.isCharging)
+        assertTrue(explicit.chargeReadbackSummary.contains("预约开关已开启"))
+        assertFalse(explicit.chargeReadbackSummary.contains("PRIVATE"))
+    }
+
+    @Test
+    fun specificPhasesSurviveOverlappingFlagsAndSecondaryReadings() {
+        val plan = json.parseToJsonElement("""{"startTime":"21:00","endTime":"08:00","command":"start"}""")
+        val stale = json.parseToJsonElement("""{"chargerState":31,"chargePower":68.5}""")
+        for ((state, expected) in mapOf(3 to "completed", 5 to "heating", 8 to "discharging", 14 to "fault")) {
+            val status = vehicleWithCharging(
+                """"chargerState":$state,"isPluggedIn":true,"chargeSts":1,"bookChargeSts":1,"isCharging":true"""
+            )
+            val chg = GricStatusParser.enrichChargingStatusWithMeta(
+                status, qrvsData = stale, chargingPlanData = plan
+            ).charging
+            assertEquals(expected, chg.chargePhaseCode)
+            assertEquals(false, chg.isScheduledCharging)
+            assertEquals(false, chg.isCharging)
+            assertEquals(true, chg.bookingEnabled)
+            assertEquals("21:00", chg.scheduledStart)
+            assertEquals("08:00", chg.scheduledEnd)
+            assertFalse(chg.chargeReadbackSummary.contains("预约待充"))
+        }
+    }
+
+    @Test
+    fun secondaryStatusCanSupplyMissingPhasesAndCommandsClearStaleWaitingFlags() {
+        val plugged = vehicleWithCharging(""""isPluggedIn":true,"bookChargeSts":1""")
+        val completed = GricStatusParser.enrichChargingStatusWithMeta(
+            plugged, qrvsData = json.parseToJsonElement("""{"data":{"vehicleStatus":{"electricVehicleStatus":{"chargerState":4}}}}""")
+        ).charging
+        assertEquals("completed", completed.chargePhaseCode)
+        val waiting = vehicleWithCharging(""""isPluggedIn":true,"chargerState":6,"bookChargeSts":1""").charging
+        val charging = waiting.withChargingCommand(start = true)
+        assertEquals("charging", charging.chargePhaseCode)
+        assertEquals(false, charging.isScheduledCharging)
+        val stopped = charging.withChargingCommand(start = false)
+        assertEquals("plugged_idle", stopped.chargePhaseCode)
+        assertEquals(false, stopped.isScheduledCharging)
+        assertEquals(true, stopped.bookingEnabled)
     }
 
     @Test

@@ -58,6 +58,38 @@ class VehicleInteractionsTest {
         assertTrue(healthChargeReceipt(true, unknown.copy(healthChargingActive = true), "processing").contains("已开启"))
     }
 
+    @Test fun unpluggedHomeShowsTheSavedWindowSeparatelyFromLiveStatus() {
+        val unplugged = VehicleChargingStatus(
+            isPluggedIn = false, isScheduledCharging = true, chargePhaseCode = "scheduled",
+            bookingEnabled = true, bookingRepeat = true, scheduledStart = "21:00", scheduledEnd = "08:00",
+            powerKw = 7.2, timeToFullMin = 30
+        )
+        assertEquals("未插枪", liveChargeLabel(unplugged))
+        assertEquals("未插枪", liveChargeLabel(unplugged, compact = true))
+        assertEquals("每日 21:00–次日 08:00", chargeReservationLabel(unplugged, compact = true))
+        assertEquals("每日 插枪后开始，08:00 结束", chargeReservationLabel(
+            unplugged.copy(bookingStartOnPlug = true), compact = true))
+        for (inactive in listOf(unplugged.copy(bookingEnabled = false), unplugged.copy(bookingEnabled = null),
+            unplugged.copy(scheduledStart = ""), unplugged.copy(scheduledEnd = "21:00"))) {
+            assertEquals("", chargeReservationLabel(inactive, compact = true))
+        }
+    }
+
+    @Test fun onlyLiveChargingShowsPowerAndRemainingTime() {
+        val status = VehicleChargingStatus(isPluggedIn = true, powerKw = 7.2, timeToFullMin = 30)
+        for ((code, label) in mapOf(
+            "scheduled" to "预约待充", "plugged_idle" to "已插枪未充电", "completed" to "充电完成",
+            "heating" to "电池预热中", "fault" to "充电故障", "discharging" to "对外放电中"
+        )) {
+            assertEquals(label, liveChargeLabel(status.copy(chargePhaseCode = code)))
+        }
+        assertEquals("状态未知", liveChargeLabel(null))
+        assertEquals("未充电", liveChargeLabel(VehicleChargingStatus(isCharging = false)))
+        assertEquals("充电中 · 7.2 kW · 约 30 分钟", liveChargeLabel(status.copy(chargePhaseCode = "charging")))
+        assertEquals("超充中 7.2 kW", liveChargeLabel(status.copy(chargePhaseCode = "super_charging"), compact = true))
+        assertEquals("充电中", liveChargeLabel(status.copy(isCharging = true, powerKw = 0.0, timeToFullMin = -1)))
+    }
+
     @Test fun reservationSeparatesMissingDisabledAndScheduledAcrossMidnight() {
         val scheduled = VehicleChargingStatus(isScheduledCharging = true, chargePhaseCode = "scheduled")
         assertFalse(chargeReservationLabel(null).contains("关闭"))

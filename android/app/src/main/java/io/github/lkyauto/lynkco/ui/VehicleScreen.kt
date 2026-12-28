@@ -419,18 +419,6 @@ private fun VehicleLiveTab(snapshot: VehicleSnapshot?) {
 
     // 3b. Energy, Battery & Charging
     val e = vs.energy
-    val chg = vs.charging
-    val chgText = when (chg.isCharging) {
-        true -> {
-            val extra = listOfNotNull(
-                chg.powerKw?.let { "${fmtVal(it)} kW" },
-                chg.timeToFullMin?.let { "约 $it 分钟充满" }
-            ).joinToString(" · ")
-            if (extra.isNotBlank()) "充电中（$extra）" else "充电中"
-        }
-        false -> "未充电"
-        null -> chg.status.orEmpty()
-    }
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("能源、电池与充电", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -453,7 +441,7 @@ private fun VehicleLiveTab(snapshot: VehicleSnapshot?) {
                     "高压电压" to (e.hvBatteryVoltage?.let { "${fmtVal(it)} V" } ?: ""),
                     "动力电池温度" to ((e.hvBatteryTempC ?: e.batteryTempSmartC)?.let { "${fmtVal(it)}°C" } ?: ""),
                     "电池健康度 SOH" to (e.sohPct?.let { "${fmtVal(it)}%" } ?: ""),
-                    "充电状态" to chgText,
+                    "充电状态" to liveChargeLabel(vs.charging),
                     "充电模式" to e.chargeMode.orEmpty(),
                     "充电口盖" to e.chargeLidStatus.orEmpty(),
                     "对外放电" to if (e.discharging == true) "放电中" else ""

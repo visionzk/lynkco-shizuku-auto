@@ -1011,7 +1011,11 @@ class GricApiClient(
             var parsed = GricStatusParser.parseGricVehicleStatus(statusResp.json)
             val chargeMeta = linkedMapOf<String, JsonElement>()
             val once = chargeReadMode == ChargeReadMode.ONCE_V1
-            if (includeChargingMeta || parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true) {
+            val checkConnection = parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true ||
+                parsed.charging.isScheduledCharging == true
+            val checkReservation = parsed.charging.bookingEnabled == true || parsed.charging.isScheduledCharging == true ||
+                parsed.charging.chargeSts == "1"
+            if (includeChargingMeta || checkConnection) {
                 suspend fun readMeta(path: String, type: Int = 1): JsonElement? = readChargeResult {
                     val daily = path == EP_GRIC_CHARGE_PLAN_NEW
                     requestReadFlexibleWithReauth(
@@ -1033,18 +1037,17 @@ class GricApiClient(
                         put("booking_charge", async { readMeta(EP_GRIC_CHARGE_BOOKING) })
                         put("charging_plan", async { readMeta(EP_GRIC_CHARGE_PLAN_NEW) })
                         put("latest_soc", async { readMeta(EP_GRIC_CHARGE_LATEST_SOC) })
-                        if (once || chargeReadMode == ChargeReadMode.HEALTH || parsed.charging.isScheduledCharging == true) {
+                        if (once || chargeReadMode == ChargeReadMode.HEALTH || checkReservation) {
                             put("once_charging_plan", async { readMeta(EP_GRIC_CHARGE_ONCE_PLAN) })
                         }
-                        if (chargeReadMode == ChargeReadMode.HEALTH || parsed.charging.healthChargingActive == null ||
-                            parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true
-                        ) put("qrvs", async { readMeta(EP_GRIC_VEHICLE_STATUS_QRVS) })
+                        if (chargeReadMode == ChargeReadMode.HEALTH || parsed.charging.healthChargingActive == null || checkConnection) {
+                            put("qrvs", async { readMeta(EP_GRIC_VEHICLE_STATUS_QRVS) })
+                        }
                     }
                     for ((key, task) in tasks) chargeMeta[key] = task.await() ?: JsonNull
                 }
                 val checkTimer = chargeReadMode == ChargeReadMode.DAILY_V1 || chargeReadMode == ChargeReadMode.HEALTH ||
-                    parsed.charging.isScheduledCharging == true || parsed.charging.bookingEnabled == true ||
-                    ChargeBookings.parsePlan(chargeMeta["charging_plan"])?.active == true
+                    checkReservation || ChargeBookings.parsePlan(chargeMeta["charging_plan"])?.active == true
                 val timerPlan = if (checkTimer && ChargeBookings.needsTimerRead(ChargeBookings.parse(chargeMeta["booking_charge"]))) {
                     readMeta(EP_GRIC_CHARGE_PLAN_NEW, ChargeBookings.TIMER_TYPE)
                 } else null

@@ -682,13 +682,7 @@ class CloudBackendClient(
             )
         }
         var nextCharging = curStatus.charging
-        optimisticChargingState?.let { isChg ->
-            nextCharging = nextCharging.copy(
-                isCharging = isChg,
-                chargePhaseCode = if (isChg) "charging" else (if (nextCharging.isPluggedIn == true) "plugged_idle" else "unplugged"),
-                chargeStatusLabel = if (isChg) "充电中" else (if (nextCharging.isPluggedIn == true) "已插枪未充电" else "未充电")
-            )
-        }
+        optimisticChargingState?.let { nextCharging = nextCharging.withChargingCommand(it) }
         optimisticHealthCharging?.let { nextCharging = nextCharging.copy(healthChargingActive = it) }
         optimisticTargetSoc?.let { nextCharging = nextCharging.copy(targetSoc = it) }
         return snapshot.copy(

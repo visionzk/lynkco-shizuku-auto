@@ -72,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.lkyauto.lynkco.protocol.BookingChargeConfig
+import io.github.lkyauto.lynkco.protocol.ChargePhase
 import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
 import io.github.lkyauto.lynkco.protocol.RemoteControlActionSpec
 import io.github.lkyauto.lynkco.protocol.RemoteControlAuditEntry
@@ -82,6 +83,7 @@ import io.github.lkyauto.lynkco.protocol.ValleyChargeResult
 import io.github.lkyauto.lynkco.protocol.VehicleChargingStatus
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
 import io.github.lkyauto.lynkco.protocol.normalizeClockTime
+import io.github.lkyauto.lynkco.protocol.phase
 import io.github.lkyauto.lynkco.scheduler.DepartureTiming
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
@@ -1333,33 +1335,17 @@ private fun MistChargeManagementSection(
     }
     val readback = chargeReservationLabel(charging)
     val socDirty = targetSoc != appliedSoc
-    val isCharging = charging?.isCharging == true
-    val isSuper = charging?.chargePhaseCode == "super_charging"
-    val isSched = charging?.isScheduledCharging == true || charging?.chargePhaseCode == "scheduled"
-    val isPlugged = charging?.isPluggedIn == true
-
-    val statusText = buildString {
-        append(
-            charging?.chargeStatusLabel?.takeIf { it.isNotBlank() } ?: when {
-                isSuper -> "超充中"
-                isCharging -> "充电中"
-                isSched -> "预约待充"
-                isPlugged -> "已插枪未充"
-                else -> "未插枪待机"
-            }
-        )
-        charging?.powerKw?.takeIf { it > 0.0 }?.let { append(" · ${fmtOne(it)} kW") }
-        charging?.timeToFullMin?.takeIf { it > 0 }?.let { append(" · 约 $it 分钟") }
-    }
+    val phase = charging?.phase ?: ChargePhase.UNKNOWN
+    val isCharging = phase.isCharging
 
     RemoteBatteryVectorStage(
         socPct = socPct,
         targetSoc = targetSoc,
-        isPluggedIn = isPlugged,
+        isPluggedIn = charging?.isPluggedIn == true,
         isCharging = isCharging,
-        isSuperCharging = isSuper,
-        isScheduledCharging = isSched,
-        statusLabel = statusText
+        isSuperCharging = phase == ChargePhase.SUPER_CHARGING,
+        isScheduledCharging = phase == ChargePhase.SCHEDULED,
+        statusLabel = liveChargeLabel(charging)
     )
 
     // Centered frosted hairline Start/Stop pill

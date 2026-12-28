@@ -1508,6 +1508,8 @@ class GricVehicleAndControlTest {
                     """{"code":"success","data":{"vin":"L6T79999X9P000001","modelName":"领克07 EM-P"}}"""
                 GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST ->
                     """{"code":"success","data":{"vehicleStatus":{"additionalVehicleStatus":{"electricVehicleStatus":{"chargerState":"0","isPluggedIn":false}}}}}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_QRVS ->
+                    """{"code":"success","data":{"chargerState":"31","chargePower":45}}"""
                 GricApiClient.EP_GRIC_CHARGE_BOOKING ->
                     """{"code":"success","data":{"bookingDetailSetting":{"settings":[]}}}"""
                 GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> if (req.requestUrl?.queryParameter("bizType") == "6") {
@@ -1541,6 +1543,11 @@ class GricVehicleAndControlTest {
                 assertEquals(true, charging.bookingEnabled)
                 assertEquals(true, charging.healthChargingActive)
                 assertEquals(false, charging.isPluggedIn)
+                assertEquals(false, charging.isCharging)
+                assertEquals(false, charging.isScheduledCharging)
+                assertEquals("unplugged", charging.chargePhaseCode)
+                assertEquals("未插枪", charging.chargeStatusLabel)
+                assertNull(charging.powerKw)
                 assertEquals("21:00", charging.scheduledStart)
                 assertEquals("08:00", charging.scheduledEnd)
                 assertTrue(charging.chargeReadbackSummary.contains("健康充电 · 开启"))

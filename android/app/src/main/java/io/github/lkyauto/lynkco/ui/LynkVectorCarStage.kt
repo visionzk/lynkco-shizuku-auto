@@ -95,6 +95,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.lkyauto.lynkco.protocol.VehicleGricStatus
 import io.github.lkyauto.lynkco.protocol.VehicleTireInfo
+import io.github.lkyauto.lynkco.protocol.phase
 import java.io.File
 import java.io.InputStream
 import java.text.NumberFormat
@@ -240,7 +241,7 @@ fun LynkVectorCarStage(
     val isAcActive = vehicleStatus?.climate?.let {
         it.acOn == true || it.preClimateActive == true || it.rapidCoolActive == true || it.rapidWarmActive == true
     } == true
-    val isCharging = vehicleStatus?.charging?.isCharging == true && !isDriving
+    val isCharging = vehicleStatus?.charging?.phase?.isCharging == true && !isDriving
 
     // Doors and mirrors STRICTLY reflect real vehicle telemetry state (no local tap-to-toggle overrides)
     fun isDoorOpen(pos: LynkDoorPosition): Boolean {

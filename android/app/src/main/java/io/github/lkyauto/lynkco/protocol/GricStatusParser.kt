@@ -12,7 +12,6 @@ import kotlinx.serialization.json.contentOrNull
 import java.net.URI
 import java.time.Instant
 import java.time.format.DateTimeFormatter
-import kotlin.math.abs
 import kotlin.math.roundToLong
 
 @Serializable
@@ -115,94 +114,8 @@ object GricStatusParser {
         )
         val discharging = firstBool(ev, "discharging")
 
-        // ---- Charging (aligned with APK ElectricUtil / IEnergyApi / QrvsStatusRsp) ----
-        val chargeState = firstStr(ev, "chargerState", "chargeState", "chargeSts", "chargingStatus")
-        val chargerConnStatus = firstStr(ev, "statusOfChargerConnection", "chargerConnectionStatus", "plugStatus")
-        val dcConnectStatus = firstStr(ev, "dcDcConnectStatus", "dcConnectStatus")
-        val dcChargeSts = firstStr(ev, "dcChargeSts")
-        val chargeSts = firstStr(ev, "chargeSts")
-        val bmshConnState = firstStr(ev, "bmshChgConnState")
-        val stateOfCharge = firstStr(ev, "stateOfCharge")
-        val dischargeConnStatus = firstStr(ev, "disChargeConnectStatus")
-        val bookChargeSts = firstStr(ev, "bookChargeSts")
-        val rawIsPlugged = firstBool(ev, "isPluggedIn")
         val chargeSources = chargingObjects(data)
         val healthReadings = chargeSources.flatMap { readHealthFlags(it) }.distinct()
-        val healthChargingActive = healthReadings.singleOrNull()
-        val healthChargingSupported = chargeSources.firstNotNullOfOrNull { healthSupported(it) }
-
-        var isPluggedIn: Boolean? = when {
-            chargerConnStatus in setOf("1", "2", "3", "9") ||
-                dcConnectStatus in setOf("1", "2", "3", "5") ||
-                bmshConnState in setOf("1", "2") ||
-                rawIsPlugged == true -> true
-            chargerConnStatus == "0" ||
-                dcConnectStatus == "0" ||
-                bmshConnState == "0" ||
-                rawIsPlugged == false -> false
-            else -> null
-        }
-
-        val cl = chargeState?.lowercase().orEmpty()
-        var isCharging = firstBool(ev, "isCharging")
-        if (isCharging == null) {
-            isCharging = when {
-                cl in setOf("1", "2", "12", "15", "24", "30", "31", "charging", "fast_charging", "slow_charging", "super_charging") ||
-                    dcConnectStatus in setOf("2", "3", "12") ||
-                    dcChargeSts == "2" ||
-                    stateOfCharge == "1" -> true
-                cl in setOf("0", "3", "4", "5", "6", "8", "9", "10", "14", "17", "27", "idle", "not_charging", "complete", "completed", "disconnected") ||
-                    dcConnectStatus in setOf("0", "4", "5", "6", "7", "8", "10", "11", "13") -> false
-                else -> null
-            }
-        }
-
-        val isSuperCharging = chargeState == "31" || cl == "super_charging"
-        val isDischarging = discharging == true || chargeState == "8" || dischargeConnStatus == "5"
-        val isBatteryHeating = chargeState == "5" || dcConnectStatus == "11"
-        val isChargeFault = chargeState in setOf("14", "17", "27") || dcConnectStatus in setOf("4", "5", "6", "7", "8")
-        val isChargeCompleted = chargeState in setOf("3", "4") || dcConnectStatus in setOf("10", "13") || cl in setOf("complete", "completed")
-        val isScheduledCharging = (isCharging != true) && (
-            chargeSts == "1" ||
-                chargeState == "6" ||
-                stateOfCharge == "6" ||
-                bookChargeSts?.lowercase() in setOf("1", "true")
-            )
-
-        val (chargePhaseCode, chargeStatusLabel) = when {
-            isDischarging -> "discharging" to "对外放电中"
-            isSuperCharging -> {
-                isCharging = true
-                "super_charging" to "超充中"
-            }
-            isCharging == true -> "charging" to "充电中"
-            isScheduledCharging -> "scheduled" to "预约充电中"
-            isBatteryHeating -> "heating" to "电池预热中"
-            isChargeFault -> "fault" to "充电故障"
-            isChargeCompleted -> "completed" to "充电完成"
-            isPluggedIn == true -> "plugged_idle" to "已插枪未充电"
-            else -> "unplugged" to "未插枪"
-        }
-
-        if (isPluggedIn == null && chargePhaseCode in setOf(
-                "super_charging", "charging", "scheduled", "heating", "completed", "fault", "discharging"
-            )
-        ) {
-            isPluggedIn = true
-        }
-
-        var powerKw = firstFloat(ev, "chargePower", "chargingPower", "acChargePower", "dcChargePower")
-        if (powerKw == null && (isCharging == true || chargePhaseCode in setOf("charging", "super_charging"))) {
-            val chargeU = firstFloat(ev, "chargeUAct", "dcUAct", "chargeVoltage")
-            val chargeI = firstFloat(ev, "chargeIAct", "dcIAct", "chargeCurrent")
-            if (chargeU != null && chargeI != null && chargeU > 0.0 && chargeI > 0.0) {
-                powerKw = round2(abs(chargeU * chargeI) / 1000.0)
-            }
-        }
-        var timeToFullMin = firstInt(ev, "timeToFullyCharged", "remainChargeTime", "chargeTime")
-        if (timeToFullMin != null && (timeToFullMin < 0 || timeToFullMin >= 2000)) {
-            timeToFullMin = null
-        }
 
         // ---- Doors, Locks & Windows ----
         val doorsMap = linkedMapOf(
@@ -316,22 +229,10 @@ object GricStatusParser {
                 chargeLidStatus = chargeLidStatus,
                 discharging = discharging
             ),
-            charging = VehicleChargingStatus(
-                status = chargeState,
-                isCharging = isCharging,
-                isPluggedIn = isPluggedIn,
-                isScheduledCharging = isScheduledCharging,
-                chargePhaseCode = chargePhaseCode,
-                chargeStatusLabel = chargeStatusLabel,
-                chargerConnectionStatus = chargerConnStatus,
-                dcConnectStatus = dcConnectStatus,
-                chargeSts = chargeSts,
-                healthChargingActive = healthChargingActive,
-                healthChargingSupported = healthChargingSupported,
-                healthChargingSignal = if (healthReadings.size > 1) HEALTH_CONFLICT else unknownHealthSignal(chargeSources),
-                bookingEnabled = bookChargeSts.chargeSwitch()?.takeIf { it },
-                powerKw = powerKw,
-                timeToFullMin = timeToFullMin
+            charging = parseCharging(ev).copy(
+                healthChargingActive = healthReadings.singleOrNull(),
+                healthChargingSupported = chargeSources.firstNotNullOfOrNull { healthSupported(it) },
+                healthChargingSignal = if (healthReadings.size > 1) HEALTH_CONFLICT else unknownHealthSignal(chargeSources)
             ),
             security = VehicleSecurityStatus(
                 centralLocked = centralLocked,
@@ -901,6 +802,89 @@ object GricStatusParser {
         return if (iv in 1..100) iv else null
     }
 
+    private fun parseCharging(ev: JsonObject?): VehicleChargingStatus {
+        // chargeSts is a separate waiting signal. In particular, its 1 is not chargerState=1.
+        val rawState = firstStr(ev, "chargerState", "chargeState", "chargingStatus")
+        val state = rawState?.lowercase()
+        val chargeSts = firstStr(ev, "chargeSts")
+        val stateOfCharge = firstStr(ev, "stateOfCharge")
+        val connection = firstStr(ev, "statusOfChargerConnection", "chargerConnectionStatus", "plugStatus")
+        val dc = firstStr(ev, "dcDcConnectStatus", "dcConnectStatus")
+        val bms = firstStr(ev, "bmshChgConnState")
+        val plugged = firstBool(ev, "isPluggedIn") ?: when {
+            connection == "0" || state == "disconnected" -> false
+            connection in setOf("1", "2", "3", "9") || dc in setOf("1", "2", "3", "5", "12") ||
+                bms in setOf("1", "2") -> true
+            bms == "0" -> false
+            else -> null
+        }
+        val charging = firstBool(ev, "isCharging")
+        val idle = state in setOf("0", "9", "10", "idle", "not_charging")
+        val active = state in setOf("1", "2", "12", "15", "24", "30", "charging", "fast_charging", "slow_charging") ||
+            dc in setOf("2", "3", "12") || firstStr(ev, "dcChargeSts") == "2"
+        val phase = when {
+            firstBool(ev, "discharging") == true || state == "8" || firstStr(ev, "disChargeConnectStatus") == "5" ->
+                ChargePhase.DISCHARGING
+            state in setOf("14", "17", "27") || dc in setOf("4", "5", "6", "7", "8") -> ChargePhase.FAULT
+            plugged == false -> ChargePhase.UNPLUGGED
+            state in setOf("3", "4", "complete", "completed") || dc in setOf("10", "13") -> ChargePhase.COMPLETED
+            state == "5" || dc == "11" -> ChargePhase.HEATING
+            charging != false && state in setOf("31", "super_charging") -> ChargePhase.SUPER_CHARGING
+            charging == true || (charging == null && active) -> ChargePhase.CHARGING
+            // An unused DC connector alone does not contradict active AC charging.
+            plugged == null && dc == "0" -> ChargePhase.UNPLUGGED
+            state == "6" || stateOfCharge == "6" || (plugged == true && chargeSts == "1") -> ChargePhase.SCHEDULED
+            charging == null && !idle && stateOfCharge == "1" -> ChargePhase.CHARGING
+            plugged == true -> ChargePhase.PLUGGED_IDLE
+            charging == false || idle -> ChargePhase.IDLE
+            else -> ChargePhase.UNKNOWN
+        }
+        var power = firstFloat(ev, "chargePower", "chargingPower", "acChargePower", "dcChargePower")
+        if (power == null && phase.isCharging) {
+            val u = firstFloat(ev, "chargeUAct", "dcUAct", "chargeVoltage")
+            val i = firstFloat(ev, "chargeIAct", "dcIAct", "chargeCurrent")
+            if (u != null && i != null && u > 0.0 && i > 0.0) power = round2(u * i / 1000.0)
+        }
+        return VehicleChargingStatus(
+            status = rawState,
+            isPluggedIn = plugged,
+            chargerConnectionStatus = connection,
+            dcConnectStatus = dc,
+            chargeSts = chargeSts,
+            bookingEnabled = firstPresent(ev, "bookChargeSts")?.contentOrNull.chargeSwitch()?.takeIf { it },
+            powerKw = power,
+            timeToFullMin = firstInt(ev, "timeToFullyCharged", "remainChargeTime", "chargeTime")?.takeIf { it in 0..1999 }
+        ).withPhase(phase)
+    }
+
+    private fun supplementCharging(main: VehicleChargingStatus, qr: VehicleChargingStatus): VehicleChargingStatus {
+        // QRVS can lag behind the latest vehicle status, especially just after unplugging.
+        val phase = main.phase
+        val extra = qr.phase
+        val useExtra = when (phase) {
+            ChargePhase.UNKNOWN -> extra != ChargePhase.UNKNOWN
+            ChargePhase.IDLE -> extra !in setOf(ChargePhase.UNKNOWN, ChargePhase.IDLE)
+            ChargePhase.PLUGGED_IDLE -> extra !in setOf(
+                ChargePhase.UNKNOWN, ChargePhase.IDLE, ChargePhase.UNPLUGGED, ChargePhase.PLUGGED_IDLE
+            )
+            ChargePhase.SCHEDULED -> main.isPluggedIn == null && extra == ChargePhase.UNPLUGGED
+            ChargePhase.CHARGING -> extra == ChargePhase.SUPER_CHARGING
+            else -> false
+        }
+        val result = if (useExtra) main.copy(
+            status = qr.status ?: main.status,
+            isPluggedIn = qr.isPluggedIn ?: main.isPluggedIn,
+            chargerConnectionStatus = qr.chargerConnectionStatus ?: main.chargerConnectionStatus,
+            dcConnectStatus = qr.dcConnectStatus ?: main.dcConnectStatus,
+            chargeSts = qr.chargeSts ?: main.chargeSts
+        ).withPhase(extra) else main
+        if (result.isCharging != true) return result
+        return result.copy(
+            powerKw = result.powerKw ?: qr.powerKw?.takeIf { it > 0.0 },
+            timeToFullMin = result.timeToFullMin ?: qr.timeToFullMin
+        )
+    }
+
     private fun chargingObjects(vararg inputs: JsonElement?): List<JsonObject> = buildList {
         fun visit(value: JsonElement?, depth: Int) {
             if (depth > 8 || size >= 320) return
@@ -989,38 +973,10 @@ object GricStatusParser {
         var chg = status.charging
         val qrObj = (qrvsData as? JsonObject)?.let { (it["data"] as? JsonObject) ?: it }
         if (qrObj != null) {
-            val qState = firstStr(qrObj, "chargerState")
-            if (!qState.isNullOrEmpty() && chg.status.isNullOrEmpty()) {
-                chg = chg.copy(status = qState)
-            }
-            var qPower = firstFloat(qrObj, "chargePower")
-            if (qPower == null) {
-                val qu = firstFloat(qrObj, "chargeVoltage")
-                val qi = firstFloat(qrObj, "chargeCurrent")
-                if (qu != null && qi != null && qu > 0.0 && qi > 0.0) {
-                    qPower = round2(abs(qu * qi) / 1000.0)
-                }
-            }
-            if (qPower != null && qPower > 0.0 && chg.powerKw == null) {
-                chg = chg.copy(powerKw = qPower)
-            }
-            if (qState == "31") {
-                chg = chg.copy(
-                    isCharging = true,
-                    isPluggedIn = true,
-                    chargePhaseCode = "super_charging",
-                    chargeStatusLabel = "超充中"
-                )
-            } else if (qState in setOf("2", "12", "15", "24", "30") &&
-                chg.chargePhaseCode in setOf("", "unplugged", "plugged_idle")
-            ) {
-                chg = chg.copy(
-                    isCharging = true,
-                    isPluggedIn = true,
-                    chargePhaseCode = "charging",
-                    chargeStatusLabel = "充电中"
-                )
-            }
+            val vs = firstObject(qrObj, "vehicleStatus") ?: qrObj
+            val ev = firstObject(firstObject(vs, "additionalVehicleStatus"), "electricVehicleStatus")
+                ?: firstObject(vs, "electricVehicleStatus", "qrvsStatus") ?: vs
+            chg = supplementCharging(chg, parseCharging(ev))
         }
         if (latestSocData != null && latestSocData !is JsonNull) {
             val socObj = (latestSocData as? JsonObject)?.let { (it["data"] as? JsonObject) ?: it }
@@ -1053,12 +1009,19 @@ object GricStatusParser {
             ?: choices.firstOrNull { it.second?.primary != null }
         val booking = selected?.second
         val slot = booking?.primary
-        val scheduled = chg.isScheduledCharging == true || chg.chargePhaseCode == "scheduled" ||
-            chg.bookingEnabled == true
-        val conflict = scheduled && slot?.enabled == false
+        val scheduled = chg.phase == ChargePhase.SCHEDULED
+        val conflict = (scheduled || chg.bookingEnabled == true) && slot?.enabled == false
         val showWindow = slot != null && !conflict
         val summary = buildList {
-            if (scheduled) add("车况显示预约中")
+            // Only include small numeric codes in the copyable readback, never arbitrary response text.
+            add(listOfNotNull(
+                "实时状态 · ${chg.phase.label}",
+                chg.status?.takeIf { it.matches(SMALL_SIGNAL) }?.let { "充电码 $it" },
+                chg.chargerConnectionStatus?.takeIf { it.matches(SMALL_SIGNAL) }?.let { "连接码 $it" },
+                chg.dcConnectStatus?.takeIf { it.matches(SMALL_SIGNAL) }?.let { "直流码 $it" },
+                chg.chargeSts?.takeIf { it.matches(SMALL_SIGNAL) }?.let { "chargeSts $it" }
+            ).joinToString(" · "))
+            if (chg.bookingEnabled == true) add("车况显示预约开关已开启")
             add("多时段 · " + (v2?.summary() ?: "未读到时段"))
             v2?.primary?.id?.takeIf { it in 0..999 }?.let { add("分组 $it") }
             add("每日 · " + (daily?.summary() ?: "未读到时段"))
@@ -1101,13 +1064,6 @@ object GricStatusParser {
             scheduledEnd = if (showWindow) slot?.end.orEmpty() else chg.scheduledEnd,
             chargeReadbackSummary = summary
         )
-        if (slot?.enabled == true && chg.isCharging != true && chg.chargePhaseCode in setOf("plugged_idle", "scheduled")) {
-            chg = chg.copy(
-                isScheduledCharging = true,
-                chargePhaseCode = "scheduled",
-                chargeStatusLabel = "预约充电中"
-            )
-        }
         return status.copy(charging = chg)
     }
 

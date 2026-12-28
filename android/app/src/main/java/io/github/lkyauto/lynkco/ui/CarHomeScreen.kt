@@ -54,8 +54,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.lkyauto.lynkco.protocol.ChargePhase
 import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
+import io.github.lkyauto.lynkco.protocol.phase
 import io.github.lkyauto.lynkco.state.ConnectionMode
 import io.github.lkyauto.lynkco.state.resolveEffectiveFeatures
 import java.text.NumberFormat
@@ -97,6 +99,7 @@ fun CarHomeScreen(
     val security = vs?.security
     val climate = vs?.climate
     val charging = vs?.charging
+    val chargePhase = charging?.phase ?: ChargePhase.UNKNOWN
 
     var resolvedVehicleAddress by remember { mutableStateOf("") }
     val posLat = vs?.position?.latitude
@@ -441,25 +444,8 @@ fun CarHomeScreen(
                     } else {
                         climate?.interiorTempC?.let { add("车内 ${formatWholeOrOne(it)}°C") }
                     }
-                    if (!isDriving && charging != null) {
-                        val chgShort = when {
-                            charging.chargePhaseCode == "super_charging" -> {
-                                val kw = charging.powerKw?.let { " ${formatWholeOrOne(it)}kW" }.orEmpty()
-                                "超充中$kw"
-                            }
-                            charging.isCharging == true -> {
-                                val kw = charging.powerKw?.let { " ${formatWholeOrOne(it)}kW" }.orEmpty()
-                                "充电中$kw"
-                            }
-                            charging.isScheduledCharging == true || charging.chargePhaseCode == "scheduled" -> "预约充电中"
-                            charging.chargePhaseCode == "heating" -> "电池预热中"
-                            charging.chargePhaseCode == "completed" -> "充电完成"
-                            charging.chargePhaseCode == "fault" -> "充电故障"
-                            charging.chargePhaseCode == "discharging" -> "对外放电中"
-                            charging.isPluggedIn == true -> "已插枪未充"
-                            else -> ""
-                        }
-                        if (chgShort.isNotBlank()) add(chgShort)
+                    if (!isDriving && chargePhase != ChargePhase.UNKNOWN) {
+                        add(liveChargeLabel(charging, compact = true))
                     }
                 }.joinToString(" · ")
             }
@@ -609,7 +595,7 @@ fun CarHomeScreen(
                                     }
                                 }
                                 "charge_toggle" -> {
-                                    if (charging?.isCharging == true) {
+                                    if (chargePhase.isCharging) {
                                         viewModel.executeRemoteControl("charge_stop")
                                     } else {
                                         viewModel.executeRemoteControl("charge_start")
@@ -647,9 +633,7 @@ fun CarHomeScreen(
                             "climate_toggle" -> if (isAcOn) "空调已开" else "空调"
                             "unlock_trunk" -> if (security?.trunkOpen == true) "尾门已开" else "开尾门"
                             "charge_toggle" -> when {
-                                charging?.chargePhaseCode == "super_charging" -> "超充中"
-                                charging?.isCharging == true -> "充电中"
-                                charging?.isScheduledCharging == true || charging?.chargePhaseCode == "scheduled" -> "预约中"
+                                chargePhase.isCharging || chargePhase == ChargePhase.SCHEDULED -> chargePhase.label
                                 charging?.isPluggedIn == true -> "开始充电"
                                 else -> "充电开关"
                             }
@@ -660,7 +644,7 @@ fun CarHomeScreen(
                             "unlock_doors" -> security?.centralLocked == false
                             "climate_toggle" -> isAcOn
                             "unlock_trunk" -> security?.trunkOpen == true
-                            "charge_toggle" -> charging?.isCharging == true
+                            "charge_toggle" -> chargePhase.isCharging
                             else -> false
                         }
                         val dimmedForDrive = isDriving && spec.blockedWhileDriving
@@ -765,22 +749,7 @@ fun CarHomeScreen(
             // Charging State Detail Row
             if (charging != null) {
                 val chgDetailText = remember(charging) {
-                    val base = charging.chargeStatusLabel.ifBlank {
-                        when {
-                            charging.isCharging == true -> "充电中"
-                            charging.isPluggedIn == true -> "已插枪未充电"
-                            else -> "未插枪"
-                        }
-                    }
-                    val extras = buildList {
-                        charging.powerKw?.takeIf { it > 0.0 }?.let { add("${formatWholeOrOne(it)} kW") }
-                        charging.timeToFullMin?.takeIf { it > 0 }?.let { add("约 ${it} 分钟") }
-                        if (charging.scheduledStart.isNotBlank() && charging.scheduledEnd.isNotBlank()) {
-                            add("${charging.scheduledStart}–${charging.scheduledEnd}")
-                        }
-                        charging.targetSoc?.let { add("上限 ${it}%") }
-                    }
-                    if (extras.isNotEmpty()) "$base · ${extras.joinToString(" · ")}" else base
+                    liveChargeLabel(charging) + charging.targetSoc?.let { " · 上限 ${it}%" }.orEmpty()
                 }
                 HairlineSummaryRow(
                     label = "充电状态",
@@ -788,6 +757,11 @@ fun CarHomeScreen(
                     isMonospace = true
                 )
                 HorizontalDivider(thickness = 1.dp, color = colors.line)
+                val reservation = remember(charging) { chargeReservationLabel(charging, compact = true) }
+                if (reservation.isNotBlank()) {
+                    HairlineSummaryRow(label = "预约充电", value = reservation, isMonospace = true)
+                    HorizontalDivider(thickness = 1.dp, color = colors.line)
+                }
             }
 
             HairlineSummaryRow(

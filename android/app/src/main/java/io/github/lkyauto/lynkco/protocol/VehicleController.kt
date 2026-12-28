@@ -190,16 +190,8 @@ class VehicleController(
                     seatHeatActive = if (lvl > 0) false else nextClimate.seatHeatActive
                 )
             }
-            "charge_start" -> nextCharging = nextCharging.copy(
-                isCharging = true,
-                chargePhaseCode = "charging",
-                chargeStatusLabel = "充电中"
-            )
-            "charge_stop" -> nextCharging = nextCharging.copy(
-                isCharging = false,
-                chargePhaseCode = if (nextCharging.isPluggedIn == true) "plugged_idle" else "unplugged",
-                chargeStatusLabel = if (nextCharging.isPluggedIn == true) "已插枪未充电" else "未充电"
-            )
+            "charge_start" -> nextCharging = nextCharging.withChargingCommand(start = true)
+            "charge_stop" -> nextCharging = nextCharging.withChargingCommand(start = false)
             "health_charge_start" -> nextCharging = nextCharging.copy(healthChargingActive = true)
             "health_charge_stop" -> nextCharging = nextCharging.copy(healthChargingActive = false)
             "charge_target_soc" -> {
