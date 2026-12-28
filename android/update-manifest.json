@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 16,
-  "versionName": "2.0.6",
+  "versionCode": 17,
+  "versionName": "2.0.7",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-28T02:07:33Z",
-  "releaseNotes": "Android 2.0.6｜修复未插枪时误显示预约充电\n\n• 「爱车」首页分开展示充电状态和预约时段。设置了跨夜预约，未插枪时仍显示「未插枪」，预约时段单独保留。\n• 首页、车控和车辆详情统一显示实时状态，可区分已插枪未充电、预约待充、充电中、超充中、充电完成、电池预热、充电故障及对外放电。\n• 修复拔枪后旧数据导致的误判，仅在充电时显示功率和剩余时间。车况信息不足时显示「状态未知」。\n\n升级后请刷新一次车况，无需重新设置预约。使用端云联动的用户请同步升级服务端至 2.0.3。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.6-arm64.apk",
-  "sha256": "1f672c03b20a40cdc4ef2050d496c7b5b3cdc9a0b9f607a503d8e77ec8afcdca",
-  "bytes": 20346410,
+  "publishedAtIso": "2026-12-28T12:25:16Z",
+  "releaseNotes": "Android 2.0.7｜修复单机直连漏分享和积分显示延迟\n\n• 使用「仅签到」后再核对进度，当天首次自动分享也能正常触发。修复了部分有效分享码被误判为无效的问题。\n• 上报后若「分享热爱」仍未完成，应用会自动复查，最多两轮。确认完成后刷新 Co 积分余额。\n• 上报结果不明时保留进度，避免重复提交。可在「服务」页点「仅核对分享」查看最新进度，复查不会重新签到或分享。\n\n以上改动适用于单机直连。端云联动的任务由服务器执行，请同步升级服务器至 2.0.4。\n「分享热爱」仍需当日实际浏览。上报后积分可能延迟入账，任务和奖励以领克 App 为准。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.7-arm64.apk",
+  "sha256": "48bcb5bc1042a7c3b379d1e3d161d31e604ae341cf255fcce248bb2bcdb936da",
+  "bytes": 20362794,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.6/lynkco-shizuku-auto-v2.0.6-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.7/lynkco-shizuku-auto-v2.0.7-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.6/lynkco-shizuku-auto-v2.0.6-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.7/lynkco-shizuku-auto-v2.0.7-arm64.apk"
     }
   ]
 }
