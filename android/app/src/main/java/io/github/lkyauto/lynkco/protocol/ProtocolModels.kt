@@ -572,7 +572,8 @@ data class VehicleCacheData(
     val schemaVersion: Int = 1,
     val lastVehicleSnapshot: VehicleSnapshot? = null,
     val cachedTrips: List<DrivingTripItem> = emptyList(),
-    val remoteControlLogs: List<RemoteControlAuditEntry> = emptyList()
+    val remoteControlLogs: List<RemoteControlAuditEntry> = emptyList(),
+    val noticeCursor: VehicleNoticeCursor = VehicleNoticeCursor()
 )
 
 @Serializable

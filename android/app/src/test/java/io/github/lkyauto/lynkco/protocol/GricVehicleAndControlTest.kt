@@ -8,6 +8,7 @@ import io.github.lkyauto.lynkco.state.SecretCipher
 import io.github.lkyauto.lynkco.state.SecretMasker
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -1152,6 +1153,59 @@ class GricVehicleAndControlTest {
                 localDateZone = clock.zone, sleepFn = sleep, bookingNowMs = { clock.millis() }
             )
             run(controller, clock, schedule)
+        }
+    }
+
+    @Test
+    fun noticeCursorSurvivesEncryptedCacheReloadAndSnapshotWrites() {
+        val file = File(tempFolder.root, "vehicle_cache.json")
+        val since = 1710000000000L
+        val empty = vehicleNotices(JsonArray(emptyList()), JsonArray(emptyList()), true, true, "A")
+        cacheStore.advanceNotices(since, empty) { error("first read") }
+        val incoming = vehicleNotices(
+            json.parseToJsonElement("""[{"title":"车门未锁","messageId":"local-only-id","messageTimeStamp":"1710000001000"}]"""),
+            null, true, false, "A"
+        )
+        val failed = runCatching { cacheStore.advanceNotices(since, incoming) { error("interrupted") } }
+        assertTrue(failed.isFailure)
+        val sent = mutableListOf<VehicleNotice>()
+        cacheStore.advanceNotices(since, incoming) { sent.add(it) }
+        assertEquals("车门未锁", sent.single().title)
+        cacheStore.saveSnapshot(VehicleSnapshot(ok = true))
+        assertFalse(file.readText().contains("local-only-id"))
+        val reopened = VehicleCacheStore(file, fakeCipher)
+        reopened.advanceNotices(since, incoming) { error("replayed after restart") }
+        assertTrue(reopened.load().lastVehicleSnapshot?.ok == true)
+        reopened.clearAll()
+        assertEquals(VehicleNoticeCursor(), reopened.load().noticeCursor)
+    }
+
+    @Test
+    fun noticeRefreshReadsOnlyBoundVehicleAndBothFeedsWithFallback() = runTest {
+        lateinit var api: GricApiClient
+        val paths = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        directScenario({ path, request ->
+            paths.add(path)
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES ->
+                    """{"code":"success","data":[{"vin":"TEST01"},{"vin":"TEST02","defaultCarFlag":true}]}"""
+                GricApiClient.EP_GRIC_CAR_MESSAGE_LIST_V2, GricApiClient.EP_GRIC_SENTINEL_ALARM_EVENTS_V2 ->
+                    """{"code":"404","message":"unavailable"}"""
+                GricApiClient.EP_GRIC_CAR_MESSAGE_LIST_INDEX ->
+                    """{"code":"success","data":{"records":[{"messageTimeStamp":"1710000000","title":"充电完成","read":false}]}}"""
+                GricApiClient.EP_GRIC_SENTINEL_ALARM_EVENTS_V1 -> {
+                    if (request.requestUrl?.queryParameter("alarmVin") == "TEST02") {
+                        """{"code":"success","data":{"items":[{"alarmType":"震动","alarmTime":1710000300000}]}}"""
+                    } else """{"code":"400"}"""
+                }
+                else -> """{"code":"500"}"""
+            }
+        }, onClient = { api = it }) { _, _, _ ->
+            val result = api.fetchVehicleNotices(configStore.load().gricSecret, "")
+            assertEquals("", result.message)
+            assertEquals(listOf("震动", "充电完成"), result.items.map { it.title })
+            assertEquals(false, result.items.last().read)
+            assertEquals(5, paths.size)
         }
     }
 

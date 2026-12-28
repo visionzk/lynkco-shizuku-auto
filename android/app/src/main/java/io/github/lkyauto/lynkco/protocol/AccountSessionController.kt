@@ -445,6 +445,7 @@ class AccountSessionController(
 
             configStore.update { cfg ->
                 cfg.copy(
+                    vehicleNoticePushSince = 0L,
                     protocolManualToken = "",
                     protocolManualRefreshToken = "",
                     protocolManualDeviceId = ""
@@ -464,9 +465,10 @@ class AccountSessionController(
                 currentState = curState,
                 nowIso = nowIso()
             )
-            configStore.save(outcome.updatedConfig)
+            val updated = outcome.updatedConfig.copy(vehicleNoticePushSince = 0L)
+            configStore.save(updated)
             protocolStateStore.save(outcome.updatedState)
-            outcome
+            outcome.copy(updatedConfig = updated)
         }
     }
 

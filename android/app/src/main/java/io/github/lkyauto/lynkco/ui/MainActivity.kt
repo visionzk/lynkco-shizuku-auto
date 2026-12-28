@@ -76,6 +76,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import io.github.lkyauto.lynkco.LynkCoApp
 import io.github.lkyauto.lynkco.calibration.WeChatStep
+import io.github.lkyauto.lynkco.notify.VehicleNoticeNotifier
 import io.github.lkyauto.lynkco.ota.ApkInstaller
 import io.github.lkyauto.lynkco.ota.OtaMirrorRegistry
 import io.github.lkyauto.lynkco.protocol.LocalCredentialPolicy
@@ -95,6 +96,7 @@ import kotlin.math.roundToInt
 
 private enum class SecondaryPage {
     RUN_HISTORY,
+    VEHICLE_NOTICES,
     SETTINGS
 }
 
@@ -105,6 +107,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private var pendingCalibrationStep: WeChatStep = WeChatStep.SELECT_CHAT
+    private var openVehicleNotices by mutableStateOf(false)
 
     private val notificationPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -161,6 +164,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        openVehicleNotices = savedInstanceState == null && intent?.action == VehicleNoticeNotifier.OPEN_INBOX
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
 
         setContent {
@@ -169,6 +173,8 @@ class MainActivity : FragmentActivity() {
                 MainRoot(
                     uiState = uiState,
                     viewModel = viewModel,
+                    openVehicleNotices = openVehicleNotices,
+                    onVehicleNoticesOpened = { openVehicleNotices = false },
                     onRequestNotificationPermission = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -212,6 +218,11 @@ class MainActivity : FragmentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == VehicleNoticeNotifier.OPEN_INBOX) openVehicleNotices = true
     }
 
     override fun onResume() {
@@ -451,6 +462,8 @@ class MainActivity : FragmentActivity() {
 private fun MainRoot(
     uiState: UiState,
     viewModel: MainViewModel,
+    openVehicleNotices: Boolean,
+    onVehicleNoticesOpened: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onPickImageForStep: (WeChatStep) -> Unit,
     onPickCustomCarCover: () -> Unit,
@@ -477,7 +490,20 @@ private fun MainRoot(
     var showGricExtractDialog by rememberSaveable { mutableStateOf(false) }
     var showColdSplash by remember { mutableStateOf(viewModel.shouldShowColdSplash()) }
 
+    LaunchedEffect(openVehicleNotices) {
+        if (openVehicleNotices) {
+            showOrbMenuSheet = false
+            selectedTab = MainDockTab.SERVICE
+            secondaryPage = SecondaryPage.VEHICLE_NOTICES
+            onVehicleNoticesOpened()
+        }
+    }
+
     val features = remember(uiState.config) { resolveEffectiveFeatures(uiState.config) }
+    LaunchedEffect(uiState.configLoaded, uiState.config.vehicleNoticePushSince, features.gric,
+        uiState.config.cloudVaultToken, uiState.config.upgradeConsentDeclined, uiState.config.legalConsentVersion) {
+        if (uiState.configLoaded) viewModel.syncVehicleNoticeService(uiState.config)
+    }
     val dockTabs = remember(features) {
         resolveDockTabs(
             gricEnabled = features.gric,
@@ -704,6 +730,13 @@ private fun MainRoot(
                 )
             }
 
+            secondaryPage == SecondaryPage.VEHICLE_NOTICES -> SecondaryFullscreenWrapper(
+                title = "通知",
+                onBack = { secondaryPage = null }
+            ) {
+                VehicleNoticesScreen(uiState, viewModel, onRequestNotificationPermission)
+            }
+
             secondaryPage == SecondaryPage.RUN_HISTORY -> SecondaryFullscreenWrapper(
                 title = "执行日志与诊断",
                 onBack = { secondaryPage = null }
@@ -757,6 +790,7 @@ private fun MainRoot(
                         uiState = uiState,
                         vehicleState = vehicleState,
                         viewModel = viewModel,
+                        onOpenNotices = { secondaryPage = SecondaryPage.VEHICLE_NOTICES },
                         onNavigateCalibration = { showCalibrationScreen = true }
                     )
                 }

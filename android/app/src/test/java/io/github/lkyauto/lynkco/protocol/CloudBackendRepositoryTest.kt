@@ -107,6 +107,30 @@ class CloudBackendRepositoryTest {
     }
 
     @Test
+    fun cloudNotificationFeedKeepsAvailableMessagesAndReportsPartialFailure() = runBlocking {
+        server.enqueue(MockResponse().setBody("""
+            {"ok":true,
+                "gric":{"status":"ok","extended":{
+                    "car_messages":{"list":[{"messageType":"ALARM","title":"胎压异常","messageTimeStamp":"1710000000000"}]},
+                    "sentinel":{"parking_pics":[{"title":"驻车照片"}],"alarm_events":null}
+                }},
+                "endpoint_statuses":{"gric_car_message_list":{"ok":true},"gric_sentinel_events":{"ok":false}}
+            }
+        """.trimIndent()))
+        val response = makeClient().fetchVehicleNotices() as CloudApiResult.Success
+        val request = server.takeRequest()
+        assertEquals("{}", request.body.readUtf8())
+        assertEquals("/api/account/vehicle/notices", request.path)
+        assertTrue(request.getHeader(CloudBackendClient.HEADER_VAULT) != null)
+        val feed = response.data
+        assertTrue(feed.message.contains("哨兵报警暂不可用"))
+        val only = feed.items.single()
+        assertEquals("胎压异常", only.title)
+        assertEquals(VehicleNoticeKind.ALARM, only.kind)
+        assertEquals(1710000000000L, only.timeMillis)
+    }
+
+    @Test
     fun test_url_whitelist_allows_lan_and_tailscale_blocks_public_http() {
         val allowed = listOf(
             "http://localhost:8100" to "http://localhost:8100",

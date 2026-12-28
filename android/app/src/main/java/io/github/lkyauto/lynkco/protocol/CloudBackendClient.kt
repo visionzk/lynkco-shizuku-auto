@@ -405,6 +405,20 @@ class CloudBackendClient(
         authenticated = true
     )
 
+    internal suspend fun fetchVehicleNotices(): CloudApiResult<VehicleNotices> {
+        val result = executeJsonRequest(
+            method = "POST", fullUrl = "$validatedBaseUrl/api/account/vehicle/notices", authenticated = true
+        )
+        return when (result) {
+            is CloudApiResult.Success -> CloudApiResult.Success(parseVehicleSnapshot(result.data).vehicleNotices())
+            is CloudApiResult.HttpError -> result
+            is CloudApiResult.SessionRevoked -> result
+            is CloudApiResult.VaultLocked -> result
+            is CloudApiResult.NetworkError -> result
+            is CloudApiResult.Cooldown -> result
+        }
+    }
+
     suspend fun fetchTrips(pageNum: Int = 1, pageSize: Int = 20): CloudApiResult<JsonObject> =
         executeJsonRequest(
             method = "POST",
@@ -1056,6 +1070,12 @@ class CloudBackendClient(
         val extGric = ((gricObj?.get("extended") as? JsonObject)
             ?: (snap["extended_gric"] as? JsonObject)
             ?: (snap["extendedGric"] as? JsonObject))?.toMap().orEmpty()
+        val endpoints = (snap["endpoint_statuses"] ?: snap["endpointStatuses"]) as? JsonObject
+        val noticeStatuses = listOf("gric_car_message_list", "gric_sentinel_events").mapNotNull { key ->
+            val result = endpoints?.get(key) as? JsonObject ?: return@mapNotNull null
+            val success = (result["ok"] as? JsonPrimitive)?.booleanOrNull ?: return@mapNotNull null
+            key to EndpointCallStatus(ok = success)
+        }.toMap()
 
         val gricVehiclesArr = (gricObj?.get("vehicles") as? JsonArray) ?: (snap["gricVehicles"] as? JsonArray)
         val parsedGricVehicles = gricVehiclesArr?.mapNotNull { el ->
@@ -1080,7 +1100,8 @@ class CloudBackendClient(
             gricVehicleStatus = parsedGricStatus,
             unreadCarMessages = gricObj?.int("unread_car_messages", "unreadCarMessages"),
             jwtExpiresInSec = gricObj?.long("jwt_expires_in_sec", "jwtExpiresInSec"),
-            extendedGric = extGric
+            extendedGric = extGric,
+            endpointStatuses = noticeStatuses
         )
     }
 

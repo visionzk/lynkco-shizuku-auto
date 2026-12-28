@@ -11,16 +11,21 @@ import io.github.lkyauto.lynkco.engine.UnlockController
 import io.github.lkyauto.lynkco.engine.WeChatShareExecutor
 import io.github.lkyauto.lynkco.notify.AndroidLocalNotifier
 import io.github.lkyauto.lynkco.notify.NotificationDispatcher
+import io.github.lkyauto.lynkco.notify.VehicleNoticeJob
+import io.github.lkyauto.lynkco.notify.VehicleNoticeMonitor
+import io.github.lkyauto.lynkco.notify.VehicleNoticeNotifier
 import io.github.lkyauto.lynkco.ocr.MlKitChineseOcrEngine
 import io.github.lkyauto.lynkco.ota.OtaUpdateClient
 import io.github.lkyauto.lynkco.protocol.AccountSessionController
 import io.github.lkyauto.lynkco.protocol.AppBackendRepository
 import io.github.lkyauto.lynkco.protocol.CloudBackendClient
+import io.github.lkyauto.lynkco.protocol.CloudApiResult
 import io.github.lkyauto.lynkco.protocol.CloudBackendRepository
 import io.github.lkyauto.lynkco.protocol.CloudLinkSwitchCoordinator
 import io.github.lkyauto.lynkco.protocol.CouponController
 import io.github.lkyauto.lynkco.protocol.GatewaySigner
 import io.github.lkyauto.lynkco.protocol.GricApiClient
+import io.github.lkyauto.lynkco.protocol.GricAuthException
 import io.github.lkyauto.lynkco.protocol.GricExtractClient
 import io.github.lkyauto.lynkco.protocol.GricExtractController
 import io.github.lkyauto.lynkco.protocol.KeyVaultExtractor
@@ -226,6 +231,40 @@ class AppContainer(context: Context) {
             stateStore = protocolStateStore
         )
     }
+
+    internal val vehicleNotices = VehicleNoticeMonitor(
+        config = configStore::load,
+        fetch = { cfg ->
+            // A revoked binding or unsupported server needs user action. Stop periodic work as
+            // well as the foreground loop. A transient transport error should keep both enabled.
+            fun pausePeriodicChecks() {
+                if (cfg.vehicleNoticePushSince > 0L && cfg.vehicleNoticePushSince == configStore.load().vehicleNoticePushSince) {
+                    runCatching { VehicleNoticeJob.sync(appContext, false) }
+                }
+            }
+            if (cfg.connectionMode == ConnectionMode.CLOUD_LINKED) {
+                val result = getCloudBackendRepository(cfg)?.client?.fetchVehicleNotices()
+                    ?: CloudApiResult.SessionRevoked("请先绑定云端账号。")
+                if (result is CloudApiResult.SessionRevoked || result is CloudApiResult.VaultLocked ||
+                    (result is CloudApiResult.HttpError && (result.httpCode in setOf(401, 403, 404, 409) ||
+                        result.code == "gric_not_configured"))) pausePeriodicChecks()
+                result
+            } else {
+                try {
+                    val credentials = protocolStateStore.resolveCredentials(cfg, protocolStateStore.load())
+                    if (credentials.state.loggedOut || credentials.state.authInvalid || credentials.decision == "missing") {
+                        throw ProtocolAuthExpiredException("请重新登录领克账号")
+                    }
+                    CloudApiResult.Success(gricApiClient.fetchVehicleNotices(cfg.gricSecret, cfg.lynkcoAppsecret))
+                } catch (failure: Exception) {
+                    if (failure is ProtocolAuthExpiredException || failure is GricAuthException) pausePeriodicChecks()
+                    throw failure
+                }
+            }
+        },
+        advance = vehicleCacheStore::advanceNotices,
+        post = { VehicleNoticeNotifier.post(appContext, it) }
+    )
 
     val remoteControlEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         RemoteControlEngine(

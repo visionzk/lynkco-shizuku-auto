@@ -144,6 +144,7 @@ data class AppConfig(
     val aftersaleCouponAutoEnabled: Boolean = false,
     val aftersaleCouponIntervalHours: Int = 24,
     val vehicleAutoRefreshEnabled: Boolean = false,
+    val vehicleNoticePushSince: Long = 0L,
     val vehicleRefreshIntervalHours: Int = 6,
     val remoteControlDisclaimerVersion: String = "",
     val remoteControlDisclaimerAcceptedAtIso: String = "",

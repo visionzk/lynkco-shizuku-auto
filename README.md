@@ -18,13 +18,13 @@
 
 | 运行平台与方案 | 适用人群 | 是否踢官方 App | 前置依赖 | 定时与后台方式 | 核心亮点 |
 | --- | --- | --- | --- | --- | --- |
-| **Android · 端云扫码联动**（`v2.0.9`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.4` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
+| **Android · 端云扫码联动**（`v2.0.10`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.5` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
 | **Android · Shizuku 控屏**（单机主力控车机推荐） | 日常用安卓主力机控车 / 蓝牙钥匙，不想自建服务器 | **绝不互踢** | [Shizuku](https://shizuku.rikka.app/)（免 Root）+ 微信（或仅签到） | 精确闹钟 + 常驻通知栏保活 + 安全解锁 | 5 步实时探测向导、复用本机官方 App、离线 OCR / 4 点标定、纯服务单页动态隐藏、应用内在线 OTA |
 | **Android · 直连协议**（单机备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 签到与分享进度分别核对、一键提密钥 + 内置滑块登录、独立 GRIC 车联/远控、SMTP 邮箱推送 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
 | **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（`win-v2.0.1`） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 扫码零顶号联动、Passkey/Windows Hello、SMTP 邮箱推送、X25519 零知识车联保险库、远程车控/预约出行、7 路 OTA |
-| **轻云签 CloudCheck · Web 服务端**（`server-v2.0.4`） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 扫码零顶号联动、Passkey 登录、30 天管理员免重登、可选邀请码开关、SMTP 邮箱推送、只读 Docker 热更、GHCR 多架构镜像 |
+| **轻云签 CloudCheck · Web 服务端**（`server-v2.0.5`） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 扫码零顶号联动、Passkey 登录、30 天管理员免重登、可选邀请码开关、SMTP 邮箱推送、只读 Docker 热更、GHCR 多架构镜像 |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
 
@@ -37,19 +37,19 @@
 
 ## 立即下载与校验清单
 
-### Android 正式版（`v2.0.9`）
+### Android 正式版（`v2.0.10`）
 
-[腾讯 CNB 下载 APK](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk) · [GitHub 下载 APK](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.9)
+[腾讯 CNB 下载 APK](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.10/lynkco-shizuku-auto-v2.0.10-arm64.apk) · [GitHub 下载 APK](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.10/lynkco-shizuku-auto-v2.0.10-arm64.apk) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.10)
 
 | 校验项 | 正式版 |
 | --- | --- |
 | 应用与包名 | 轻云签 · `io.github.lkyauto.lynkco` |
-| 版本与系统要求 | `2.0.9`（`versionCode = 19`）· Android 10（API 29）及以上 · `arm64-v8a` |
+| 版本与系统要求 | `2.0.10`（`versionCode = 20`）· Android 10（API 29）及以上 · `arm64-v8a` |
 | APK 文件校验 | [在线更新清单](android/update-manifest.json) 中的 `apkFile`、`bytes` 和 `sha256` 对应同一份正式签名包。请先核对版本和文件名。 |
 | 签名证书 SHA-256 | `9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1` |
 
 > [!IMPORTANT]
-> 已安装 2.0.8 或更早正式签名版的用户，可通过应用内「检查在线更新」升级，也可以下载同签名 APK 覆盖安装。
+> 已安装 2.0.9 或更早正式签名版的用户，可通过应用内「检查在线更新」升级，也可以下载同签名 APK 覆盖安装。
 >
 > 若仍在使用早期 **`v1.0.0–v1.0.4`（Debug 签名，约 `77 MB`）**，首次切换至正式签名版请先卸载旧版（启用**隐私空间 / 工作资料 / 应用双开**的机型请「为所有用户卸载」或执行 `adb uninstall io.github.lkyauto.lynkco`，ADB 安装建议加 `--user 0`）。
 
@@ -78,12 +78,12 @@
 
 Windows 10 / 11 64 位系统需安装 Edge WebView2。此版本早于下方服务器的分享修复。
 
-### 轻云签 Web 服务器（`server-v2.0.4`）
+### 轻云签 Web 服务器（`server-v2.0.5`）
 
-[腾讯 CNB 下载更新包](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.4/cloudcheck-server-server-v2.0.4.tar.gz) · [GitHub 下载更新包](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.4/cloudcheck-server-server-v2.0.4.tar.gz) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.4) · [文件大小及 SHA-256](server/update-manifest.json)
+[腾讯 CNB 下载更新包](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.5/cloudcheck-server-server-v2.0.5.tar.gz) · [GitHub 下载更新包](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.5/cloudcheck-server-server-v2.0.5.tar.gz) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.5) · [文件大小及 SHA-256](server/update-manifest.json)
 
-- 源码环境使用 Python 3.12 及以上版本，下载后可对照 [SHA256SUMS.txt](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.4/SHA256SUMS.txt) 校验。
-- Docker 镜像为 `ghcr.io/zimiaonei/cloudcheck:2.0.4`，支持 `linux/amd64` 和 `linux/arm64`。
+- 源码环境使用 Python 3.12 及以上版本，下载后可对照 [SHA256SUMS.txt](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.5/SHA256SUMS.txt) 校验。
+- Docker 镜像为 `ghcr.io/zimiaonei/cloudcheck:2.0.5`，支持 `linux/amd64` 和 `linux/arm64`。
 
 ---
 
@@ -157,6 +157,15 @@ Windows 10 / 11 64 位系统需安装 Edge WebView2。此版本早于下方服�
 - **原生 SVG 行程分析图表**（Web/Win 与 Android 离线 Compose Canvas）：支持柱状图/折线图切换，覆盖**能耗与能量回收、平均车速、单次行程里程及能耗×车速对比** 4 维指标，以及行程轨迹速度曲线。
 - **毫角秒 GPS 归一化**：自动修正 GRIC 上游毫角秒（milli-arcsecond）经纬度坐标为标准十进制度数，并提供脱敏外链跳转地图选项。
 - **驻车拍照与哨兵告警媒体**：兼容驻车拍照 v2（自动回退 v1）与哨兵告警事件视频/图片安全 HTTPS 链接预览播放（Android 端内置独立视频弹窗）。
+
+#### Android「服务 → 通知」
+
+使用轻云签当前登录的领克账号读取默认车辆的原车通知，无需同时登录领克官方 App，也无需授予读取其他 App 通知的权限。单机模式需登录并配置 GRIC 车联服务。端云联动需使用 2.0.5 或更高版本的服务端并解锁隐私库，手机只访问已绑定的服务器。
+
+- 打开通知页即可查看车联消息和哨兵报警，可下拉刷新、筛选「提醒」或「报警」。车联消息按类型和报警关键词分类，哨兵事件归入报警。每类来源取最近 20 条，哨兵查询范围为近 30 天。查看不会改变领克侧已读状态。
+- 允许系统通知后开启「原车消息推送」。每个来源首次成功同步只建立记录，之后发现新消息才在手机上提示。可在系统设置中分别管理「原车提醒」「原车报警」。推送去重记录保存在本机加密车辆缓存中。
+- 推送默认关闭。开启后手机会显示常驻通知，正常情况下约每 30 秒查询一次，可能增加流量与耗电。查询只读取车辆绑定信息和两个消息来源，不发送控车指令。服务器冷却、断网、系统休眠和上游延迟都会影响到达时间。通知页显示上次同步时间和失败原因。
+- Android 限制后台同步时长或结束服务后，系统会按约 15 分钟的周期尝试补查，实际由系统调度。回到通知页可恢复快速检查。需要持续关注的车辆安全事件请同时通过车辆自身的报警方式核实。
 
 ### 6. Android v2.0.0 极简控车交互与性能说明
 - **领克全系 10 款纯黑线矢量车模**：覆盖 **`01 / 02 / 03 / 05 / 06 / 07 / 08 / 09 / 10 / 900`**（自动兼容 `Z10 / Z20` 映射）。首页**自动识别绑定车辆**，仅绑定多台车时开放首页左上角车辆切换下拉菜单；手动覆盖车模收拢至设置页折叠项。
@@ -443,6 +452,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 
 ## 版本更新日志
 
+- [Android 2.0.10](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.10) 在「服务 → 通知」查看默认车辆的原车提醒和哨兵报警。开启「原车消息推送」后定期检查新消息，首次同步不补发历史通知。端云联动需先升级服务端。
+- [服务器 2.0.5](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.5) 为 Android 端云联动新增原车通知只读接口。查询仅针对当前账号的默认车辆，不会修改已读状态或下发控车指令。
 - [Android 2.0.9](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.9) 修复单机直连时无法重新开启单时段每日预约的问题。在「车控 → 充电管理」中可选择「每日预约（单时段）」。指令执行中会继续查询回执，避免重复提交。
 - [Android 2.0.8](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.8) 修复单机直连关闭预约充电后可能选错定时器或分组的问题。支持按时段选择要重新开启的预约，并显示请求方向与原车回读结果。
 - [Android 2.0.7](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.7) 修复直连模式下首次自动分享被跳过和部分分享码误判的问题，自动复查任务和积分，避免重复上报。

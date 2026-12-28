@@ -2,6 +2,7 @@ package io.github.lkyauto.lynkco.ui
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -19,6 +20,9 @@ import io.github.lkyauto.lynkco.calibration.CalibrationPoint
 import io.github.lkyauto.lynkco.calibration.CalibrationProfile
 import io.github.lkyauto.lynkco.calibration.WeChatStep
 import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
+import io.github.lkyauto.lynkco.notify.VehicleNoticeJob
+import io.github.lkyauto.lynkco.notify.VehicleNoticeService
+import io.github.lkyauto.lynkco.notify.noticeSetupError
 import io.github.lkyauto.lynkco.ota.ApkInstaller
 import io.github.lkyauto.lynkco.ota.ApkVerifyStatus
 import io.github.lkyauto.lynkco.ota.OtaDownloadProgress
@@ -390,6 +394,7 @@ class MainViewModel(
             container.remoteControlController.loadState()
 
             val latestCfg = configMutex.withLock { container.configStore.load() }
+            container.vehicleNotices.checkAccount(latestCfg)
 
             _state.update {
                 it.copy(
@@ -863,6 +868,7 @@ class MainViewModel(
             configMutex.withLock {
                 container.configStore.update {
                     it.copy(
+                        vehicleNoticePushSince = 0L,
                         protocolManualDeviceId = it.protocolManualDeviceId.ifBlank { deviceId },
                         protocolManualToken = ""
                     )
@@ -903,6 +909,7 @@ class MainViewModel(
                         protocolNativeAppSecret = "",
                         protocolNativeAppCode = "",
                         protocolLoginAppCode = "",
+                        vehicleNoticePushSince = 0L,
                         protocolManualRefreshToken = "",
                         protocolManualDeviceId = "",
                         protocolManualToken = "",
@@ -1042,6 +1049,51 @@ class MainViewModel(
                 _state.update { it.copy(couponBusy = false) }
                 refreshAll()
             }
+        }
+    }
+
+    internal val noticeState = container.vehicleNotices.state
+
+    internal fun refreshNotices() {
+        if (noticeState.value.loading) return
+        viewModelScope.launch(Dispatchers.IO) {
+            container.vehicleNotices.refresh(background = false)
+            when (val access = noticeState.value.accessError) {
+                is CloudApiResult.SessionRevoked -> onCloudSessionRevoked(access.message)
+                is CloudApiResult.VaultLocked -> onCloudVaultLocked(access.message)
+                else -> Unit
+            }
+        }
+    }
+
+    internal fun setVehicleNoticePush(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                configMutex.withLock {
+                    val since = if (enabled) System.currentTimeMillis() else 0L
+                    if (enabled) container.vehicleNotices.prepareSubscription(container.configStore.load(), since)
+                    val updated = container.configStore.update { it.copy(vehicleNoticePushSince = since) }
+                    _state.update { it.copy(config = updated) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                setBanner("原车消息推送设置保存失败，请重试。")
+            }
+        }
+    }
+
+    internal fun syncVehicleNoticeService(cfg: AppConfig) {
+        val context = container.appContext
+        val intent = Intent(context, VehicleNoticeService::class.java)
+        val enabled = cfg.vehicleNoticePushSince > 0L && cfg.noticeSetupError().isBlank()
+        runCatching { VehicleNoticeJob.sync(context, enabled) }
+            .onFailure { if (enabled) setBanner("系统未允许定时补查，请保留后台同步通知。") }
+        if (!enabled) {
+            context.stopService(intent)
+        } else if (!noticeState.value.running) {
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { container.vehicleNotices.setRunning(false, "系统未允许启动后台同步，请重试。") }
         }
     }
 
@@ -2835,6 +2887,7 @@ class MainViewModel(
             configMutex.withLock {
                 val updated = container.configStore.update {
                     it.copy(
+                        vehicleNoticePushSince = 0L,
                         connectionMode = ConnectionMode.STANDALONE_LOCAL,
                         cloudCredentialsFrozen = if (unfreezeCredentials) false else it.cloudCredentialsFrozen
                     )
@@ -2888,6 +2941,7 @@ class MainViewModel(
                             container.configStore.update {
                                 it.copy(
                                     cloudServerBaseUrl = payload.serverBaseUrl.ifBlank { it.cloudServerBaseUrl },
+                                    vehicleNoticePushSince = 0L,
                                     cloudDeviceToken = payload.deviceToken,
                                     cloudVaultToken = payload.vaultToken,
                                     cloudAccountLabel = payload.accountLabel.ifBlank { it.cloudAccountLabel }

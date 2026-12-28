@@ -65,6 +65,7 @@ fun ServiceHubScreen(
     uiState: UiState,
     vehicleState: VehicleUiState,
     viewModel: MainViewModel,
+    onOpenNotices: () -> Unit,
     onNavigateCalibration: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -513,6 +514,9 @@ fun ServiceHubScreen(
                     }
                 }
             }
+            HorizontalDivider(thickness = 1.dp, color = colors.line)
+
+            VehicleNoticesRow(uiState, viewModel, onOpenNotices)
             HorizontalDivider(thickness = 1.dp, color = colors.line)
 
             // 4. Free After-sale Coupons Summary Row(s) — hidden in Shizuku mode

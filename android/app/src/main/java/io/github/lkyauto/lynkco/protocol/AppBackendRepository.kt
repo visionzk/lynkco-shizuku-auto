@@ -104,6 +104,7 @@ class CloudLinkSwitchCoordinator(
         val updated = configStore.update { cur ->
             val withCloud = cur.copy(
                 onboardingCompleted = true,
+                vehicleNoticePushSince = 0L,
                 connectionMode = ConnectionMode.CLOUD_LINKED,
                 cloudServerBaseUrl = resolvedBaseUrl,
                 cloudDeviceToken = payload.deviceToken,

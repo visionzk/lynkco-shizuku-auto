@@ -221,6 +221,91 @@ class GricApiClient(
         )
     }
 
+    // Keep the inbox read-only and independent of the full vehicle and profile refresh.
+    internal suspend fun fetchVehicleNotices(gricSecret: String, lynkcoAppsecret: String): VehicleNotices {
+        val session = bootstrapSession(gricSecret, lynkcoAppsecret)
+        if (session.selectedVehicle == null || session.selectedVehicle.vin.isBlank()) {
+            return VehicleNotices(message = "暂未获取到绑定车辆，请检查领克账号。")
+        }
+        val reader = NoticeReader(session, gricSecret.trim(), lynkcoAppsecret, sessionProvider.currentDeviceId().trim())
+        suspend fun read(request: suspend () -> GricApiResponse): GricApiResponse? = try {
+            request().takeIf { it.isOk() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (expired: GricAuthException) {
+            throw expired
+        } catch (_: Exception) {
+            null
+        }
+        return coroutineScope {
+            val events = async { read { reader.alarms(clock.millis()) } }
+            val messages = read { reader.messages() }
+            val alarms = events.await()
+            vehicleNotices(messages?.dataElement, alarms?.dataElement, messages != null, alarms != null, session.selectedVehicle.vin)
+        }
+    }
+
+    private inner class NoticeReader(
+        private val session: GricVehicleSession,
+        private val gricSecret: String,
+        private val lynkcoAppsecret: String,
+        private val deviceId: String
+    ) {
+        private val chosen = requireNotNull(session.selectedVehicle)
+
+        private suspend fun read(path: String, query: String, fallbackBody: String) =
+            requestReadFlexibleWithReauth(
+                path = path, targetBaseUrl = session.resolvedBaseUrl,
+                query = query, fallbackBody = fallbackBody,
+                gricSecret = gricSecret, lynkcoAppsecret = lynkcoAppsecret,
+                deviceId = deviceId, vehicle = chosen, initialJwt = session.jwt
+            )
+
+        suspend fun messages(): GricApiResponse {
+            val query = "pageNum=1&pageSize=20"
+            val body = """{"pageNum":1,"pageSize":20}"""
+            return callWithFallback(
+                primary = { read(EP_GRIC_CAR_MESSAGE_LIST_V2, query, body) },
+                fallback = { read(EP_GRIC_CAR_MESSAGE_LIST_INDEX, query, body) }
+            )
+        }
+
+        suspend fun alarms(nowMs: Long): GricApiResponse {
+            val start30dMs = nowMs - 30L * 86_400_000L
+            val encodedVin = URLEncoder.encode(chosen.vin, "UTF-8")
+            val alarmQuery = buildString {
+                append("alarmEndTime=").append(nowMs)
+                append("&alarmStartTime=").append(start30dMs)
+                if (chosen.vin.isNotEmpty()) append("&alarmVin=").append(encodedVin)
+                append("&pageNo=1&pageSize=20")
+            }
+            val alarmFallbackBody = buildJsonObject {
+                put("alarmStartTime", start30dMs)
+                put("alarmEndTime", nowMs)
+                put("pageNo", 1)
+                put("pageSize", 20)
+                if (chosen.vin.isNotEmpty()) put("alarmVin", chosen.vin)
+            }.toString()
+            return callWithFallback(
+                primary = { read(EP_GRIC_SENTINEL_ALARM_EVENTS_V2, alarmQuery, alarmFallbackBody) },
+                fallback = { read(EP_GRIC_SENTINEL_ALARM_EVENTS_V1, alarmQuery, alarmFallbackBody) }
+            )
+        }
+    }
+
+    private suspend fun callWithFallback(
+        primary: suspend () -> GricApiResponse,
+        fallback: suspend () -> GricApiResponse
+    ): GricApiResponse {
+        val first = runCatching { primary() }
+        if (first.isSuccess && first.getOrThrow().isOk()) {
+            return first.getOrThrow()
+        }
+        val err = first.exceptionOrNull()
+        if (err is GricAuthException || err is CancellationException) throw err
+        return fallback()
+    }
+
     suspend fun fetchCoreAndExtended(
         gricSecret: String,
         lynkcoAppsecret: String = "",
@@ -298,18 +383,6 @@ class GricApiClient(
                 )
             }
 
-            suspend fun callWithFallback(
-                primary: suspend () -> GricApiResponse,
-                fallback: suspend () -> GricApiResponse
-            ): GricApiResponse {
-                val first = runCatching { primary() }
-                if (first.isSuccess && first.getOrThrow().isOk()) {
-                    return first.getOrThrow()
-                }
-                val err = first.exceptionOrNull()
-                if (err is GricAuthException) throw err
-                return fallback()
-            }
 
             suspend fun safeExt(epKey: String, block: suspend () -> GricApiResponse): JsonElement? {
                 val t0 = System.nanoTime()
@@ -465,20 +538,7 @@ class GricApiClient(
                     val start30dMs = nowMs - 30L * 86_400_000L
                     val normDevId = GricCrypto.buildGricDeviceId(devId)
                     val devIdBody = """{"deviceId":"$normDevId"}"""
-                    val encodedVin = URLEncoder.encode(chosen.vin, "UTF-8")
-                    val alarmQuery = buildString {
-                        append("alarmEndTime=").append(nowMs)
-                        append("&alarmStartTime=").append(start30dMs)
-                        if (chosen.vin.isNotEmpty()) append("&alarmVin=").append(encodedVin)
-                        append("&pageNo=1&pageSize=20")
-                    }
-                    val alarmFallbackBody = buildJsonObject {
-                        put("alarmStartTime", start30dMs)
-                        put("alarmEndTime", nowMs)
-                        put("pageNo", 1)
-                        put("pageSize", 20)
-                        if (chosen.vin.isNotEmpty()) put("alarmVin", chosen.vin)
-                    }.toString()
+                    val noticeReader = NoticeReader(session, cleanedSecret, lynkcoAppsecret, devId)
                     val sentinelFilesBody = """{"current":1,"size":20,"pageNo":1,"pageNum":1,"pageSize":20,"startTime":$start30dMs,"endTime":$nowMs}"""
                     val sentinelFilesFbQuery = "current=1&endTime=$nowMs&pageNo=1&pageSize=20&startTime=$start30dMs"
 
@@ -514,40 +574,14 @@ class GricApiClient(
                         "gric_ota_version" to { callFlex(EP_GRIC_OTA_VERSION) },
                         "gric_ota_check_app" to { callFlex(EP_GRIC_OTA_CHECK_APP) },
                         "gric_ota_setting" to { callFlex(EP_GRIC_OTA_SETTING) },
-                        "gric_car_message_list" to {
-                            callWithFallback(
-                                primary = {
-                                    callFlex(
-                                        EP_GRIC_CAR_MESSAGE_LIST_V2,
-                                        query = "pageNum=1&pageSize=20",
-                                        fallbackBody = """{"pageNum":1,"pageSize":20}"""
-                                    )
-                                },
-                                fallback = {
-                                    callFlex(
-                                        EP_GRIC_CAR_MESSAGE_LIST_INDEX,
-                                        query = "pageNum=1&pageSize=20",
-                                        fallbackBody = """{"pageNum":1,"pageSize":20}"""
-                                    )
-                                }
-                            )
-                        },
+                        "gric_car_message_list" to { noticeReader.messages() },
                         "gric_parking_pics" to {
                             callWithFallback(
                                 primary = { callFlex(EP_GRIC_SENTINEL_PIC_LIST_V2) },
                                 fallback = { callFlex(EP_GRIC_SENTINEL_PIC_LIST_V1) }
                             )
                         },
-                        "gric_sentinel_events" to {
-                            callWithFallback(
-                                primary = {
-                                    callFlex(EP_GRIC_SENTINEL_ALARM_EVENTS_V2, query = alarmQuery, fallbackBody = alarmFallbackBody)
-                                },
-                                fallback = {
-                                    callFlex(EP_GRIC_SENTINEL_ALARM_EVENTS_V1, query = alarmQuery, fallbackBody = alarmFallbackBody)
-                                }
-                            )
-                        },
+                        "gric_sentinel_events" to { noticeReader.alarms(nowMs) },
                         "gric_sentinel_photos" to {
                             callFlex(
                                 EP_GRIC_SENTINEL_PHOTOS,

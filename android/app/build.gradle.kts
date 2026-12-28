@@ -24,8 +24,8 @@ android {
         applicationId = "io.github.lkyauto.lynkco"
         minSdk = 29
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.0.9"
+        versionCode = 20
+        versionName = "2.0.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

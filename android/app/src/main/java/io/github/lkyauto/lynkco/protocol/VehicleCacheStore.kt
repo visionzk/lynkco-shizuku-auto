@@ -119,6 +119,18 @@ class VehicleCacheStore(
     }
 
     @Synchronized
+    internal fun advanceNotices(
+        subscription: Long,
+        feed: VehicleNotices,
+        deliver: (VehicleNotice) -> Unit
+    ) {
+        val current = load()
+        val (next, fresh) = current.noticeCursor.advance(subscription, feed)
+        fresh.forEach(deliver)
+        if (next != current.noticeCursor) saveData(current.copy(noticeCursor = next))
+    }
+
+    @Synchronized
     fun appendRemoteControlLog(entry: RemoteControlAuditEntry) {
         val current = load()
         val safeEntry = entry.copy(
