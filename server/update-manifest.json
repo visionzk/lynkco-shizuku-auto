@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "2.0.2",
-  "tag": "server-v2.0.2",
-  "publishedAtIso": "2026-12-27T23:36:02Z",
-  "releaseNotes": "服务器 2.0.2｜分开核对签到与分享热爱\n\n• 执行记录分别展示签到、分享、Co 积分和能量体变化。当天签到已完成时无需重复签到。\n• 分享接口返回空内容、网页或需要验证时，记录具体步骤和响应类型。遇到验证或上报结果不明时，暂停自动重试。\n• 上报成功后会核对「分享热爱」进度。领克未提供任务记录时显示待核对，旧日志保留原始结果。\n\n「分享热爱」要求车主当日首次分享内容且当日被浏览。遇到验证时，请在领克 App 按提示操作。实际奖励以领克 App 的任务和奖励明细为准。",
-  "artifactFile": "cloudcheck-server-server-v2.0.2.tar.gz",
-  "sha256": "6a3985814834ea6032b60271e4c6f94bf6ee63cd1689ab950da155f809d89261",
-  "bytes": 502997,
+  "version": "2.0.3",
+  "tag": "server-v2.0.3",
+  "publishedAtIso": "2026-12-28T02:01:04Z",
+  "releaseNotes": "服务器 2.0.3｜修复预约充电状态误判\n\n• 充电状态与预约时段分开显示。车辆明确上报未插枪时，开启预约仍显示「未插枪」。\n• 网页和端云联动可区分已插枪未充电、预约待充、充电中、超充中、充电完成、电池预热、充电故障及对外放电。\n• 修复拔枪后旧数据覆盖实时状态的问题。仅在实际充电时显示功率和预计剩余时间。\n\n升级后刷新车况即可，无需重新设置预约。",
+  "artifactFile": "cloudcheck-server-server-v2.0.3.tar.gz",
+  "sha256": "2c418721d76653b37cb2cba9836e5d1f783cc531eefd1d014d690d850ca8ed63",
+  "bytes": 503240,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.2/cloudcheck-server-server-v2.0.2.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.3/cloudcheck-server-server-v2.0.3.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.2/cloudcheck-server-server-v2.0.2.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.3/cloudcheck-server-server-v2.0.3.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v2.0.2.tar.gz",
+  "packageFile": "cloudcheck-server-server-v2.0.3.tar.gz",
   "requirementsSha256": "a380af579b65e8d899f1fb186c9d649d99e3f70aff8d51481af2798df1f831bc"
 }
