@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
@@ -27,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +39,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.delay
+import io.github.lkyauto.lynkco.notify.MAX_HISTORY
 import io.github.lkyauto.lynkco.notify.NOTICE_INTERVAL_SEC
 import io.github.lkyauto.lynkco.notify.VehicleNoticeNotifier
 import io.github.lkyauto.lynkco.notify.noticeSetupError
@@ -49,20 +57,26 @@ import java.time.format.DateTimeFormatter
 
 private val eventTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(LynkCoClock.CHINA_ZONE)
 
-private fun UiState.noticeRequirement(): String = config.noticeSetupError().ifBlank {
-    if (config.connectionMode != ConnectionMode.CLOUD_LINKED &&
-        (!protocolHasCredentials || protocolState.loggedOut || protocolState.authInvalid)
-    ) "请先在设置中登录领克账号。" else ""
+internal fun UiState.noticeRequirement(): String = config.noticeSetupError().ifBlank {
+    if (config.connectionMode == ConnectionMode.CLOUD_LINKED) {
+        return@ifBlank when {
+            cloudSessionRevokedMessage.isNotBlank() -> "请重新验证云端账号。"
+            cloudVaultLockedMessage.isNotBlank() -> "请先解锁云端隐私库。"
+            else -> ""
+        }
+    }
+    if (!protocolHasCredentials || protocolState.loggedOut || protocolState.authInvalid)
+        "请先在设置中登录领克账号。" else ""
 }
 
 @Composable
 internal fun VehicleNoticesRow(ui: UiState, viewModel: MainViewModel, onOpen: () -> Unit) {
     val state by viewModel.noticeState.collectAsStateWithLifecycle()
-    val unread = state.feed.items.count { it.read == false }
+    val unread = state.history.unread
     val summary = when {
         ui.noticeRequirement().isNotBlank() -> "原车提醒和报警 · 待配置"
-        state.error.isNotBlank() -> "同步异常"
         unread > 0 -> "原车提醒和报警 · $unread 条未读"
+        state.error.isNotBlank() -> "同步异常"
         state.running -> "原车推送已开启"
         ui.config.vehicleNoticePushSince > 0 -> "快速检查已暂停"
         else -> "原车提醒和报警"
@@ -101,9 +115,26 @@ internal fun VehicleNoticesScreen(
         if (setup.isBlank() && (!state.running || state.lastSuccess == 0L)) refresh()
     }
 
-    val rows = state.feed.items.filter { selected == null || it.kind == selected }
+    val history = state.history
+    val rows = remember(history, selected) { history.items.filter { selected == null || it.kind == selected } }
+    val listState = rememberLazyListState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(selected) { listState.scrollToItem(0) }
+    // Read only the rows actually shown in the foreground. A newly arrived row
+    // must not be acknowledged by an older, still pending scroll event.
+    LaunchedEffect(history, selected, setup, lifecycle) {
+        if (setup.isNotBlank() || history.unread == 0) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            snapshotFlow { listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String } }
+                .distinctUntilChanged().collectLatest { keys ->
+                    delay(350)
+                    val seen = rows.filter { it.read != true && it.notificationTag in keys }
+                    if (seen.isNotEmpty()) viewModel.markNoticesRead(ui.config, history.copy(items = seen))
+                }
+        }
+    }
     RefreshPane(refreshing = state.loading, onRefresh = refresh) {
-        LazyColumn(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 16.dp)) {
                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
@@ -160,6 +191,18 @@ internal fun VehicleNoticesScreen(
                     }
                 }
                 if (setup.isEmpty()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("历史通知", color = colors.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f).padding(vertical = 10.dp))
+                        if (history.unread > 0) {
+                            TextButton(onClick = { viewModel.markNoticesRead(ui.config, history) }) {
+                                Text("全部已读（${history.unread}）")
+                            }
+                        }
+                    }
+                    if (state.historyError.isNotBlank()) {
+                        Text(state.historyError, color = colors.tail, fontSize = 12.sp)
+                    }
                     val warning = state.error.ifBlank { state.feed.message }
                     if (warning.isNotBlank()) {
                         Text(warning, color = colors.tail, fontSize = 12.sp, modifier = Modifier.padding(bottom = 12.dp))
@@ -167,7 +210,7 @@ internal fun VehicleNoticesScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                         listOf(null, VehicleNoticeKind.REMINDER, VehicleNoticeKind.ALARM).forEach { kind ->
                             val active = selected == kind
-                            val count = state.feed.items.count { kind == null || it.kind == kind }
+                            val count = history.items.count { kind == null || it.kind == kind }
                             val label = when (kind) {
                                 null -> "全部"
                                 VehicleNoticeKind.REMINDER -> "提醒"
@@ -193,9 +236,9 @@ internal fun VehicleNoticesScreen(
                 }
             }
             if (setup.isEmpty()) {
-                items(rows) { notice -> NoticeRow(notice) }
+                items(rows, key = { it.notificationTag }) { notice -> NoticeRow(notice) }
                 if (rows.isNotEmpty()) item {
-                    Text("车联消息和近 30 天哨兵报警各取最近 20 条。查看不会修改原车已读状态。",
+                    Text("本机加密保存每辆车最近 $MAX_HISTORY 条通知。已读状态仅在本机生效。",
                         fontSize = 12.sp, color = colors.muted, modifier = Modifier.padding(vertical = 20.dp))
                 }
             }

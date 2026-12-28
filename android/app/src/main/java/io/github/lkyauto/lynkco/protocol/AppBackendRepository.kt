@@ -108,6 +108,7 @@ class CloudLinkSwitchCoordinator(
                 connectionMode = ConnectionMode.CLOUD_LINKED,
                 cloudServerBaseUrl = resolvedBaseUrl,
                 cloudDeviceToken = payload.deviceToken,
+                cloudNoticeProfile = ProtocolCrypto.sha256Hex(payload.accountId),
                 cloudVaultToken = payload.vaultToken,
                 cloudAccountLabel = payload.accountLabel.ifBlank { payload.accountId },
                 // In CLOUD_LINKED mode, server owns GRIC/service capabilities; default null flags remain auto-enabled
@@ -144,6 +145,7 @@ class CloudLinkSwitchCoordinator(
     }
 
     private fun clearLocalSecretsFromConfig(cfg: AppConfig): AppConfig = cfg.copy(
+        localNoticeProfile = java.util.UUID.randomUUID().toString(),
         protocolNativeAppKey = "",
         protocolNativeAppSecret = "",
         protocolNativeAppCode = "",

@@ -2451,6 +2451,12 @@ private fun MaintenanceAndComplianceSection(
         title = "在线更新、合规声明与维护",
         badge = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
     ) {
+        MistSwitchRow(
+            title = "自动清理缓存",
+            subtitle = "清理超过 24 小时的导入和下载临时文件，以及超过 7 天的诊断导出包和安装包。保留通知历史、车况和登录信息。",
+            checked = uiState.config.autoCleanCache,
+            onCheckedChange = viewModel::setAutoCleanCache
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             SettingsPillButton(
                 text = if (uiState.otaState.checking) "检查更新中…" else "检查在线更新",

@@ -446,6 +446,7 @@ class AccountSessionController(
             configStore.update { cfg ->
                 cfg.copy(
                     vehicleNoticePushSince = 0L,
+                    localNoticeProfile = java.util.UUID.randomUUID().toString(),
                     protocolManualToken = "",
                     protocolManualRefreshToken = "",
                     protocolManualDeviceId = ""
@@ -465,7 +466,14 @@ class AccountSessionController(
                 currentState = curState,
                 nowIso = nowIso()
             )
-            val updated = outcome.updatedConfig.copy(vehicleNoticePushSince = 0L)
+            val imported = outcome.updatedConfig
+            val changedLogin = imported.protocolManualDeviceId != curCfg.protocolManualDeviceId ||
+                imported.protocolManualToken != curCfg.protocolManualToken ||
+                imported.protocolManualRefreshToken != curCfg.protocolManualRefreshToken
+            val updated = imported.copy(
+                vehicleNoticePushSince = 0L,
+                localNoticeProfile = if (changedLogin) java.util.UUID.randomUUID().toString() else curCfg.localNoticeProfile
+            )
             configStore.save(updated)
             protocolStateStore.save(outcome.updatedState)
             outcome.copy(updatedConfig = updated)

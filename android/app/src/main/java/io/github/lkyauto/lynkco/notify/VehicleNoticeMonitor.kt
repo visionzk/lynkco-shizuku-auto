@@ -21,6 +21,8 @@ internal const val NOTICE_INTERVAL_SEC = 30
 
 internal data class VehicleNoticeState(
     val feed: VehicleNotices = VehicleNotices(),
+    val history: NoticeHistory = NoticeHistory(),
+    val historyError: String = "",
     val loading: Boolean = false,
     val lastSuccess: Long = 0,
     val error: String = "",
@@ -41,10 +43,12 @@ internal fun AppConfig.noticeSetupError(): String = when {
 
 private fun AppConfig.sameNoticeAccount(other: AppConfig): Boolean =
     connectionMode == other.connectionMode && if (connectionMode == ConnectionMode.CLOUD_LINKED) {
-        cloudServerBaseUrl == other.cloudServerBaseUrl && cloudDeviceToken == other.cloudDeviceToken &&
+        cloudNoticeProfile == other.cloudNoticeProfile &&
+            cloudServerBaseUrl == other.cloudServerBaseUrl && cloudDeviceToken == other.cloudDeviceToken &&
             cloudVaultToken == other.cloudVaultToken
     } else {
-        protocolManualDeviceId == other.protocolManualDeviceId && protocolManualToken == other.protocolManualToken &&
+        localNoticeProfile == other.localNoticeProfile &&
+            protocolManualDeviceId == other.protocolManualDeviceId && protocolManualToken == other.protocolManualToken &&
             protocolManualRefreshToken == other.protocolManualRefreshToken && gricSecret == other.gricSecret
     }
 
@@ -54,7 +58,8 @@ internal class VehicleNoticeMonitor(
     private val fetch: suspend (AppConfig) -> CloudApiResult<VehicleNotices>,
     private val advance: (Long, VehicleNotices, (VehicleNotice) -> Unit) -> Unit,
     private val post: (VehicleNotice) -> Unit,
-    private val now: () -> Long = System::currentTimeMillis
+    private val now: () -> Long = System::currentTimeMillis,
+    private val store: VehicleNoticeHistoryStore? = null
 ) {
     private val mutable = MutableStateFlow(VehicleNoticeState())
     val state = mutable.asStateFlow()
@@ -69,12 +74,54 @@ internal class VehicleNoticeMonitor(
 
     @Synchronized
     fun checkAccount(cfg: AppConfig) {
-        if (account?.sameNoticeAccount(cfg) != true || cfg.noticeSetupError().isNotEmpty()) {
-            mutable.update { VehicleNoticeState(running = it.running) }
+        val allowed = cfg.noticeSetupError().isEmpty()
+        if (account?.sameNoticeAccount(cfg) != true || !allowed || account?.noticeSetupError()?.isNotEmpty() == true) {
+            val restored = runCatching {
+                if (allowed && (cfg.connectionMode != ConnectionMode.CLOUD_LINKED || cfg.cloudVaultToken.isNotBlank()))
+                    store?.load(cfg) else null
+            }
+            mutable.update {
+                VehicleNoticeState(
+                    running = it.running,
+                    history = restored.getOrNull() ?: NoticeHistory(),
+                    historyError = if (restored.isFailure) "无法读取本机通知历史。" else ""
+                )
+            }
             failures = 0
             retryAt = 0
         }
         account = cfg
+    }
+
+    @Synchronized
+    private fun mergeHistory(cfg: AppConfig, feed: VehicleNotices) {
+        if (account?.sameNoticeAccount(cfg) != true || !config().sameNoticeAccount(cfg)) return
+        val current = if (feed.vehicle.isBlank()) NoticeHistory() else state.value.history
+        val result = runCatching { store?.merge(cfg, feed) }
+        mutable.update {
+            it.copy(
+                history = result.getOrNull() ?: current.merge(feed),
+                historyError = when {
+                    result.isFailure -> "本机通知历史保存失败，稍后将重试。"
+                    feed.vehicle.isBlank() -> "未获取到车辆标识，本次通知仅临时显示。"
+                    else -> ""
+                }
+            )
+        }
+    }
+
+    @Synchronized
+    fun markRead(cfg: AppConfig, displayed: NoticeHistory) {
+        if (account?.sameNoticeAccount(cfg) != true || !config().sameNoticeAccount(cfg)) return
+        val current = state.value.history
+        if (current.vehicle != displayed.vehicle || current.unread == 0) return
+        val saved = runCatching { if (current.vehicle.isBlank()) null else store?.markRead(cfg, displayed) }
+        mutable.update {
+            it.copy(
+                history = saved.getOrNull() ?: current.markRead(displayed),
+                historyError = if (saved.isFailure) "本机已读状态保存失败。" else it.historyError
+            )
+        }
     }
 
     /** Use the already visible inbox as the baseline so events during startup are not swallowed. */
@@ -120,6 +167,7 @@ internal class VehicleNoticeMonitor(
                 is CloudApiResult.Success -> {
                     val feed = result.data
                     if (!feed.available) return retry(feed.message)
+                    mergeHistory(cfg, feed)
                     if (cfg.vehicleNoticePushSince > 0L) {
                         val context = currentCoroutineContext()
                         try {

@@ -12,10 +12,12 @@ import io.github.lkyauto.lynkco.engine.WeChatShareExecutor
 import io.github.lkyauto.lynkco.notify.AndroidLocalNotifier
 import io.github.lkyauto.lynkco.notify.NotificationDispatcher
 import io.github.lkyauto.lynkco.notify.VehicleNoticeJob
+import io.github.lkyauto.lynkco.notify.VehicleNoticeHistoryStore
 import io.github.lkyauto.lynkco.notify.VehicleNoticeMonitor
 import io.github.lkyauto.lynkco.notify.VehicleNoticeNotifier
 import io.github.lkyauto.lynkco.ocr.MlKitChineseOcrEngine
 import io.github.lkyauto.lynkco.ota.OtaUpdateClient
+import io.github.lkyauto.lynkco.state.AppCacheCleaner
 import io.github.lkyauto.lynkco.protocol.AccountSessionController
 import io.github.lkyauto.lynkco.protocol.AppBackendRepository
 import io.github.lkyauto.lynkco.protocol.CloudBackendClient
@@ -84,6 +86,16 @@ class AppContainer(context: Context) {
     }
 
     val otaCacheDir: File = File(appContext.cacheDir, "ota")
+    private var lastCacheCheck: Long? = null
+
+    @Synchronized
+    internal fun cleanCacheIfDue(cfg: AppConfig, skipOta: Boolean = false) {
+        if (!cfg.autoCleanCache) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastCacheCheck?.let { now - it < AppCacheCleaner.TEMP_RETENTION_MILLIS } == true) return
+        runCatching { AppCacheCleaner.clean(appContext.cacheDir, skipOta = skipOta) }
+            .onSuccess { lastCacheCheck = now }
+    }
 
     val otaUpdateClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         OtaUpdateClient(httpClient = OtaUpdateClient.defaultHttpClient())
@@ -232,7 +244,11 @@ class AppContainer(context: Context) {
         )
     }
 
+    internal val noticeHistory = VehicleNoticeHistoryStore(
+        appContext.noBackupFilesDir, AndroidKeystoreCipher("lky_vehicle_notices")
+    )
     internal val vehicleNotices = VehicleNoticeMonitor(
+        store = noticeHistory,
         config = configStore::load,
         fetch = { cfg ->
             // A revoked binding or unsupported server needs user action. Stop periodic work as

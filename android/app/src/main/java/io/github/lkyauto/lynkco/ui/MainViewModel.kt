@@ -21,6 +21,7 @@ import io.github.lkyauto.lynkco.calibration.CalibrationProfile
 import io.github.lkyauto.lynkco.calibration.WeChatStep
 import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
 import io.github.lkyauto.lynkco.notify.VehicleNoticeJob
+import io.github.lkyauto.lynkco.notify.NoticeHistory
 import io.github.lkyauto.lynkco.notify.VehicleNoticeService
 import io.github.lkyauto.lynkco.notify.noticeSetupError
 import io.github.lkyauto.lynkco.ota.ApkInstaller
@@ -331,6 +332,10 @@ class MainViewModel(
     }
 
     fun refreshOnResume() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ota = _state.value.otaState
+            container.cleanCacheIfDue(container.configStore.load(), ota.downloading || ota.readyApkFile != null)
+        }
         val lastMs = lastRefreshCompletedAtMs.get()
         if (lastMs > 0L && (System.currentTimeMillis() - lastMs) < 1_500L) {
             return
@@ -869,6 +874,7 @@ class MainViewModel(
                 container.configStore.update {
                     it.copy(
                         vehicleNoticePushSince = 0L,
+                        localNoticeProfile = java.util.UUID.randomUUID().toString(),
                         protocolManualDeviceId = it.protocolManualDeviceId.ifBlank { deviceId },
                         protocolManualToken = ""
                     )
@@ -920,6 +926,7 @@ class MainViewModel(
                 }
                 container.protocolStateStore.clearAll()
                 container.vehicleCacheStore.clearAll()
+                container.noticeHistory.clear(ConnectionMode.STANDALONE_LOCAL)
                 syncAllAlarms(updated, ProtocolRuntimeState())
             }
             _state.update {
@@ -963,6 +970,7 @@ class MainViewModel(
             _state.update { it.copy(protocolBusy = true) }
             try {
                 container.accountSessionController.logoutLynkco()
+                container.noticeHistory.clear(ConnectionMode.STANDALONE_LOCAL)
                 val cfg = container.configStore.load()
                 val st = container.protocolStateStore.load()
                 syncAllAlarms(cfg, st)
@@ -1053,6 +1061,20 @@ class MainViewModel(
     }
 
     internal val noticeState = container.vehicleNotices.state
+    private val lastHomeNoticeCheck = AtomicLong(0L)
+
+    internal fun refreshHomeNotices() {
+        val ui = _state.value
+        if (!ui.configLoaded || ui.noticeRequirement().isNotBlank() || noticeState.value.running) return
+        val last = lastHomeNoticeCheck.get()
+        val now = System.currentTimeMillis()
+        if (now - maxOf(last, noticeState.value.lastSuccess) in 0L until 30_000L) return
+        if (lastHomeNoticeCheck.compareAndSet(last, now)) refreshNotices()
+    }
+
+    internal fun markNoticesRead(cfg: AppConfig, displayed: NoticeHistory) {
+        viewModelScope.launch(Dispatchers.IO) { container.vehicleNotices.markRead(cfg, displayed) }
+    }
 
     internal fun refreshNotices() {
         if (noticeState.value.loading) return
@@ -2470,6 +2492,10 @@ class MainViewModel(
         updateLocalPrefFast { it.copy(themeMode = mode) }
     }
 
+    fun setAutoCleanCache(enabled: Boolean) {
+        updateLocalPrefFast { it.copy(autoCleanCache = enabled) }
+    }
+
     fun cycleThemeMode(): AppThemeMode {
         val next = when (_state.value.config.themeMode) {
             AppThemeMode.SYSTEM -> AppThemeMode.LIGHT
@@ -2943,6 +2969,7 @@ class MainViewModel(
                                     cloudServerBaseUrl = payload.serverBaseUrl.ifBlank { it.cloudServerBaseUrl },
                                     vehicleNoticePushSince = 0L,
                                     cloudDeviceToken = payload.deviceToken,
+                                    cloudNoticeProfile = io.github.lkyauto.lynkco.protocol.ProtocolCrypto.sha256Hex(payload.accountId),
                                     cloudVaultToken = payload.vaultToken,
                                     cloudAccountLabel = payload.accountLabel.ifBlank { it.cloudAccountLabel }
                                 )

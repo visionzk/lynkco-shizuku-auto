@@ -12,8 +12,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
+@Serializable
 internal enum class VehicleNoticeKind { REMINDER, ALARM }
 
+@Serializable
 internal data class VehicleNotice(
     val title: String,
     val body: String,
@@ -21,7 +23,8 @@ internal data class VehicleNotice(
     val timeMillis: Long?,
     val read: Boolean?,
     val sentinel: Boolean,
-    val id: String?
+    val id: String?,
+    val receivedAt: Long = 0L
 ) {
     // Read status can change without the vehicle generating another event.
     val key: String get() = id?.let { "id:$it" } ?: "text:$timeMillis:$title:$body"
@@ -179,8 +182,8 @@ internal fun vehicleNotices(
         items = parseVehicleNotices(messages.takeIf { hasMessages }, alarms.takeIf { hasAlarms }),
         message = when {
             !hasMessages && !hasAlarms -> "暂时无法读取原车通知，请检查车联服务后重试。"
-            !hasMessages -> "车联消息暂不可用，仅显示哨兵报警。"
-            !hasAlarms -> "哨兵报警暂不可用，仅显示车联消息。"
+            !hasMessages -> "车联消息暂不可用，本次仅更新哨兵报警。"
+            !hasAlarms -> "哨兵报警暂不可用，本次仅更新车联消息。"
             else -> ""
         }
     )

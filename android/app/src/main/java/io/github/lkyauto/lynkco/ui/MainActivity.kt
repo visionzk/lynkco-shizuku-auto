@@ -771,7 +771,8 @@ private fun MainRoot(
                         vehicleState = vehicleState,
                         rcState = remoteControlState,
                         viewModel = viewModel,
-                        onNavigateTab = { tab -> selectedTab = tab }
+                        onNavigateTab = { tab -> selectedTab = tab },
+                        onOpenNotices = { secondaryPage = SecondaryPage.VEHICLE_NOTICES }
                     )
                     MainDockTab.CONTROL -> RemoteControlScreen(
                         uiState = uiState,

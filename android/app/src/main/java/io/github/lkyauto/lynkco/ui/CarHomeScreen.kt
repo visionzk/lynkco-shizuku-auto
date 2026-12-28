@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -26,6 +27,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +59,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lkyauto.lynkco.protocol.ChargePhase
 import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
 import io.github.lkyauto.lynkco.protocol.VehicleUiState
@@ -79,6 +87,7 @@ fun CarHomeScreen(
     rcState: RemoteControlUiState,
     viewModel: MainViewModel,
     onNavigateTab: (MainDockTab) -> Unit,
+    onOpenNotices: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = MistTheme.colors
@@ -382,7 +391,10 @@ fun CarHomeScreen(
                     .clickable(
                         enabled = !vehicleState.isLoading,
                         role = Role.Button,
-                        onClick = { viewModel.refreshVehicleSnapshot(forceRefresh = true) }
+                        onClick = {
+                            viewModel.refreshVehicleSnapshot(forceRefresh = true)
+                            viewModel.refreshHomeNotices()
+                        }
                     )
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
@@ -393,6 +405,7 @@ fun CarHomeScreen(
                     fontWeight = FontWeight.Medium
                 )
             }
+            NoticeBell(uiState, viewModel, onOpenNotices)
         }
 
         // 2. Interactive 3D Pull-to-Overhead Vector Car Stage (no casual switcher pill on Home)
@@ -682,6 +695,7 @@ fun CarHomeScreen(
                                 if (lowerPullPx >= pullRefreshThresholdPx) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     viewModel.refreshVehicleSnapshot(forceRefresh = true, fastOnly = true)
+                                    viewModel.refreshHomeNotices()
                                 }
                                 lowerPullPx = 0f
                             },
@@ -813,6 +827,33 @@ fun CarHomeScreen(
             }
         }
     }
+    }
+}
+
+@Composable
+private fun NoticeBell(ui: UiState, viewModel: MainViewModel, onClick: () -> Unit) {
+    val state by viewModel.noticeState.collectAsStateWithLifecycle()
+    val ready = ui.configLoaded && ui.noticeRequirement().isBlank()
+    if (ready) {
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refreshHomeNotices() }
+    }
+    val unread = if (ready) state.history.unread else 0
+    IconButton(onClick = onClick) {
+        Box {
+            Icon(
+                Icons.Outlined.Notifications,
+                contentDescription = if (unread > 0) "通知，$unread 条未读" else "通知",
+                tint = MistTheme.colors.ink,
+                modifier = Modifier.size(24.dp)
+            )
+            if (unread > 0) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).offset(x = 1.dp, y = (-1).dp)
+                        .size(10.dp).background(Color(0xFFE53935), CircleShape)
+                        .border(1.dp, MistTheme.colors.bgHi, CircleShape)
+                )
+            }
+        }
     }
 }
 
