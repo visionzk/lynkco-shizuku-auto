@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 20,
-  "versionName": "2.0.10",
+  "versionCode": 21,
+  "versionName": "2.0.11",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-28T15:15:07Z",
-  "releaseNotes": "Android 2.0.10｜原车提醒和哨兵报警\n\n• 打开「服务 → 通知」即可查看默认车辆的原车消息，按提醒或报警筛选。直接使用轻云签当前登录，无需同时登录领克 App。\n• 「原车消息推送」默认关闭。开启并允许系统通知后，手机会定期检查并提示新消息，自动去重。首次同步只加载历史，不补发通知。\n• 前台服务正常运行时约每 30 秒查询一次。系统省电、网络和服务端限流可能导致延迟。\n\n单机直连需配置 GRIC 车联服务。端云联动请先将服务端升级到 2.0.5 或更高版本，并解锁隐私库。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.10-arm64.apk",
-  "sha256": "dd0ece7dc77d300436e76e62821c4e9298e8155088b190fdb9e65742f0068c31",
-  "bytes": 20428442,
+  "publishedAtIso": "2026-12-28T15:53:18Z",
+  "releaseNotes": "Android 2.0.11｜爱车首页通知铃铛、历史通知与自动清理缓存\n\n• 点击「爱车」右上角的铃铛或进入「服务 → 通知」查看历史。有未读消息时铃铛显示红点。浏览过的消息会在本机标为已读，也可以点「全部已读」，不影响领克侧状态。\n• 每辆车在本机加密保留最近 1,000 条已同步消息，未开启系统推送也能查看。首次同步只能获取领克当前提供的记录。\n• 「设置 → 在线更新、合规声明与维护 → 自动清理缓存」默认开启。清理超过 24 小时的导入和下载临时文件，以及超过 7 天的诊断导出包和旧安装包，保留通知历史和登录信息。\n\n端云联动查看原车通知仍需服务端 2.0.5 或更高版本。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.11-arm64.apk",
+  "sha256": "4ce7d22438de04368feb569e17c3951383701e552b425acc81d318ffe24314e6",
+  "bytes": 20461206,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.10/lynkco-shizuku-auto-v2.0.10-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.11/lynkco-shizuku-auto-v2.0.11-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.10/lynkco-shizuku-auto-v2.0.10-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.11/lynkco-shizuku-auto-v2.0.11-arm64.apk"
     }
   ]
 }
