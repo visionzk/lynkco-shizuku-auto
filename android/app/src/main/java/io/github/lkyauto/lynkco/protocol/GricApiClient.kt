@@ -1167,6 +1167,8 @@ class GricApiClient(
         lynkcoAppsecret: String = "",
         vehicle: GricVehicleSummary? = null,
         config: BookingChargeConfig,
+        onWaiting: ((String) -> Unit)? = null,
+        canContinue: () -> Boolean = { true },
         beforeDispatch: (() -> Unit)? = null
     ): BookingChargeResult {
         val cleanedSecret = gricSecret.trim()
@@ -1180,6 +1182,7 @@ class GricApiClient(
             return BookingChargeResult(message = "预约充电需要不同的开始和结束时间，格式为 HH:mm")
         }
         val request = config.copy(startTime = start, endTime = end)
+        var writeStarted = false
         return try {
             val (chosen, devId, jwt) = resolveVehicleAndJwt(cleanedSecret, lynkcoAppsecret, vehicle)
                 ?: return BookingChargeResult(message = "未查询到绑定车辆")
@@ -1195,15 +1198,22 @@ class GricApiClient(
                 method = "POST", path = path, targetBaseUrl = vBase, body = body,
                 gricSecret = cleanedSecret, lynkcoAppsecret = lynkcoAppsecret,
                 deviceId = devId, vehicle = chosen, initialJwt = jwt, allow405NonJson = true,
-                beforeDispatch = beforeDispatch
+                beforeDispatch = {
+                    beforeDispatch?.invoke()
+                    writeStarted = true
+                }
             )
 
+            fun unsupported(resp: GricApiResponse) = canUseAlternatePlanApi(resp) &&
+                (resp.codeStr in setOf("404", "405") || resp.message.trim().lowercase() in setOf(
+                    "unsupported", "not supported", "unsupported endpoint", "不支持", "接口不支持", "不支持该接口"))
             // v2 represents recurring windows. A one-off request must not silently become daily.
             val current = if (request.repeat) read(EP_GRIC_CHARGE_BOOKING) else null
-            if (current != null && !current.isOk() && !canUseAlternatePlanApi(current)) {
-                return BookingChargeResult(message = "读取原车预约失败，未修改。" + formatRespError(current))
+            if (current != null && !current.isOk() && (request.observedGroup ||
+                    request.observedSingleDaily != null || !unsupported(current))) {
+                return BookingChargeResult(message = "读取原车预约失败，未下发。请刷新核对。" + formatRespError(current))
             }
-            val previous = ChargeBookings.parse(current?.dataElement)
+            val previous = ChargeBookings.parse(current?.takeIf { it.isOk() }?.dataElement)
             // Pick one write API from actual timers before sending anything. A v2
             // success envelope with all groups disabled doesn't mean v1 is disabled.
             suspend fun readDaily(type: Int): ChargeBookings? = readChargeResult {
@@ -1216,7 +1226,14 @@ class GricApiClient(
             val dailySource = ChargeBookings.dailyPlan(standard, timer)
             val dailyType = if (timer != null && dailySource === timer) ChargeBookings.TIMER_TYPE else 1
             val daily = dailySource?.preferDisabled(timerId = request.observedTimerId)
-            val useDaily = ChargeBookings.preferDaily(previous, daily, request.observedTimerId,
+            val singleDaily = request.observedSingleDaily.takeIf { request.repeat }
+            if (singleDaily != null && (request.observedGroup || request.observedTimerId != null ||
+                timer == null || dailySource !== timer || timer.singleDaily() != singleDaily ||
+                previous?.slots.orEmpty().any { it.enabled != false } ||
+                (current?.isOk() == true && previous == null && (current.dataElement as? JsonObject)?.isNotEmpty() == true))) {
+                return BookingChargeResult(message = "原车每日预约已变化或无法确认唯一时段，未下发。请刷新后再编辑")
+            }
+            val useDaily = singleDaily != null || ChargeBookings.preferDaily(previous, daily, request.observedTimerId,
                 request.groupId.takeIf { request.observedGroup })
             if (!useDaily && current?.isOk() == true && previous == null &&
                 (current.dataElement as? JsonObject)?.isNotEmpty() == true
@@ -1241,30 +1258,43 @@ class GricApiClient(
                 return BookingChargeResult(message = "原车开始方式已变化，未关闭预约。请刷新核对")
             }
             val requested = if (request.enabled) "开启预约 $start–$end" else "关闭预约"
-            var version = "v2"
-            var response = if (!useDaily && current?.isOk() == true) {
-                send(EP_GRIC_CHARGE_SET_BOOKING_V2, bookings.v2Payload(request))
-            } else null
-            if (response == null || (!response.isOk() && canUseAlternatePlanApi(response))) {
-                if ((stopPlug && !useDaily) || (request.repeat && request.observedGroup)) {
-                    return BookingChargeResult(message = "多时段分组 $group · 原车未接受$requested，请在领克 App 核对")
-                }
-                version = "v1"
-                response = send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request, daily?.primary))
-            }
+            val useV2 = request.repeat && !useDaily && current?.isOk() == true
+            var version = if (useV2) "v2" else "v1"
+            val response = if (useV2) {
+                val first = send(EP_GRIC_CHARGE_SET_BOOKING_V2, bookings.v2Payload(request))
+                // Only a new plan and an explicit, unacknowledged rejection
+                // of the endpoint permit switching write APIs.
+                if (request.enabled && bookings.slots.isEmpty() && !request.observedGroup &&
+                    daily?.primary == null && unsupported(first)) {
+                    version = "v1"
+                    send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request))
+                } else first
+            } else send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request, daily?.primary))
             val expectedTimer = daily?.primary?.timerId.takeIf { version == "v1" && request.repeat }
             val source = when {
                 version == "v2" -> "多时段分组 $group"
+                singleDaily != null -> "每日预约（单时段）"
                 expectedTimer != null -> "每日定时器 $expectedTimer"
                 request.repeat -> "每日"
                 else -> "单次"
             }
             if (!response.isOk()) {
+                if (RemoteControlEngine.isBusyResponse(response)) {
+                    return BookingChargeResult(protocolVersion = version, commandStatus = "busy",
+                        message = "$source · 领克提示已有指令在执行，本次$requested 尚未确认。请稍后刷新，暂勿重复操作")
+                }
                 val reason = formatRespError(response).ifEmpty { "原车未接受设置" }
-                return BookingChargeResult(protocolVersion = version, message = "$source · $requested 失败，$reason")
+                return if (canUseAlternatePlanApi(response)) {
+                    BookingChargeResult(protocolVersion = version, commandStatus = "failed",
+                        message = "$source · $requested 失败，$reason")
+                } else BookingChargeResult(protocolVersion = version, commandStatus = "unconfirmed",
+                    message = "$source · $requested 尚未确认，请稍后刷新核对。$reason")
             }
             val sid = RemoteControlEngine.dispatchReference(response)
             fun readSlot(plan: ChargeBookings?): ChargeSlot? = when {
+                singleDaily != null -> plan?.slots?.singleOrNull()?.takeIf {
+                    (it.missingTimerId && plan.singleDaily() != null) || it.timerId == DEFAULT_DAILY_TIMER_ID
+                }
                 version != "v2" -> plan?.forTimer(expectedTimer)
                 existing?.id != null -> plan?.slots?.singleOrNull { it.id == group }
                 else -> plan?.forGroup(group)
@@ -1281,20 +1311,33 @@ class GricApiClient(
                 else -> EP_GRIC_CHARGE_PLAN_NEW
             }
             var last: ChargeBookings? = null
-            var poll = sid.isNotBlank()
             var result = RemoteControlEngine.normalizeCommandStatus(response)
+            fun pending() = result.status == "processing" &&
+                RemoteControlEngine.classifyStatusToken(result.rawStatus) == "processing"
+            fun waitingMessage() = "$source · 已请求$requested，" +
+                if (pending()) "指令仍在执行，正在等待原车回执" else "正在等待原车更新预约时段"
             // Never replay an acknowledged write. Only poll its status and read the same vehicle.
-            for ((attempt, wait) in listOf(0L, 900L, 1_800L, 3_000L, 4_000L).withIndex()) {
-                if (attempt >= 3 && last == null && !poll) break
+            val waits = listOf(0L, 900L, 1_800L, 3_000L, 4_000L, 6_000L, 11_000L, 18_000L)
+            for ((attempt, wait) in waits.withIndex()) {
+                if (attempt >= 3 && last == null && sid.isBlank() && !pending()) break
+                if (attempt == 5) onWaiting?.invoke(waitingMessage())
                 if (wait > 0) sleepFn(wait)
-                if (poll && result.status in setOf("processing", "unknown")) {
+                if (!canContinue()) return accepted.copy(ok = false, commandStatus = "interrupted",
+                    message = "账号、车辆或车控权限已变化，已停止核对。原指令可能仍在执行，请勿重复下发")
+                if (sid.isNotBlank() && result.status in setOf("processing", "unknown")) {
                     val polled = readChargeResult {
                         queryRemoteControlProcessResult(chosen, sid, cleanedSecret, lynkcoAppsecret)
                     }
-                    if (polled?.isOk() == true) result = RemoteControlEngine.normalizeCommandStatus(polled)
-                    else poll = false
+                    if (polled?.isOk() == true) {
+                        val next = RemoteControlEngine.normalizeCommandStatus(polled)
+                        // An empty poll is not evidence that processing ended.
+                        if (!pending() || next.status !in setOf("unknown", "processing") ||
+                            RemoteControlEngine.classifyStatusToken(next.rawStatus) == "processing") result = next
+                    }
                 }
-                if (result.status == "failed" || result.status == "timeout" || response.dataElement == JsonPrimitive(false)) {
+                if (result.status == "timeout") return accepted.copy(ok = false, commandStatus = "timeout",
+                    message = "$source · $requested 回执超时，请稍后刷新核对，暂勿重复操作")
+                if (result.status == "failed" || response.dataElement == JsonPrimitive(false)) {
                     val reason = SecretMasker.redact(result.message.ifBlank { "原车未执行预约充电指令" }).take(120)
                     return accepted.copy(ok = false, commandStatus = "failed", message = "$source · $requested 失败，$reason")
                 }
@@ -1320,6 +1363,8 @@ class GricApiClient(
                     return accepted.copy(commandStatus = "verified", message = "$source · 原车已回读确认，预约充电$state")
                 }
             }
+            if (pending()) return accepted.copy(commandStatus = "processing",
+                message = "$source · 已请求$requested，最近回执仍在执行。请稍后刷新核对，暂勿重复操作")
             val actual = readSlot(last)
             if (last == null) accepted else {
                 val observed = when {
@@ -1337,7 +1382,9 @@ class GricApiClient(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exc: Exception) {
-            BookingChargeResult(message = SecretMasker.redact(exc.message ?: exc.toString()).take(180))
+            if (writeStarted) BookingChargeResult(commandStatus = "unconfirmed",
+                message = "预约指令可能已发出，暂未收到确认。请稍后刷新核对，暂勿重复操作")
+            else BookingChargeResult(message = SecretMasker.redact(exc.message ?: exc.toString()).take(180))
         }
     }
 
@@ -1351,7 +1398,8 @@ class GricApiClient(
         }
 
     private fun canUseAlternatePlanApi(resp: GricApiResponse): Boolean {
-        if (resp.isOk() || RemoteControlEngine.dispatchReference(resp).isNotEmpty()) return false
+        if (resp.isOk() || RemoteControlEngine.dispatchReference(resp).isNotEmpty() ||
+            RemoteControlEngine.isBusyRejection(resp)) return false
         return resp.codeStr == "405" || RemoteControlEngine.isSyncDispatchRejection(resp)
     }
 

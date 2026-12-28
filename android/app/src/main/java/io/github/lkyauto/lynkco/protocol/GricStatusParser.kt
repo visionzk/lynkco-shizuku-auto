@@ -1002,6 +1002,7 @@ object GricStatusParser {
         val timer = ChargeBookings.parsePlan(timerPlanData)
         val dailySource = ChargeBookings.dailyPlan(standard, timer)
         val daily = dailySource?.preferDisabled(timerId = timerId)
+        val singleDaily = if (dailySource === timer) timer?.singleDaily() else null
         val once = ChargeBookings.parsePlan(oncePlanData, repeat = false)
         val recurring = if (ChargeBookings.preferDaily(v2, daily, timerId, groupId))
             listOf("每日" to daily, "多时段" to v2) else listOf("多时段" to v2, "每日" to daily)
@@ -1061,6 +1062,7 @@ object GricStatusParser {
             },
             bookingGroupId = slot?.id.takeIf { booking === v2 },
             bookingTimerId = slot?.timerId.takeIf { booking === daily && showWindow },
+            singleDailyBooking = singleDaily.takeIf { booking === daily && showWindow },
             bookingPriorityToSoc = booking?.priority,
             bookingRepeat = booking?.repeat,
             bookingSource = selected?.first.orEmpty().takeIf { showWindow }.orEmpty(),
@@ -1068,7 +1070,7 @@ object GricStatusParser {
             scheduledStart = if (showWindow) slot?.start.orEmpty() else chg.scheduledStart,
             scheduledEnd = if (showWindow) slot?.end.orEmpty() else chg.scheduledEnd,
             inactiveBookingOptions = if (showWindow && slot?.enabled == false && (booking === v2 || booking === daily))
-                ChargeBookings.inactiveOptions(v2, daily) else emptyList(),
+                ChargeBookings.inactiveOptions(v2, daily, singleDaily) else emptyList(),
             chargeReadbackSummary = summary
         )
         return status.copy(charging = chg)

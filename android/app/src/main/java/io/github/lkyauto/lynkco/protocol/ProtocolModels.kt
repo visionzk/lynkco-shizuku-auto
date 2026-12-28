@@ -313,6 +313,7 @@ data class VehicleChargingStatus(
     val bookingEnabled: Boolean? = null,
     val bookingGroupId: Int? = null,
     val bookingTimerId: String? = null,
+    val singleDailyBooking: SingleDailyBooking? = null,
     val bookingPriorityToSoc: Boolean? = null,
     val bookingRepeat: Boolean? = null,
     val bookingSource: String = "",
@@ -339,6 +340,14 @@ data class ValleyChargeResult(
 )
 
 @Serializable
+data class SingleDailyBooking(
+    val start: String,
+    val end: String,
+    val enabled: Boolean,
+    val model: String?
+)
+
+@Serializable
 data class BookingChargeConfig(
     val enabled: Boolean = true,
     val startTime: String = "22:00",
@@ -348,7 +357,8 @@ data class BookingChargeConfig(
     val groupId: Int = 1,
     // Read-only identity of the plan presented in the editor. Never sent to the cloud API.
     val observedTimerId: String? = null,
-    val observedGroup: Boolean = false
+    val observedGroup: Boolean = false,
+    val observedSingleDaily: SingleDailyBooking? = null
 )
 
 @Serializable

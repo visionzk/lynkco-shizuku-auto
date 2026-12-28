@@ -41,6 +41,8 @@ internal data class ChargeSlot(
     private fun field(key: String) = raw.text(key) ?: parent?.text(key)
     val id = raw.text("id")?.toIntOrNull()?.takeIf { it >= 0 }
     val timerId = field("timerId")?.takeIf { it.length in 1..6 && it.all(Char::isDigit) }
+    val missingTimerId = field("timerId").isNullOrBlank() &&
+        listOfNotNull(raw["timerId"], parent?.get("timerId")).all { it is JsonPrimitive && it.contentOrNull.isNullOrBlank() }
     val onPlug = plugFields.any { field(it).chargeSwitch() == true } ||
         listOf("startTime", "scheduledTime", "chargeMode", "model").any {
             field(it).equals(PLUG_START, ignoreCase = true)
@@ -108,13 +110,24 @@ internal data class ChargeBookings(
     val slots: List<ChargeSlot>,
     val priority: Boolean?,
     val repeat: Boolean = true,
-    private val preferred: ChargeSlot? = null
+    private val preferred: ChargeSlot? = null,
+    private val sourceCount: Int = slots.size
 ) {
     val primary = slots.firstOrNull { it.enabled == true && it.hasWindow }
         ?: slots.firstOrNull { it.enabled == true } ?: preferred
         ?: slots.firstOrNull { it.hasWindow } ?: slots.firstOrNull()
     val active get() = primary?.enabled == true
     val activeWindow get() = active && primary?.hasWindow == true
+
+    // A type-6 single-window plan may have no timerId. Its own clock and
+    // mode identify the original selection, not either of the v2 group IDs.
+    fun singleDaily(): SingleDailyBooking? {
+        if (sourceCount != 1) return null
+        val slot = slots.singleOrNull() ?: return null
+        if (!slot.missingTimerId || !slot.hasWindow || slot.onPlug) return null
+        return SingleDailyBooking(slot.start ?: return null, slot.end ?: return null,
+            slot.enabled ?: return null, slot.model)
+    }
 
     // A previous ID can break a tie between disabled slots. Never reuse cached
     // times, override a live reservation or change the order of the write payload.
@@ -192,7 +205,7 @@ internal data class ChargeBookings(
             return v2?.primary == null || (!v2.primary.hasWindow && slot.hasWindow && slot.timerId != null)
         }
 
-        fun inactiveOptions(v2: ChargeBookings?, daily: ChargeBookings?): List<BookingChargeConfig> {
+        fun inactiveOptions(v2: ChargeBookings?, daily: ChargeBookings?, singleDaily: SingleDailyBooking?): List<BookingChargeConfig> {
             val groups = v2?.slots.orEmpty()
             val timers = daily?.slots.orEmpty()
             if (groups.any { it.enabled != false } || timers.any { it.enabled != false }) return emptyList()
@@ -201,6 +214,10 @@ internal data class ChargeBookings(
             val validGroups = groups.mapNotNull { it.id }.distinct().size == groups.size
             val uniqueTimers = timers.groupBy { it.timerId }.values.mapNotNull { it.singleOrNull() }
             val options = buildList {
+                if (singleDaily != null) {
+                    add(BookingChargeConfig(enabled = false, startTime = singleDaily.start,
+                        endTime = singleDaily.end, observedSingleDaily = singleDaily))
+                }
                 if (validGroups) for (slot in groups) {
                     val id = slot.id ?: continue
                     add(BookingChargeConfig(enabled = false, groupId = id, observedGroup = true,
@@ -267,7 +284,8 @@ internal data class ChargeBookings(
             // A target-SOC response or generic success envelope alone is not a reservation.
             val timers = slots.filter { it.start != null || it.end != null || it.onPlug ||
                 (repeat && it.timerId != null && it.enabled == false) }
-            return if (timers.isEmpty()) null else ChargeBookings(timers, null, repeat)
+            return if (timers.isEmpty()) null else ChargeBookings(timers, null, repeat,
+                sourceCount = rows?.size ?: slots.size)
         }
     }
 }
@@ -276,6 +294,8 @@ internal fun VehicleSnapshot.bookingForVehicle(vin: String): VehicleChargingStat
     val previous = gricVehicleDetail ?: gricVehicles.firstOrNull { it.defaultCarFlag } ?: gricVehicles.firstOrNull()
     return gricVehicleStatus?.charging?.takeIf { vin.isNotBlank() && previous?.vin == vin }
 }
+
+internal const val DEFAULT_DAILY_TIMER_ID = "2"
 
 internal fun bookingV1Payload(config: BookingChargeConfig, existing: ChargeSlot? = null): String = buildJsonObject {
     put("bizType", ChargeBookings.TIMER_TYPE.toString())
@@ -286,5 +306,5 @@ internal fun bookingV1Payload(config: BookingChargeConfig, existing: ChargeSlot?
     put("model", existing?.takeUnless { it.onPlug && config.enabled }?.model ?: "1")
     (existing ?: ChargeSlot(JsonObject(emptyMap()))).writeTimes(this, config,
         if (config.repeat) "startTime" else "scheduledTime")
-    put("timerId", if (config.repeat) existing?.timerId ?: "2" else "")
+    put("timerId", if (config.repeat) existing?.timerId ?: DEFAULT_DAILY_TIMER_ID else "")
 }.toString()

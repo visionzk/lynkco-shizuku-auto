@@ -1237,10 +1237,15 @@ class RemoteControlEngine(
                 .ifBlank { extractSessionId(resp.json) }
                 .ifBlank { extractSessionId(resp.dataElement) }
 
-        internal fun isBusyRejection(resp: GricApiResponse): Boolean {
-            if (resp.isOk() || dispatchReference(resp).isNotEmpty()) return false
+        internal fun isBusyRejection(resp: GricApiResponse): Boolean =
+            isBusyResponse(resp) && dispatchReference(resp).isEmpty()
+
+        internal fun isBusyResponse(resp: GricApiResponse): Boolean {
+            if (resp.isOk()) return false
             return resp.codeStr.equals("1000B081", ignoreCase = true) ||
                 resp.message.contains("已有指令在执行") ||
+                resp.message.contains("已经有指令在执行") ||
+                resp.message.contains("指令正在执行") ||
                 resp.message.contains("command in progress", ignoreCase = true)
         }
 

@@ -18,7 +18,7 @@
 
 | 运行平台与方案 | 适用人群 | 是否踢官方 App | 前置依赖 | 定时与后台方式 | 核心亮点 |
 | --- | --- | --- | --- | --- | --- |
-| **Android · 端云扫码联动**（`v2.0.8`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.4` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
+| **Android · 端云扫码联动**（`v2.0.9`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.4` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
 | **Android · Shizuku 控屏**（单机主力控车机推荐） | 日常用安卓主力机控车 / 蓝牙钥匙，不想自建服务器 | **绝不互踢** | [Shizuku](https://shizuku.rikka.app/)（免 Root）+ 微信（或仅签到） | 精确闹钟 + 常驻通知栏保活 + 安全解锁 | 5 步实时探测向导、复用本机官方 App、离线 OCR / 4 点标定、纯服务单页动态隐藏、应用内在线 OTA |
 | **Android · 直连协议**（单机备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 签到与分享进度分别核对、一键提密钥 + 内置滑块登录、独立 GRIC 车联/远控、SMTP 邮箱推送 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
@@ -37,19 +37,19 @@
 
 ## 立即下载与校验清单
 
-### Android 正式版（`v2.0.8`）
+### Android 正式版（`v2.0.9`）
 
-[腾讯 CNB 下载 APK](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.8/lynkco-shizuku-auto-v2.0.8-arm64.apk) · [GitHub 下载 APK](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.8/lynkco-shizuku-auto-v2.0.8-arm64.apk) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.8)
+[腾讯 CNB 下载 APK](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk) · [GitHub 下载 APK](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.9)
 
 | 校验项 | 正式版 |
 | --- | --- |
 | 应用与包名 | 轻云签 · `io.github.lkyauto.lynkco` |
-| 版本与系统要求 | `2.0.8`（`versionCode = 18`）· Android 10（API 29）及以上 · `arm64-v8a` |
+| 版本与系统要求 | `2.0.9`（`versionCode = 19`）· Android 10（API 29）及以上 · `arm64-v8a` |
 | APK 文件校验 | [在线更新清单](android/update-manifest.json) 中的 `apkFile`、`bytes` 和 `sha256` 对应同一份正式签名包。请先核对版本和文件名。 |
 | 签名证书 SHA-256 | `9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1` |
 
 > [!IMPORTANT]
-> 已安装 2.0.7 或更早正式签名版的用户，可通过应用内「检查在线更新」升级，也可以下载同签名 APK 覆盖安装。
+> 已安装 2.0.8 或更早正式签名版的用户，可通过应用内「检查在线更新」升级，也可以下载同签名 APK 覆盖安装。
 >
 > 若仍在使用早期 **`v1.0.0–v1.0.4`（Debug 签名，约 `77 MB`）**，首次切换至正式签名版请先卸载旧版（启用**隐私空间 / 工作资料 / 应用双开**的机型请「为所有用户卸载」或执行 `adb uninstall io.github.lkyauto.lynkco`，ADB 安装建议加 `--user 0`）。
 
@@ -443,6 +443,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 
 ## 版本更新日志
 
+- [Android 2.0.9](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.9) 修复单机直连时无法重新开启单时段每日预约的问题。在「车控 → 充电管理」中可选择「每日预约（单时段）」。指令执行中会继续查询回执，避免重复提交。
 - [Android 2.0.8](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.8) 修复单机直连关闭预约充电后可能选错定时器或分组的问题。支持按时段选择要重新开启的预约，并显示请求方向与原车回读结果。
 - [Android 2.0.7](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.7) 修复直连模式下首次自动分享被跳过和部分分享码误判的问题，自动复查任务和积分，避免重复上报。
 - [服务器 2.0.4](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.4) 自动复查分享进度和积分余额，避免上报后因查询超时而重复提交。

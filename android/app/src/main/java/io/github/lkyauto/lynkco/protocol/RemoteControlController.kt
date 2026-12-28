@@ -74,12 +74,15 @@ class RemoteControlController(
     private val onDepartureScheduleChanged: (DeparturePlanConfig) -> Unit = {},
     private val clock: Clock = Clock.system(LynkCoClock.CHINA_ZONE),
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
-    private val localDateZone: ZoneId = ZoneId.systemDefault()
+    private val localDateZone: ZoneId = ZoneId.systemDefault(),
+    private val bookingNowMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     private val _uiState = MutableStateFlow(RemoteControlUiState())
     val uiState: StateFlow<RemoteControlUiState> = _uiState.asStateFlow()
 
     private val execMutex = Mutex()
+    // Guarded by execMutex. Switching vehicles must not erase a pending receipt.
+    private val unresolvedBookings = mutableMapOf<String, Long>()
     private val planMutex = Mutex()
     private val pollMutex = Mutex()
     private var countdownJob: Job? = null
@@ -1046,7 +1049,24 @@ class RemoteControlController(
         )
     }
 
-    suspend fun setBookingCharge(bookingConfig: BookingChargeConfig): BookingChargeResult = execMutex.withLock {
+    suspend fun setBookingCharge(
+        bookingConfig: BookingChargeConfig,
+        onWaiting: (String) -> Unit = {}
+    ): BookingChargeResult {
+        // A second press must not become a queued command once the first finishes.
+        if (!execMutex.tryLock()) return BookingChargeResult(commandStatus = "busy",
+            message = "正在执行或核对上一条车控指令，本次预约未下发")
+        try {
+            return submitBooking(bookingConfig, onWaiting)
+        } finally {
+            execMutex.unlock()
+        }
+    }
+
+    private suspend fun submitBooking(
+        bookingConfig: BookingChargeConfig,
+        onWaiting: (String) -> Unit
+    ): BookingChargeResult {
         val config = configStore.load()
         if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
             return BookingChargeResult(ok = false, message = "当前处于云端联动模式，请经云端代理设置预约充电")
@@ -1065,22 +1085,41 @@ class RemoteControlController(
             return BookingChargeResult(message = "领克登录态已失效，请先重新登录")
         }
         val selectedVehicle = currentCachedVehicle(vehicleCacheStore.load())
+        val vehicleKey = selectedVehicle?.vin?.takeIf { it.isNotBlank() }
+            ?: return BookingChargeResult(message = "未读到当前车辆，本次预约未下发。请先刷新车况")
+        val now = bookingNowMs()
+        unresolvedBookings.entries.removeAll { now - it.value >= BOOKING_COOLDOWN_MS }
+        unresolvedBookings[vehicleKey]?.let { at ->
+            val seconds = (BOOKING_COOLDOWN_MS - (now - at) + 999) / 1000
+            return BookingChargeResult(commandStatus = "busy",
+                message = "上一条指令尚未确认，本次未下发。请先刷新核对，$seconds 秒内请勿重复操作")
+        }
+        fun current() = stillAllowed(config, selectedVehicle) && stateStore.load().deviceId == state.deviceId
         val res = gricApiClient.setBookingCharge(
             gricSecret = config.gricSecret,
             lynkcoAppsecret = config.lynkcoAppsecret,
             vehicle = selectedVehicle,
             config = bookingConfig,
+            canContinue = ::current,
+            onWaiting = onWaiting,
             beforeDispatch = {
-                check(stillAllowed(config, selectedVehicle) && stateStore.load().deviceId == state.deviceId) {
+                check(current()) {
                     "车控权限、账号或车辆已变化，预约未下发"
                 }
+                unresolvedBookings[vehicleKey] = bookingNowMs()
             }
         )
-        lastNormalControlAtMs = clock.instant().toEpochMilli()
+        if (vehicleKey in unresolvedBookings) lastNormalControlAtMs = clock.millis()
+        when (res.commandStatus) {
+            "verified", "failed" -> unresolvedBookings.remove(vehicleKey)
+            "busy", "processing", "submitted", "unconfirmed", "interrupted", "timeout" ->
+                unresolvedBookings[vehicleKey] = bookingNowMs()
+        }
         return res
     }
 
     companion object {
+        private const val BOOKING_COOLDOWN_MS = 30_000L
         private val HEALTH_ACTIONS = setOf("health_charge_start", "health_charge_stop")
         private const val LATE_HEALTH_MESSAGE = "尚未收到最终回执，可稍后查询。请先核对原车开关"
         private const val DEPARTURE_BUSY_RETRIES = 4

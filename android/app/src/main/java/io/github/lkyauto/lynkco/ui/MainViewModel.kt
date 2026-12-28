@@ -1717,9 +1717,12 @@ class MainViewModel(
                         is BackendResult.CachedOffline -> receipt("当前离线，未修改预约充电")
                     }
                 } else {
-                    val result = container.remoteControlController.setBookingCharge(bookingConfig)
+                    val result = container.remoteControlController.setBookingCharge(bookingConfig) { pending ->
+                        _state.update { it.copy(bookingChargeMessage = pending, bookingNeedsReview = true) }
+                    }
                     receipt(result.message.ifBlank { "预约充电未确认，请刷新核对" },
-                        needsReview = result.commandStatus in setOf("submitted", "processing", "unconfirmed"))
+                        needsReview = result.commandStatus in setOf("submitted", "processing", "unconfirmed",
+                            "busy", "timeout", "interrupted"))
                     if (result.ok || result.commandStatus == "unconfirmed") {
                         val mode = when {
                             result.protocolVersion != "v1" -> ChargeReadMode.DEFAULT

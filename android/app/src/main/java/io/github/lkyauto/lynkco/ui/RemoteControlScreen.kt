@@ -1294,8 +1294,17 @@ private fun MistChargeManagementSection(
     val savedEnabled = charging?.bookingEnabled == true || charging?.isScheduledCharging == true ||
         charging?.chargePhaseCode == "scheduled" ||
         (charging?.bookingEnabled == null && !charging?.scheduledStart.isNullOrBlank())
-    fun BookingChargeConfig.targetKey() = observedTimerId?.let { "timer/$it" } ?: if (observedGroup) "group/$groupId" else "new"
-    fun BookingChargeConfig.targetLabel() = if (observedTimerId != null) "每日定时器 $observedTimerId" else "多时段分组 $groupId"
+    fun BookingChargeConfig.targetKey() = when {
+        observedSingleDaily != null -> "daily/${observedSingleDaily.start}/${observedSingleDaily.end}/${observedSingleDaily.model}"
+        observedTimerId != null -> "timer/$observedTimerId"
+        observedGroup -> "group/$groupId"
+        else -> "new"
+    }
+    fun BookingChargeConfig.targetLabel() = when {
+        observedSingleDaily != null -> "每日预约（单时段）"
+        observedTimerId != null -> "每日定时器 $observedTimerId"
+        else -> "多时段分组 $groupId"
+    }
     val options = charging?.inactiveBookingOptions.orEmpty()
     val original = BookingChargeConfig(
         enabled = savedEnabled,
@@ -1304,6 +1313,7 @@ private fun MistChargeManagementSection(
         groupId = charging?.bookingGroupId ?: 1,
         observedGroup = charging?.bookingGroupId != null,
         observedTimerId = charging?.bookingTimerId,
+        observedSingleDaily = charging?.singleDailyBooking,
         priorityToSoc = charging?.bookingPriorityToSoc == true
     )
     val originalKey = "$vehicleKey/${charging?.bookingSource}/${original.targetKey()}"
@@ -1353,7 +1363,8 @@ private fun MistChargeManagementSection(
     LaunchedEffect(draftChanged, bookingSaving) {
         if (!bookingSaving && !draftChanged) resetDraft()
     }
-    val readback = chargeReservationLabel(charging)
+    val readback = if (bookingSaving || bookingNeedsReview) "上次回读 · " + chargeReservationLabel(charging)
+        else chargeReservationLabel(charging)
     val socDirty = targetSoc != appliedSoc
     val phase = charging?.phase ?: ChargePhase.UNKNOWN
     val isCharging = phase.isCharging
@@ -1568,7 +1579,9 @@ private fun MistChargeManagementSection(
 
             Text(readback, color = colors.ink, fontSize = 12.sp, lineHeight = 18.sp)
             if (options.isNotEmpty() && bookingRepeat) {
-                Text("点选要开启的预约，核对时段后保存", fontSize = 11.sp, color = colors.muted)
+                Text(if (options.any { it.observedSingleDaily != null })
+                    "领克 App 只有一组时段时，请选「每日预约（单时段）」，核对时间后保存。"
+                    else "点选要开启的预约，核对时段后保存", fontSize = 11.sp, color = colors.muted)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (option in options) {
                         val clock = if (option.startTime.isNotEmpty() && option.endTime.isNotEmpty())
@@ -1588,7 +1601,7 @@ private fun MistChargeManagementSection(
             }
             val target = when {
                 !submitRepeat -> "单次预约"
-                plan.observedTimerId != null || plan.observedGroup -> plan.targetLabel()
+                plan.observedSingleDaily != null || plan.observedTimerId != null || plan.observedGroup -> plan.targetLabel()
                 else -> null
             }
             if (!needsTarget && target != null && (bookingEnabled || savedEnabled)) {
@@ -1693,7 +1706,8 @@ private fun MistChargeManagementSection(
                     enabled = bookingEnabled && !busy,
                     onClick = { editedRepeat = !bookingRepeat }
                 )
-                if (!needsTarget && plan.observedTimerId == null && (plan.observedGroup || charging?.bookingSource != "每日") && bookingRepeat) {
+                if (!needsTarget && plan.observedSingleDaily == null && plan.observedTimerId == null &&
+                    (plan.observedGroup || charging?.bookingSource != "每日") && bookingRepeat) {
                     HairlineTogglePill(
                         text = if (bookingPrioritySoc) "优先目标电量: 开" else "优先目标电量: 关",
                         active = bookingPrioritySoc,
@@ -1723,6 +1737,9 @@ private fun MistChargeManagementSection(
                                 startTime = if (bookingEnabled) start ?: savedStart else savedStart,
                                 endTime = if (bookingEnabled) end ?: savedEnd else savedEnd,
                                 priorityToSoc = bookingPrioritySoc,
+                                observedGroup = submitRepeat && plan.observedGroup,
+                                observedTimerId = plan.observedTimerId.takeIf { submitRepeat },
+                                observedSingleDaily = plan.observedSingleDaily.takeIf { submitRepeat },
                                 repeat = submitRepeat
                             )
                         )
