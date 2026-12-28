@@ -84,6 +84,7 @@ data class RunRecord(
         shareStatus == "shared" -> "分享完成"
         shareStatus == "reported" -> "分享已上报，进度待核对"
         shareStatus == "unconfirmed" -> "分享待核对"
+        shareStatus == "response_invalid" -> "未能获取分享码，未上报"
         shareStatus == "not_shared" -> "今日分享未完成"
         shareStatus == "skipped" -> "分享已跳过"
         shareStatus == "failed" -> "分享未完成"

@@ -82,16 +82,21 @@ data class ApiJsonResponse(
         (codeStr == "200" || codeStr.equals("success", true) || (codeStr.isBlank() && successFlag))
 
     fun isBaselineHealthy(): Boolean {
-        if (httpStatus !in 200..299) return false
+        if (httpStatus !in 200..299 || hasGatewayHeaderError()) return false
         if (looksLikeAuthFailure()) return false
         if (dataElement == null) return false
-        if (codeStr.isNotEmpty() && codeStr != "200" && !codeStr.equals("success", ignoreCase = true)) {
+        if (codeStr.isNotEmpty() && !hasSuccessCode()) {
             return false
         }
         if (json.containsKey("success") && !successFlag) {
             return false
         }
         return true
+    }
+
+    // Some task responses use numeric zero, others return the same value as a string.
+    internal fun hasSuccessCode(): Boolean = codeStr.trim().let {
+        it == "200" || it == "0" || it.equals("success", ignoreCase = true)
     }
 
     fun looksLikeAuthFailure(): Boolean {
@@ -1030,12 +1035,14 @@ class LynkCoApiClient(
         } || challenge((data as? JsonPrimitive)?.contentOrNull)
     }
 
-    private fun ApiJsonResponse.isShareAccepted(): Boolean = isSubmissionAccepted() ||
-        (httpStatus in 200..299 && isAlreadySharedMessage(message))
+    private fun ApiJsonResponse.isShareAccepted(): Boolean =
+        httpStatus in 200..299 && !hasGatewayHeaderError() &&
+            (!json.containsKey("success") || successFlag) &&
+            (hasSuccessCode() || (codeStr.isBlank() && successFlag) || isAlreadySharedMessage(message))
 
     private fun ApiJsonResponse.shareCodeOrNull(): String? {
-        if (httpStatus !in 200..299 || (json.containsKey("success") && !successFlag)) return null
-        if (codeStr.isNotBlank() && codeStr != "200" && !codeStr.equals("success", true)) return null
+        if (httpStatus !in 200..299 || hasGatewayHeaderError() || (json.containsKey("success") && !successFlag)) return null
+        if (codeStr.isNotBlank() && !hasSuccessCode()) return null
         val data = dataElement
         val value = if (data is JsonObject) data["shareCode"] else data
         return (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()
@@ -1045,7 +1052,8 @@ class LynkCoApiClient(
     suspend fun doShare(
         articleId: String = "",
         accountId: String = "",
-        contentId: String = ""
+        contentId: String = "",
+        beforeReport: () -> Unit = {}
     ): ShareTaskResult {
         var targetId = articleId.trim()
         var title = ""
@@ -1083,6 +1091,7 @@ class LynkCoApiClient(
             "领克未返回有效分享码" + codeResp.message.ifBlank { codeResp.codeStr }
                 .takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
         )
+        beforeReport()
         val reportResp = try {
             shareReporting(shareCode, targetId)
         } catch (cancelled: CancellationException) {
@@ -1101,6 +1110,10 @@ class LynkCoApiClient(
                 ok = true, via = "simple", articleId = targetId, articleTitle = title,
                 detailMessage = if (title.isNotBlank()) "协议上报成功（《$title》）" else "协议上报成功"
             )
+        }
+        if (reportResp.hasGatewayHeaderError() ||
+            (reportResp.codeStr.isBlank() && !reportResp.json.containsKey("success"))) {
+            return failed("分享回执未明确结果，请核对今日分享进度").copy(reportUnconfirmed = true)
         }
         if (contentId.isBlank()) {
             return failed(reportResp.message.ifBlank { "分享上报返回 code=${reportResp.codeStr}" })

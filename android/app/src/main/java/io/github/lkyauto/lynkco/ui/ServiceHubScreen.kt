@@ -353,6 +353,9 @@ fun ServiceHubScreen(
                 val shareText = when {
                     directCheck?.dailyShareCompleted == true -> "今日分享已完成"
                     showShareCheck -> "分享待验证"
+                    day?.shareStatus == "response_invalid" -> "未能获取分享码，未上报"
+                    day?.shareStatus == "unconfirmed" -> "分享回执不明，待核对"
+                    day?.shareStatus == "reported" && directCheck?.dailyShareCompleted == false -> "已上报，任务未完成"
                     directCheck?.dailyShareCompleted == false || day?.shareStatus == "not_shared" -> "今日分享未完成"
                     day?.shareStatus == "reported" -> "分享已上报，进度待核对"
                     day?.shareStatus == "shared" -> "今日分享已完成"
@@ -422,10 +425,12 @@ fun ServiceHubScreen(
                     modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (lastDaily?.isShareOnly == true && directCheck == null) {
+                    if (lastDaily != null && directCheck == null &&
+                        (lastDaily.isShareOnly || lastDaily.shareStatus in setOf("not_shared", "response_invalid", "failed"))) {
                         val detail = lastDaily.shareDetail.ifBlank { lastDaily.error }
+                        val action = if (lastDaily.isShareOnly) "分享测试" else "分享记录"
                         Text(
-                            "分享测试 · ${lastDaily.startedAtIso.substringAfter('T').take(5)}  $detail",
+                            "$action · ${lastDaily.startedAtIso.substringAfter('T').take(5)}  $detail",
                             color = colors.text, fontSize = 12.sp, lineHeight = 18.sp
                         )
                     }
@@ -662,6 +667,13 @@ internal fun ShareTestButton(uiState: UiState, viewModel: MainViewModel, modifie
     val showShareCheck = day?.shareVerificationPending == true && !complete
     val busy = uiState.isRunning || uiState.protocolBusy || uiState.couponBusy || uiState.cloudBusy
     val hasLogin = uiState.protocolHasCredentials && !uiState.protocolState.loggedOut && !uiState.protocolState.authInvalid
+    if (!complete && day?.shareReportPending == true) {
+        WhisperPillButton(
+            text = "仅核对分享", enabled = !busy && hasLogin, modifier = modifier,
+            onClick = { viewModel.verifyTodayTasks() }
+        )
+        return
+    }
     var shareDay by remember(today, uiState.protocolState.updatedAtIso) { mutableStateOf<String?>(null) }
     shareDay?.let { confirmedDate ->
         AlertDialog(
@@ -671,7 +683,7 @@ internal fun ShareTestButton(uiState: UiState, viewModel: MainViewModel, modifie
                 Text(buildString {
                     append("先核对「分享热爱」。未完成时会尝试一次真实的分享请求，不提交签到，不改变自动定时设置。")
                     if (showShareCheck) append("\n\n上次领克要求验证。请先在领克 App 处理验证。再次要求验证时立即停止。")
-                    append("\n\n已完成或上次上报结果仍不明确时只核对。积分还需要当天实际浏览。")
+                    append("\n\n已完成或已有待核对的上报时只查进度。积分还需要当天实际浏览。")
                 })
             },
             confirmButton = {

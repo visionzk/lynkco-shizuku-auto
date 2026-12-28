@@ -2149,6 +2149,8 @@ class MainViewModel(
                     record.signNeedsCheck || record.shareVerificationRequired || record.partialDaily -> record.stepSummary
                     record.pointsPending -> "${record.signLabel} · 积分待核对"
                     record.status == "success" -> record.stepSummary
+                    record.status == "skipped" && record.shareStatus in setOf("reported", "unconfirmed", "not_shared") ->
+                        record.stepSummary
                     record.status == "skipped" -> "今日任务已完成，已跳过"
                     else -> record.error.ifBlank { record.stepSummary }
                 }

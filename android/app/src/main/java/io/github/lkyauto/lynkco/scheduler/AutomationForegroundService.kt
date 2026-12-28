@@ -77,7 +77,7 @@ internal object ServiceLifecyclePolicy {
 
     fun shouldRetryDaily(record: RunRecord, triggeredByAlarm: Boolean, isRetry: Boolean): Boolean {
         if (!triggeredByAlarm || isRetry || record.shareVerificationRequired || record.signNeedsCheck ||
-            record.shareStatus in setOf("reported", "unconfirmed", "not_shared")
+            record.shareStatus in setOf("reported", "unconfirmed", "not_shared", "response_invalid")
         ) return false
         val failedStep = record.status == "failed" || record.status == "busy" ||
             (record.status == "partial" && record.shareStatus == "failed")

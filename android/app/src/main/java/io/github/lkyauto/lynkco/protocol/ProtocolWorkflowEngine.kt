@@ -124,12 +124,9 @@ class ProtocolWorkflowEngine(
             val shareComplete = dailyShareCompletion(tasksResp, energyResp, growthResp)
             checkCurrentDay(today, config, client)
             if (pending != null && sign != null) {
-                val share = when {
-                    shareComplete == true -> "shared"
-                    pending.shareVerificationPending -> "verification_required"
-                    shareComplete == false -> "not_shared"
-                    else -> pending.shareStatus
-                }
+                // A negative task check says nothing about whether a report was sent.
+                // Preserve skipped/failed, a lost receipt and any verification requirement.
+                val share = if (shareComplete == true) "shared" else pending.shareStatus
                 dailyDoneStore.recordProtocolProgress(
                     today, pending.runId, when {
                         alreadySigned -> "already_signed"
@@ -265,8 +262,10 @@ class ProtocolWorkflowEngine(
         var rewardSummary = ""
         var pointReview = ""
         var pointsPending = false
+        var progressWriteFailed = false
 
         try {
+            check(!prior.clockRolledBack) { "设备日期早于已有任务记录，请校准系统时间" }
             val secrets = protocolStateStore.resolveSecrets(config)
             if (!secrets.hasRequiredSignSecrets()) {
                 throw ProtocolConfigMissingException("未配置签名密钥（nativeAppKey / nativeAppSecret），请先一键获取或手动导入")
@@ -312,6 +311,7 @@ class ProtocolWorkflowEngine(
 
             enterState("POST_SHARE")
             var shareOk = !effectiveDoShare
+            var reportStarted = false
             val shareBefore = if (effectiveDoShare && (initialSign != null || shareOnly)) {
                 dailyShareCompletion(tryResponse { client.getTaskList() }, energyBeforeResp, growthBeforeResp)
             } else null
@@ -333,26 +333,46 @@ class ProtocolWorkflowEngine(
                 shareOk = true
                 shareStatus = "shared"
                 shareDetail = "已记录今日分享，不重复提交"
-            } else if (shareOnly && shareBefore == null && prior.shareStatus in setOf("reported", "unconfirmed")) {
+            } else if (shareOnly && prior.shareReportPending) {
                 shareOk = false
                 shareStatus = prior.shareStatus
-                shareDetail = "上次分享结果尚不明确，本次只查进度，未重复上报"
+                shareDetail = "本次只查分享进度，未重复上报。请在领克 App 核对当天浏览和奖励"
             } else if (effectiveDoShare) {
                 checkCurrentDay(today, config, client)
-                val shareRes = runCatching { client.doShare() }.getOrElse { err ->
+                val shareRes = runCatching {
+                    client.doShare(beforeReport = {
+                        checkCurrentDay(today, config, client)
+                        // If the process stops during the POST or its readback, the next
+                        // run must check progress instead of replaying a possible write.
+                        val sign = when {
+                            alreadySigned -> "already_signed"
+                            submitted -> "unconfirmed"
+                            prior.signNeedsCheck || prior.signCompleted -> prior.signStatus
+                            else -> "not_attempted"
+                        }
+                        try {
+                            dailyDoneStore.recordProtocolProgress(today, runId, sign, "unconfirmed")
+                        } catch (error: IOException) {
+                            progressWriteFailed = true
+                            throw IllegalStateException("无法保存分享进度，本次未上报，请检查存储空间", error)
+                        }
+                        reportStarted = true
+                    })
+                }.getOrElse { err ->
                     if (err is CancellationException) throw err
                     ShareTaskResult(
                         ok = false,
                         via = "simple",
                         articleId = "",
                         articleTitle = "",
-                        detailMessage = SecretMasker.redact(err.message ?: err.toString())
+                        detailMessage = SecretMasker.redact(err.message ?: err.toString()),
+                        reportUnconfirmed = reportStarted
                     )
                 }
                 shareOk = shareRes.ok
                 shareStatus = when {
                     shareRes.verificationRequired -> "verification_required"
-                    shareRes.reportUnconfirmed -> "unconfirmed"
+                    shareRes.reportUnconfirmed -> if (reportStarted) "unconfirmed" else "response_invalid"
                     shareRes.ok -> "reported"
                     else -> "failed"
                 }
@@ -362,7 +382,8 @@ class ProtocolWorkflowEngine(
 
             enterState("SETTLE_METRICS")
             val delaySec = config.protocolEnergyDelaySec.coerceIn(0, 300)
-            if (delaySec > 0 && (submitted || shareStatus == "reported" || shareStatus == "unconfirmed")) {
+            val settleReport = reportStarted && shareStatus in setOf("reported", "unconfirmed")
+            if (delaySec > 0 && (submitted || settleReport)) {
                 delayFn(delaySec * 1_000L)
             }
             val settlement = settleSign(
@@ -389,13 +410,14 @@ class ProtocolWorkflowEngine(
                 else -> "未能确认今日签到状态，请在“服务”核对后再操作。"
             }
             log(signDetail)
-            val pointAfter = extractPoint(settlement.energyResponse)
-            val growthAfterResp = tryResponse { client.getGrowth() }
+            val growth = tryResponse { client.getGrowth() }
             val continueDays = extractContinueDays(tryResponse { client.getContinueDays() })
-            val tasksAfterResp = tryResponse { client.getTaskList() }
+            val initial = ShareReadback(tryResponse { client.getTaskList() }, settlement.energyResponse, growth)
+            val after = if (settleReport) settleShare(client, config, today, initial) else initial
             checkCurrentDay(today, config, client)
 
-            val shareReadback = dailyShareCompletion(tasksAfterResp, settlement.energyResponse, growthAfterResp)
+            val shareReadback = after.completed
+            val pointAfter = extractPoint(after.energy).takeUnless { it == "?" } ?: extractPoint(initial.energy)
             if (shareStatus !in setOf("skipped", "")) {
                 when {
                     shareReadback == true -> {
@@ -403,19 +425,19 @@ class ProtocolWorkflowEngine(
                         shareStatus = "shared"
                         shareDetail = "领克任务中心已确认今日分享完成"
                     }
-                    shareReadback == false && shareStatus in setOf("reported", "shared", "unconfirmed") -> {
+                    shareReadback == false && shareStatus == "reported" -> {
                         shareOk = false
+                        shareDetail = "分享请求已上报，今日任务仍未完成。请在领克 App 核对当日浏览和奖励"
                         shareStatus = "not_shared"
-                        shareDetail = "领克任务中心显示今日分享未完成，请稍后在“服务”核对"
                     }
-                    shareStatus == "reported" && !(shareOnly && shareBefore == null && prior.shareStatus == "reported") -> {
+                    shareStatus == "reported" && reportStarted -> {
                         shareOk = false
                         shareDetail = "分享请求已上报，是否被浏览及奖励到账情况请在领克 App 核对"
                     }
                 }
                 log(shareDetail)
             }
-            val (levelAfter, growthAfter) = extractGrowth(growthAfterResp)
+            val (levelAfter, growthAfter) = extractGrowth(after.growth)
             coPointsDisplay = formatDelta(pointBefore, pointAfter)
             energyDisplay = formatDelta(growthBefore, growthAfter)
             val difference = pointAfter.toLongOrNull()?.let { end -> pointBefore.toLongOrNull()?.let { end - it } }
@@ -471,7 +493,7 @@ class ProtocolWorkflowEngine(
                 pointsPending = pointsPending,
                 energy = energyDisplay,
                 continueDays = continueDays,
-                tasks = extractTaskSummaries(tasksAfterResp),
+                tasks = extractTaskSummaries(after.tasks),
                 error = errorMsg
             )
         } catch (auth: ProtocolAuthExpiredException) {
@@ -494,7 +516,7 @@ class ProtocolWorkflowEngine(
             log("协议执行异常：$errorMsg")
         } finally {
             enterState("ARCHIVE_AND_NOTIFY")
-            if (notifyBody.isNotBlank() && today == clockDate()) {
+            if (notifyBody.isNotBlank() && !progressWriteFailed && today == clockDate()) {
                 val savedShare = if (shareStatus == "skipped" && prior.shareNeedsCheck) prior.shareStatus else shareStatus
                 dailyDoneStore.recordProtocolProgress(today, runId, signStatus, savedShare)
             }
@@ -585,6 +607,43 @@ class ProtocolWorkflowEngine(
     }
 
     private data class SignSettlement(val dayStatus: Int?, val energyResponse: ApiJsonResponse?)
+
+    private data class ShareReadback(
+        val tasks: ApiJsonResponse?,
+        val energy: ApiJsonResponse?,
+        val growth: ApiJsonResponse?
+    ) {
+        val completed = dailyShareCompletion(tasks, energy, growth)
+    }
+
+    /** Only re-read sources that showed an unfinished daily share. Never repeat the report. */
+    private suspend fun settleShare(
+        client: LynkCoApiClient, config: AppConfig, today: LocalDate, initial: ShareReadback
+    ): ShareReadback {
+        suspend fun refresh(previous: ApiJsonResponse?, read: suspend () -> ApiJsonResponse): ApiJsonResponse? {
+            if (dailyShareCompletion(previous) != false) return previous
+            checkCurrentDay(today, config, client)
+            return tryResponse(read)?.takeIf { dailyShareCompletion(it) != null } ?: previous
+        }
+
+        var current = initial
+        for (pause in listOf(1_500L, 3_000L)) {
+            if (current.completed != false) break
+            delayFn(pause)
+            current = ShareReadback(
+                refresh(current.tasks, client::getTaskList),
+                refresh(current.energy, client::getMyEnergy),
+                refresh(current.growth, client::getGrowth)
+            )
+        }
+        // Even the first task read can confirm the share after the balance was fetched.
+        if (current.completed == true && dailyShareCompletion(current.energy) == null) {
+            checkCurrentDay(today, config, client)
+            val latest = tryResponse { client.getMyEnergy() }
+            if (extractPoint(latest) != "?") current = current.copy(energy = latest)
+        }
+        return current
+    }
 
     /** Refresh independent observations, never the write. A streak or a balance cannot prove a sign. */
     private suspend fun settleSign(
