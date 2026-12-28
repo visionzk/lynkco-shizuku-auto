@@ -298,6 +298,63 @@ class TestOrchestrationAndNotifications(unittest.TestCase):
             self.assertNotIn("PRIVATE_SHARE_CODE", str(lines) + str(result))
             self.assertEqual(2, session.request.call_count)
 
+    def test_share_settles_by_reading_late_task_and_balance_without_resubmitting(self) -> None:
+        for final, expected in (("1/1", "completed"), ("0/1", "incomplete"), (None, "incomplete")):
+            with self.subTest(final=final), mock.patch("src.lynkco.daily_tasks.LynkCoSignClient") as sign, \
+                    mock.patch("src.lynkco.daily_tasks.LynkCoShareClient") as shares, \
+                    mock.patch("src.lynkco.daily_tasks.time.sleep"):
+                def task(progress):
+                    return {"code": 0, "data": [{"taskName": "分享热爱", "taskProcess": progress}]}
+
+                client = sign.return_value
+                client.get_sign_day_info.return_value = {"success": True, "data": {"signStatus": 1}}
+                client.get_growth.return_value = {"code": "success", "data": {}}
+                client.get_continue_days.return_value = {"code": "success", "data": {}}
+                client.get_task_list.side_effect = [
+                    task("0/1"), task("0/1"), task(final) if final else requests.ReadTimeout(), task("0/1")
+                ]
+                client.get_my_energy.side_effect = [
+                    {"code": 0, "data": {"point": n}} for n in (5, 5, 20)
+                ]
+                shares.return_value.do_share.return_value = {
+                    "ok": True, "state": "reported", "retryable": False, "detail": {}
+                }
+                result = daily_tasks.run_daily_tasks("bearerTEST-AT", energy_delay=1)
+                self.assertEqual(expected, result["share_result"]["state"])
+                self.assertEqual(20 if final == "1/1" else 5, result["energy_after"]["data"]["point"])
+                self.assertEqual(3 if final == "1/1" else 4, client.get_task_list.call_count)
+                self.assertIs(result["share_result"]["retryable"], False)
+                client.do_sign.assert_not_called()
+                shares.return_value.do_share.assert_called_once()
+
+    def test_readback_timeout_or_next_day_cannot_replay_or_confirm_a_report(self) -> None:
+        for midnight in (False, True):
+            with self.subTest(midnight=midnight), mock.patch.object(daily_tasks, "datetime") as clock, \
+                    mock.patch.object(daily_tasks, "LynkCoSignClient") as sign, \
+                    mock.patch.object(daily_tasks, "LynkCoShareClient") as shares:
+                clock.now.return_value.date.return_value = "2026-12-28"
+                client = sign.return_value
+                client.get_sign_day_info.return_value = {"success": True, "data": {"signStatus": 1}}
+                client.get_growth.return_value = client.get_my_energy.return_value = {"code": 0, "data": {}}
+
+                def progress():
+                    if not shares.return_value.do_share.called:
+                        return {"code": 0, "data": []}
+                    if not midnight:
+                        raise requests.ReadTimeout()
+                    clock.now.return_value.date.return_value = "2026-12-29"
+                    return {"code": 0, "data": [{"taskName": "分享热爱", "completed": True}]}
+
+                client.get_task_list.side_effect = progress
+                shares.return_value.do_share.return_value = {
+                    "ok": True, "state": "reported", "retryable": False, "detail": {}
+                }
+                result = daily_tasks.run_daily_tasks("bearerTEST-AT", energy_delay=0)
+                self.assertEqual("reported", result["share_result"]["state"])
+                self.assertNotIn("task_completed", result["share_result"])
+                shares.return_value.do_share.assert_called_once()
+                client.do_sign.assert_not_called()
+
     def test_only_explicit_named_view_task_is_share_progress(self) -> None:
         def nested(text):
             return {"code": "200", "data": {"dailyTaskList": [{"taskName": "分享热爱", "buttonText": text}]}}

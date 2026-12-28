@@ -829,7 +829,7 @@
       response_invalid: "分享接口响应异常",
       unconfirmed: "分享待核对",
       reported: "已上报，浏览待核对",
-      incomplete: "分享热爱未完成",
+      incomplete: detail?.stage === "precheck" ? "分享热爱未完成" : "已上报，分享热爱未完成",
       failed: "分享未完成",
       skipped: "未发起分享",
     };

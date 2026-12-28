@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from loguru import logger
 import requests
@@ -46,6 +47,8 @@ from .notify import (
 from .share import EP_GET_SHARE_CODE, LynkCoShareClient, daily_share_complete
 from .sign import EP_SIGN_DAY_INFO, EP_SIGN_UPGRADE, LynkCoSignClient
 
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
 
 def day_sign_status(day_info: Mapping[str, Any]) -> int | None:
     """Return only an explicit status. A missing day record does not authorize a second sign."""
@@ -63,6 +66,58 @@ def get_my_energy(client: LynkCoSignClient) -> dict[str, Any]:
     return client.get_my_energy()
 
 
+def _read_after_report(read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    # A failed follow-up GET must not trigger a retry of the entire workflow.
+    try:
+        return read()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        logger.warning("分享后查询未成功，异常类型 {}", type(exc).__name__)
+        return {}
+
+
+def _settle_share(client: LynkCoSignClient, result: dict[str, Any], today: date) -> bool | None:
+    """Recheck a lagging daily mission without replaying either task."""
+    if result["share_result"].get("task_completed") is True:
+        return True
+    if datetime.now(_SHANGHAI_TZ).date() != today:
+        return None
+    readers = {
+        "tasks_after": client.get_task_list,
+        "growth_after": client.get_growth,
+        "energy_after": client.get_my_energy,
+    }
+    completed = daily_share_complete(*(result[key] for key in readers))
+    if result["share_result"].get("state") not in {"reported", "unconfirmed"}:
+        return completed
+
+    for pause in (1.5, 3.0):
+        if completed is not False:
+            break
+        time.sleep(pause)
+        if datetime.now(_SHANGHAI_TZ).date() != today:
+            break
+        updates: dict[str, Any] = {}
+        for key, read in readers.items():
+            if daily_share_complete(result[key]) is not False:
+                continue
+            latest = _read_after_report(read)
+            if daily_share_complete(latest) is not None:
+                updates[key] = latest
+        if datetime.now(_SHANGHAI_TZ).date() != today:
+            break
+        result.update(updates)
+        completed = daily_share_complete(*(result[key] for key in readers))
+    if completed is True and daily_share_complete(result["energy_after"]) is None:
+        latest = _read_after_report(client.get_my_energy)
+        if (datetime.now(_SHANGHAI_TZ).date() == today
+                and isinstance(latest, Mapping) and isinstance(latest.get("data"), Mapping)
+                and latest["data"].get("point") is not None and latest.get("success") is not False
+                and str(latest.get("code", "")).strip().lower() in ("", "200", "success", "0")):
+            result["energy_after"] = latest
+            completed = daily_share_complete(*(result[key] for key in readers))
+    return completed
+
+
 def run_daily_tasks(
     token: str,
     *,
@@ -73,6 +128,7 @@ def run_daily_tasks(
     energy_delay: float | None = None,
 ) -> dict[str, Any]:
     """编排执行『查 Co客积分与能量体 -> 查签到状态 -> 签到 -> 分享 -> 延迟后复查』完整流程。"""
+    today = datetime.now(_SHANGHAI_TZ).date()
     result: dict[str, Any] = {}
     sign_client = LynkCoSignClient(
         token, session=session, device_id=device_id, secrets=secrets
@@ -104,7 +160,12 @@ def run_daily_tasks(
     result["continue_info"] = sign_client.get_continue_days()
     result["tasks_before"] = sign_client.get_task_list()
 
-    if do_share and daily_share_complete(
+    if do_share and datetime.now(_SHANGHAI_TZ).date() != today:
+        result["share_result"] = {
+            "ok": False, "state": "skipped", "retryable": False,
+            "detail": {"message": "已跨日，未发起分享", "stage": "precheck"},
+        }
+    elif do_share and daily_share_complete(
         result["tasks_before"], result["energy_before"], result["growth_before"]
     ) is True:
         result["share_result"] = {
@@ -132,12 +193,17 @@ def run_daily_tasks(
     ):
         time.sleep(delay)
 
-    result["energy_after"] = get_my_energy(sign_client)
-    result["growth_after"] = sign_client.get_growth()
-    result["tasks_after"] = sign_client.get_task_list()
     share_result = result.get("share_result")
+    if share_result and share_result.get("state") in {"reported", "unconfirmed"}:
+        result["energy_after"] = _read_after_report(sign_client.get_my_energy)
+        result["growth_after"] = _read_after_report(sign_client.get_growth)
+        result["tasks_after"] = _read_after_report(sign_client.get_task_list)
+    else:
+        result["energy_after"] = get_my_energy(sign_client)
+        result["growth_after"] = sign_client.get_growth()
+        result["tasks_after"] = sign_client.get_task_list()
     if share_result is not None:
-        completed = daily_share_complete(result["tasks_after"], result["energy_after"], result["growth_after"])
+        completed = _settle_share(sign_client, result, today)
         if completed is not None:
             share_result["task_completed"] = completed
         detail = share_result.setdefault("detail", {})
@@ -146,7 +212,7 @@ def run_daily_tasks(
             detail["message"] = "领克任务中心已确认分享热爱完成"
         elif completed is False and share_result.get("ok"):
             share_result.update(ok=False, state="incomplete", retryable=False)
-            detail["message"] = "领克任务中心仍显示分享热爱未完成，请核对当天的分享和浏览"
+            detail["message"] = "分享已上报，任务仍未完成，请核对当天的浏览和奖励"
     return result
 
 
