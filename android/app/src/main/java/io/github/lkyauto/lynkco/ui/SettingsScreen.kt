@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -1919,6 +1920,37 @@ private fun StandaloneShizukuEngineSection(
 }
 
 @Composable
+private fun DailyAlarmDiagnostics(uiState: UiState, viewModel: MainViewModel) {
+    val alarm = uiState.dailyAlarm
+    val colors = MistTheme.colors
+    val context = LocalContext.current
+    var now by remember(alarm.probeAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(alarm.probeAt) {
+        if (alarm.probeAt > now) {
+            kotlinx.coroutines.delay((alarm.probeAt - System.currentTimeMillis()).coerceAtLeast(0L) + 1_000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    val probe = alarm.probeText(now)
+    if (probe.isNotBlank()) Text(probe, color = colors.ink, fontSize = 12.sp)
+    if (alarm.lastText().isNotBlank()) Text(alarm.lastText(), color = colors.text, fontSize = 12.sp)
+    if (alarm.retryAt > 0L) {
+        Text("补试时间 · ${io.github.lkyauto.lynkco.scheduler.DailyAlarmState.formatTime(alarm.retryAt)}",
+            color = colors.text, fontSize = 12.sp)
+    }
+    if (!uiState.config.scheduleEnabled) return
+    if (!uiState.canScheduleExactAlarms && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Text("未获精确闹钟权限，系统可能延迟唤醒或限制后台启动。", color = colors.amber, fontSize = 12.sp)
+        SettingsPillButton(text = "允许精确闹钟", primary = false, onClick = {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    android.net.Uri.parse("package:${context.packageName}")))
+            }.onFailure { viewModel.setBanner("请在系统设置中允许本应用使用闹钟和提醒") }
+        })
+    }
+}
+
+@Composable
 private fun StandaloneScheduleSection(
     uiState: UiState,
     cfg: AppConfig,
@@ -1927,6 +1959,7 @@ private fun StandaloneScheduleSection(
     viewModel: MainViewModel
 ) {
     val colors = MistTheme.colors
+    val dynamic = cfg.executionMode == ExecutionMode.PROTOCOL_API && cfg.scheduleWindowMode != ScheduleWindowMode.FIXED
     val parsedH = draft.hourStr.toIntOrNull()
     val parsedM = draft.minStr.toIntOrNull()
     val scheduleDirty = (parsedH != null && parsedH != cfg.scheduleHour) ||
@@ -1934,11 +1967,17 @@ private fun StandaloneScheduleSection(
 
     MistSectionCard(
         title = "本机定时闹钟与后台保活",
-        badge = uiState.nextTriggerText
+        badge = when {
+            !cfg.scheduleEnabled -> "已关闭"
+            uiState.dailyAlarm.failed -> "登记失败"
+            uiState.dailyAlarm.nextAt <= 0L -> "待登记"
+            !uiState.dailyAlarm.exact || !uiState.canScheduleExactAlarms -> "可能延迟"
+            else -> "精确闹钟"
+        }
     ) {
         MistSwitchRow(
-            title = "开启每日准点定时",
-            subtitle = "已生效闹钟：${uiState.nextTriggerText}",
+            title = if (cfg.executionMode == ExecutionMode.PROTOCOL_API && cfg.protocolDoShare) "每日定时签到和分享" else "开启每日定时",
+            subtitle = "下次定时 · ${uiState.nextTriggerText}",
             checked = cfg.scheduleEnabled,
             onCheckedChange = { v -> viewModel.updateConfig { it.copy(scheduleEnabled = v) } }
         )
@@ -1972,18 +2011,10 @@ private fun StandaloneScheduleSection(
                         )
                     }
                 }
-                if (cfg.scheduleWindowMode != ScheduleWindowMode.FIXED) {
-                    val effMin = cfg.nextDynamicTriggerMinuteOfDay
-                    val effStr = if (effMin != null && effMin in 0..1439) {
-                        "${(effMin / 60).toString().padStart(2, '0')}:${(effMin % 60).toString().padStart(2, '0')}"
-                    } else {
-                        "待分配"
-                    }
+                if (dynamic) {
                     Text(
-                        text = "动态错峰（窗内每日随机）· 下次预计 $effStr",
-                        color = colors.muted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
+                        text = if (cfg.scheduleEnabled) "选择即生效，每天安排一次。重新打开应用会保留已选时间。" else "已选错峰时段，请在上方开启每日定时。",
+                        color = colors.muted, fontSize = 12.sp
                     )
                 }
             }
@@ -1995,48 +2026,56 @@ private fun StandaloneScheduleSection(
                 fontSize = 11.sp
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = draft.hourStr,
-                onValueChange = { s -> onDraftChange(draft.copy(hourStr = s.filter(Char::isDigit).take(2))) },
-                label = { Text("小时 (0-23)", fontSize = 12.sp) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-                singleLine = true
-            )
-            OutlinedTextField(
-                value = draft.minStr,
-                onValueChange = { s -> onDraftChange(draft.copy(minStr = s.filter(Char::isDigit).take(2))) },
-                label = { Text("分钟 (0-59)", fontSize = 12.sp) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-                singleLine = true
-            )
-        }
-        if (scheduleDirty) {
-            Text(
-                text = "时间已更改，请点击「应用定时时间」写入系统闹钟",
-                color = colors.amber,
-                fontSize = 11.sp
-            )
+        if (!dynamic) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = draft.hourStr,
+                    onValueChange = { s -> onDraftChange(draft.copy(hourStr = s.filter(Char::isDigit).take(2))) },
+                    label = { Text("小时 (0-23)", fontSize = 12.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = draft.minStr,
+                    onValueChange = { s -> onDraftChange(draft.copy(minStr = s.filter(Char::isDigit).take(2))) },
+                    label = { Text("分钟 (0-59)", fontSize = 12.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+            }
+            if (scheduleDirty) {
+                Text(
+                    text = "时间已更改，请点击「应用定时时间」写入系统闹钟",
+                    color = colors.amber,
+                    fontSize = 11.sp
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SettingsPillButton(
+                    text = if (cfg.scheduleEnabled) "应用定时时间" else "保存并开启定时",
+                    primary = true,
+                    enabled = parsedH in 0..23 && parsedM in 0..59,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        if (parsedH != null && parsedM != null) {
+                            onDraftChange(
+                                draft.copy(
+                                    hourStr = parsedH.toString().padStart(2, '0'),
+                                    minStr = parsedM.toString().padStart(2, '0')
+                                )
+                            )
+                            viewModel.applyScheduleTime(parsedH, parsedM)
+                        }
+                    }
+                )
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             SettingsPillButton(
-                text = "应用定时时间",
-                primary = true,
-                enabled = parsedH in 0..23 && parsedM in 0..59,
-                modifier = Modifier.weight(1f),
-                onClick = {
-                    if (parsedH != null && parsedM != null) {
-                        onDraftChange(
-                            draft.copy(
-                                hourStr = parsedH.toString().padStart(2, '0'),
-                                minStr = parsedM.toString().padStart(2, '0')
-                            )
-                        )
-                        viewModel.applyScheduleTime(parsedH, parsedM)
-                    }
-                }
+                text = "1 分钟定时自检", primary = false, enabled = cfg.scheduleEnabled,
+                modifier = Modifier.weight(1f), onClick = viewModel::testDailyAlarm
             )
             SettingsPillButton(
                 text = "清今日完成锁",
@@ -2045,6 +2084,8 @@ private fun StandaloneScheduleSection(
             )
         }
 
+        Text("自检只测试闹钟和后台启动，不会签到、分享或改动原定时间。", color = colors.muted, fontSize = 12.sp)
+        DailyAlarmDiagnostics(uiState, viewModel)
         HorizontalDivider(thickness = 1.dp, color = colors.line)
 
         MistSwitchRow(
@@ -2063,7 +2104,7 @@ private fun StandaloneScheduleSection(
                 checked = cfg.retryOnceOnTransientError,
                 onCheckedChange = { v -> viewModel.updateConfig { it.copy(retryOnceOnTransientError = v) } }
             )
-            Text("临时网络异常 30 分钟后自动重试 1 次", color = colors.text, fontSize = 12.sp)
+            Text("临时异常或任务忙时，${cfg.retryDelayMinutes.coerceIn(5, 180)} 分钟后重试 1 次", color = colors.text, fontSize = 12.sp)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(

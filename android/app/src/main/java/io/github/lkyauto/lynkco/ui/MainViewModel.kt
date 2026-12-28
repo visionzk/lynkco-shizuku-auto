@@ -78,7 +78,7 @@ import io.github.lkyauto.lynkco.protocol.parseCloudTrackpointsPayload
 import io.github.lkyauto.lynkco.protocol.parseCloudTripsPayload
 import io.github.lkyauto.lynkco.protocol.parseLinkedMobileDevices
 import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
-import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
+import io.github.lkyauto.lynkco.scheduler.DailyAlarmState
 import io.github.lkyauto.lynkco.shizuku.ShizukuCapabilityProbe
 import io.github.lkyauto.lynkco.state.AppConfig
 import io.github.lkyauto.lynkco.state.AppThemeMode
@@ -113,11 +113,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.time.Instant
 import java.time.OffsetDateTime
-import java.time.ZoneId
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -158,6 +154,7 @@ data class UiState(
     val canScheduleExactAlarms: Boolean = true,
     val ignoringBatteryOptimizations: Boolean = false,
     val nextTriggerText: String = "未开启定时",
+    val dailyAlarm: DailyAlarmState = DailyAlarmState(),
     val isKeepAliveRunning: Boolean = false,
     val isRunning: Boolean = false,
     val liveStage: String = "",
@@ -313,6 +310,15 @@ class MainViewModel(
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            container.alarmScheduler.state.collect { receipt ->
+                val old = _state.value.dailyAlarm
+                _state.update { it.copy(dailyAlarm = receipt, nextTriggerText = receipt.nextText(it.config)) }
+                if (old.outcome != receipt.outcome && receipt.receivedAt > 0L && _state.value.configLoaded) {
+                    refreshAll()
+                }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
             container.vehicleController.loadCached()
             container.remoteControlController.loadState()
             container.gricExtractController.refreshFromConfig()
@@ -368,26 +374,6 @@ class MainViewModel(
                 container.cloudLinkCoordinator.cancelAllLocalAlarmsAndService()
             }
 
-            val nextText = when {
-                isCloudLinked -> "云端零顶号托管"
-                cfg.scheduleEnabled -> {
-                    val (effH, effM) = DailyAlarmScheduler.resolveEffectiveHourMinute(cfg)
-                    val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
-                        effH,
-                        effM,
-                        ZonedDateTime.now()
-                    )
-                    val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
-                    val formatted = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                    if (DailyAlarmScheduler.isDynamicScheduleEffective(cfg)) {
-                        "动态错峰 ${cfg.scheduleWindowMode.label} · $formatted"
-                    } else {
-                        formatted
-                    }
-                }
-                else -> "未开启定时"
-            }
-
             val captureMap = WeChatStep.entries.associate { step ->
                 val f = container.calibrationSession.getCaptureFile(step)
                 step.index to (if (f.exists()) f.lastModified() else 0L)
@@ -404,7 +390,6 @@ class MainViewModel(
             container.remoteControlController.loadState()
 
             val latestCfg = configMutex.withLock { container.configStore.load() }
-            val latestNextText = computeNextTriggerText(latestCfg)
 
             _state.update {
                 it.copy(
@@ -431,7 +416,8 @@ class MainViewModel(
                     hasNotificationPermission = notifGranted,
                     canScheduleExactAlarms = exactAlarmOk,
                     ignoringBatteryOptimizations = batteryIgnored,
-                    nextTriggerText = latestNextText,
+                    dailyAlarm = container.alarmScheduler.state.value,
+                    nextTriggerText = computeNextTriggerText(latestCfg),
                     isKeepAliveRunning = AutomationForegroundService.isKeepAliveActive,
                     recentRuns = recent,
                     calibrationProfile = cal,
@@ -720,14 +706,9 @@ class MainViewModel(
     }
 
     fun finishOnboarding() {
-        updateLocalPrefFast { it.copy(onboardingCompleted = true) }
+        // Persist completion and arm from the same update. Two independent jobs could read the old flag.
+        updateConfig { it.copy(onboardingCompleted = true) }
         _state.update { it.copy(showOnboardingOverride = false) }
-        viewModelScope.launch(Dispatchers.IO) {
-            configMutex.withLock {
-                val updated = container.configStore.load()
-                syncAllAlarms(updated, container.protocolStateStore.load())
-            }
-        }
     }
 
     fun openLegalViewer() {
@@ -768,7 +749,8 @@ class MainViewModel(
     fun switchExecutionMode(mode: ExecutionMode, showToast: Boolean = true) {
         viewModelScope.launch(Dispatchers.IO) {
             configMutex.withLock {
-                container.configStore.update { it.copy(executionMode = mode) }
+                val updated = container.configStore.update { it.copy(executionMode = mode) }
+                container.alarmScheduler.scheduleNextDaily(updated)
             }
             if (showToast) {
                 val label = if (mode == ExecutionMode.PROTOCOL_API) {
@@ -1974,27 +1956,7 @@ class MainViewModel(
         }
     }
 
-    private fun computeNextTriggerText(cfg: AppConfig): String {
-        return when {
-            cfg.connectionMode == ConnectionMode.CLOUD_LINKED -> "云端零顶号托管"
-            cfg.scheduleEnabled -> {
-                val (effH, effM) = DailyAlarmScheduler.resolveEffectiveHourMinute(cfg)
-                val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
-                    effH,
-                    effM,
-                    ZonedDateTime.now()
-                )
-                val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
-                val formatted = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                if (DailyAlarmScheduler.isDynamicScheduleEffective(cfg)) {
-                    "动态错峰 ${cfg.scheduleWindowMode.label} · $formatted"
-                } else {
-                    formatted
-                }
-            }
-            else -> "未开启定时"
-        }
-    }
+    private fun computeNextTriggerText(cfg: AppConfig): String = container.alarmScheduler.state.value.nextText(cfg)
 
     private fun updateLocalPrefFast(transform: (AppConfig) -> AppConfig) {
         _state.update { cur -> cur.copy(config = transform(cur.config)) }
@@ -2089,6 +2051,41 @@ class MainViewModel(
 
     fun runWorkflowNow(forceRun: Boolean = false, signOnlyOverride: Boolean = false) =
         launchDailyTask(forceRun, signOnlyOverride, checkedDay = null)
+
+    fun tryShareOnly(confirmedDate: String) {
+        val state = _state.value
+        val today = LynkCoClock.today()
+        if (state.isRunning || state.protocolBusy || state.cloudBusy || state.couponBusy) {
+            setBanner("已有任务正在运行，请稍后再试")
+            return
+        }
+        if (confirmedDate != today.toString() || state.config.connectionMode != ConnectionMode.STANDALONE_LOCAL ||
+            state.config.executionMode != ExecutionMode.PROTOCOL_API ||
+            !state.protocolHasCredentials || state.protocolState.loggedOut || state.protocolState.authInvalid
+        ) {
+            setBanner("请确认今天的日期和单机直连登录状态")
+            return
+        }
+        _state.update {
+            it.copy(isRunning = true, liveStage = "测试分享", protocolStatusSnapshot = null, statusBanner = "正在核对今日分享…")
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val engine = container.createProtocolEngine()
+                val record = engine.tryShareOnly(today)
+                val summary = when {
+                    record.isShareOnly && record.shareStatus.isNotBlank() -> record.shareLabel
+                    else -> record.error.ifBlank { "本次未提交分享，请重新核对" }
+                }
+                _state.update { it.copy(lastRunResult = record, statusBanner = SecretMasker.redact(summary)) }
+            } catch (err: Exception) {
+                setBanner("分享测试未完成，${SecretMasker.redact(err.message ?: err.javaClass.simpleName)}")
+            } finally {
+                _state.update { it.copy(isRunning = false, liveStage = "") }
+                refreshAll()
+            }
+        }
+    }
 
     fun signOnlyAfterCheck() {
         val snap = _state.value.protocolStatusSnapshot
@@ -2332,96 +2329,58 @@ class MainViewModel(
     fun clearTodayDoneOnly() {
         viewModelScope.launch(Dispatchers.IO) {
             container.dailyDoneStore.clearToday()
-            setBanner("已清除今日完成锁（历史记录已保留），下次定时闹钟将正常唤醒执行")
+            setBanner("已清除今日完成锁，历史与定时设置保留。遇到分享验证仍需先核对")
             refreshAll()
         }
     }
 
     fun applyScheduleWindowMode(mode: ScheduleWindowMode) {
+        if (mode != ScheduleWindowMode.FIXED && _state.value.config.executionMode != ExecutionMode.PROTOCOL_API) {
+            setBanner("动态错峰仅支持单机协议直连")
+            return
+        }
+        saveDailySchedule { it.copy(scheduleWindowMode = mode, nextDynamicTriggerMinuteOfDay = null) }
+    }
+
+    fun applyScheduleTime(hour: Int, minute: Int) {
+        if (hour !in 0..23 || minute !in 0..59) return
+        saveDailySchedule {
+            // A stale tap from a recomposing form cannot switch a dynamic schedule back to fixed.
+            if (it.executionMode == ExecutionMode.PROTOCOL_API && it.scheduleWindowMode != ScheduleWindowMode.FIXED) it
+            else it.copy(scheduleEnabled = true, scheduleHour = hour, scheduleMinute = minute,
+                scheduleWindowMode = ScheduleWindowMode.FIXED, nextDynamicTriggerMinuteOfDay = null)
+        }
+    }
+
+    private fun saveDailySchedule(transform: (AppConfig) -> AppConfig) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cur = container.configStore.load()
-            if (mode != ScheduleWindowMode.FIXED && cur.executionMode != ExecutionMode.PROTOCOL_API) {
-                setBanner("动态随机时间仅支持 Token 协议模式")
-                return@launch
+            val cfg = configMutex.withLock {
+                val updated = container.configStore.update(transform)
+                container.alarmScheduler.scheduleNextDaily(updated)
+                if (updated.keepAliveEnabled && LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
+                    AutomationForegroundService.syncKeepAlive(container.appContext, true)
+                }
+                updated
             }
-            var nextDesc = "未开启定时"
-            var blockedByGuard = false
-            var assignedDyn: Int? = null
-            configMutex.withLock {
-                var updated = container.configStore.update {
-                    it.copy(
-                        scheduleWindowMode = mode,
-                        nextDynamicTriggerMinuteOfDay = if (mode == ScheduleWindowMode.FIXED) null else it.nextDynamicTriggerMinuteOfDay
-                    )
-                }
-                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
-                    val triggerAt = container.alarmScheduler.scheduleNextDaily(
-                        updated,
-                        onDynamicMinuteAssigned = { dynMin -> assignedDyn = dynMin }
-                    )
-                    updated = container.configStore.update {
-                        it.copy(nextDynamicTriggerMinuteOfDay = assignedDyn)
-                    }
-                    if (triggerAt != null) {
-                        val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
-                        nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                    }
-                } else {
-                    blockedByGuard = true
-                    container.alarmScheduler.cancelAll()
-                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
-                }
-            }
-            setBanner(
-                when {
-                    blockedByGuard -> "签到时间模式已保存，但当前模式或合规状态未满足本地闹钟条件"
-                    mode == ScheduleWindowMode.FIXED -> "已切回固定精确时刻 · 下次唤醒：$nextDesc"
-                    else -> "已启用动态错峰（${mode.label} ${mode.rangeText}）· 下次预计：$nextDesc"
-                }
-            )
+            val receipt = container.alarmScheduler.state.value
+            setBanner(when {
+                !cfg.scheduleEnabled -> "设置已保存，请开启每日定时"
+                receipt.failed || receipt.nextAt == 0L -> receipt.nextText(cfg)
+                else -> "下次定时 · ${receipt.nextText(cfg)}"
+            })
             refreshAll()
         }
     }
 
-    fun applyScheduleTime(hour: Int, minute: Int) {
+    fun testDailyAlarm() {
         viewModelScope.launch(Dispatchers.IO) {
-            val safeH = hour.coerceIn(0, 23)
-            val safeM = minute.coerceIn(0, 59)
-            var nextDesc = "未开启定时"
-            var blockedByGuard = false
-            configMutex.withLock {
-                val updated = container.configStore.update {
-                    it.copy(
-                        scheduleEnabled = true,
-                        scheduleHour = safeH,
-                        scheduleMinute = safeM,
-                        scheduleWindowMode = ScheduleWindowMode.FIXED,
-                        nextDynamicTriggerMinuteOfDay = null
-                    )
-                }
-                if (LegalConsentCoordinator.shouldArmBackgroundScheduling(updated)) {
-                    val triggerAt = container.alarmScheduler.scheduleNextDaily(updated)
-                    if (triggerAt != null) {
-                        val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
-                        nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                    }
-                    if (updated.keepAliveEnabled) {
-                        AutomationForegroundService.syncKeepAlive(container.appContext, true)
-                    }
-                } else {
-                    blockedByGuard = true
-                    container.alarmScheduler.cancelAll()
-                    AutomationForegroundService.syncKeepAlive(container.appContext, false)
-                }
+            val cfg = container.configStore.load()
+            if (!cfg.scheduleEnabled || !LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
+                setBanner("请先开启本机每日定时")
+                return@launch
             }
-            setBanner(
-                if (blockedByGuard) {
-                    "定时时间已保存，但当前模式或合规状态未满足本地闹钟条件，未激活本地定时"
-                } else {
-                    "定时已生效！下次精准唤醒时间：$nextDesc"
-                }
-            )
-            refreshAll()
+            val armed = container.alarmScheduler.scheduleProbe(cfg)
+            setBanner(if (armed) "已安排 1 分钟定时自检，不会执行签到或分享" else "未能安排自检，请检查闹钟权限")
         }
     }
 

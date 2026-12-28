@@ -8,6 +8,7 @@
             android:name=".scheduler.AutomationForegroundService"
             android:exported="true"
             android:permission="android.permission.DUMP"
+            android:foregroundServiceType="specialUse"
             tools:replace="android:exported" />
     </application>
 

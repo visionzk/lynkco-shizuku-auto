@@ -29,8 +29,18 @@ data class RunRecord(
     val signReadback: Int? = null,
     val pointReview: String = "",
     val rewardSummary: String = "",
-    val pointsPending: Boolean = false
+    val pointsPending: Boolean = false,
+    val triggerSource: String = ""
 ) {
+    val isShareOnly: Boolean get() = triggerSource == "share_only"
+    val sourceLabel: String get() = when (triggerSource) {
+        "alarm" -> "定时触发"
+        "retry" -> "定时重试"
+        "share_only" -> "仅测试分享"
+        "sign_only" -> "仅签到"
+        "manual" -> "手动执行"
+        else -> ""
+    }
     private val direct: Boolean get() = engineMode == ExecutionMode.PROTOCOL_API.name
     val signCompleted: Boolean get() = signStatus == "already_signed" ||
         (signStatus == "signed" && (!direct || signReadback == 1))
@@ -46,6 +56,11 @@ data class RunRecord(
         (status == "partial" || (status == "failed" && shareStatus == "failed"))
 
     val displayStatus: String get() = when {
+        isShareOnly && shareStatus.isNotBlank() -> when (shareStatus) {
+            "reported" -> "上报待核对"
+            "unconfirmed" -> "分享待核对"
+            else -> shareLabel
+        }
         signStatus == "not_signed" -> "未签到"
         signNeedsCheck -> "签到待核对"
         partialDaily && shareVerificationRequired -> "分享待验证"
@@ -55,6 +70,7 @@ data class RunRecord(
     }
 
     val signLabel: String get() = when {
+        signStatus == "not_attempted" -> "未执行签到"
         signStatus == "not_signed" -> "今日未签到"
         signNeedsCheck -> "签到待核对"
         signStatus == "signed" -> "签到已确认"
@@ -75,10 +91,11 @@ data class RunRecord(
     }
 
     val stepSummary: String get() = if (engineMode == ExecutionMode.PROTOCOL_API.name) {
-        "$signLabel · $shareLabel"
+        if (isShareOnly) "$shareLabel · 未提交签到" else "$signLabel · $shareLabel"
     } else "签到：${signStatus.ifBlank { "-" }} · 分享：${shareStatus.ifBlank { "-" }}"
 
     val displayReason: String get() = when {
+        isShareOnly -> error.ifBlank { shareDetail }
         signNeedsCheck || shareVerificationRequired -> buildList {
             if (signNeedsCheck) add(if (signStatus == "signed") "旧版仅记录了提交结果，未核对当天签到状态。" else signDetail)
             if (shareVerificationRequired) add("请在领克 App 按提示验证并完成分享，再回到“服务”核对。")

@@ -15,6 +15,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.lkyauto.lynkco.R
 import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
+import io.github.lkyauto.lynkco.notify.AndroidLocalNotifier
+import io.github.lkyauto.lynkco.notify.NotifyPriority
+import kotlinx.coroutines.CancellationException
 import io.github.lkyauto.lynkco.state.RunRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +35,7 @@ internal object ServiceLifecyclePolicy {
         RUN_WORKFLOW,
         RUN_COUPON,
         RUN_DEPARTURE,
+        TEST_SCHEDULE,
         ENTER_KEEP_ALIVE,
         STOP_IMMEDIATELY
     }
@@ -47,6 +51,7 @@ internal object ServiceLifecyclePolicy {
         }
         return when (action) {
             AutomationForegroundService.ACTION_RUN_DAILY -> CommandMode.RUN_WORKFLOW
+            AutomationForegroundService.ACTION_TEST_SCHEDULE -> CommandMode.TEST_SCHEDULE
             AutomationForegroundService.ACTION_RUN_COUPON -> CommandMode.RUN_COUPON
             AutomationForegroundService.ACTION_RUN_DEPARTURE -> CommandMode.RUN_DEPARTURE
             else -> if (keepAliveEnabled || activeJobCount > 0) {
@@ -60,7 +65,7 @@ internal object ServiceLifecyclePolicy {
     fun isTaskCommand(mode: CommandMode): Boolean =
         mode == CommandMode.RUN_WORKFLOW ||
             mode == CommandMode.RUN_COUPON ||
-            mode == CommandMode.RUN_DEPARTURE
+            mode == CommandMode.RUN_DEPARTURE || mode == CommandMode.TEST_SCHEDULE
 
     fun shouldStopAfterWorkflowFinished(
         remainingActiveJobs: Int,
@@ -74,7 +79,7 @@ internal object ServiceLifecyclePolicy {
         if (!triggeredByAlarm || isRetry || record.shareVerificationRequired || record.signNeedsCheck ||
             record.shareStatus in setOf("reported", "unconfirmed", "not_shared")
         ) return false
-        val failedStep = record.status == "failed" ||
+        val failedStep = record.status == "failed" || record.status == "busy" ||
             (record.status == "partial" && record.shareStatus == "failed")
         return failedStep && !isNonRetryableError(record.error)
     }
@@ -113,6 +118,12 @@ object AutomationServiceHooks {
 
     @Volatile
     var scheduleFollowingDeparture: (() -> Unit)? = null
+
+    @Volatile
+    var receiveDaily: ((Intent) -> Boolean)? = null
+
+    @Volatile
+    var onDailyResult: ((Boolean, String) -> Unit)? = null
 
     @Volatile
     var onAlarmStartedReschedule: ((Context) -> Unit)? = null
@@ -154,6 +165,8 @@ class AutomationForegroundService : Service() {
         )
 
         val initialNotification = when {
+            mode == ServiceLifecyclePolicy.CommandMode.TEST_SCHEDULE ->
+                buildForegroundNotification("正在自检定时唤醒与后台启动", title = "定时自检")
             mode == ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW ->
                 buildForegroundNotification("准备执行领克每日任务...")
             mode == ServiceLifecyclePolicy.CommandMode.RUN_COUPON ->
@@ -165,7 +178,18 @@ class AutomationForegroundService : Service() {
             else ->
                 buildKeepAliveNotification(keepAlive.scheduleSummary)
         }
-        startForegroundCompat(initialNotification)
+        try {
+            startForegroundCompat(initialNotification)
+        } catch (failure: RuntimeException) {
+            if (mode != ServiceLifecyclePolicy.CommandMode.TEST_SCHEDULE &&
+                mode != ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW) throw failure
+            AutomationServiceHooks.onDailyResult?.invoke(
+                mode == ServiceLifecyclePolicy.CommandMode.TEST_SCHEDULE,
+                "闹钟已触发，系统拒绝前台服务，请检查后台运行权限"
+            )
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
         when (mode) {
             ServiceLifecyclePolicy.CommandMode.STOP_IMMEDIATELY -> {
@@ -179,6 +203,7 @@ class AutomationForegroundService : Service() {
                 return ServiceLifecyclePolicy.startStickyMode(keepAlive.enabled)
             }
             ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW,
+            ServiceLifecyclePolicy.CommandMode.TEST_SCHEDULE,
             ServiceLifecyclePolicy.CommandMode.RUN_COUPON,
             ServiceLifecyclePolicy.CommandMode.RUN_DEPARTURE -> {
                 isKeepAliveActive = keepAlive.enabled
@@ -193,9 +218,19 @@ class AutomationForegroundService : Service() {
         activeJobs.incrementAndGet()
         isWorkflowActive = true
         serviceScope.launch {
-            val wakeLock = acquireGuardedWakeLock()
+            val wakeLock = runCatching { acquireGuardedWakeLock() }.getOrNull()
             try {
                 when (mode) {
+                    ServiceLifecyclePolicy.CommandMode.TEST_SCHEDULE -> {
+                        val text = "自检通过 · ${DailyAlarmState.formatTime(System.currentTimeMillis())} 闹钟已触发，后台服务启动成功"
+                        AutomationServiceHooks.onDailyResult?.invoke(true, text)
+                        runCatching {
+                            AndroidLocalNotifier(applicationContext).post(
+                                title = "定时自检通过", body = "闹钟与后台服务正常，未执行签到或分享。",
+                                priority = NotifyPriority.NORMAL
+                            )
+                        }
+                    }
                     ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW -> {
                         val options = WorkflowRunOptions(
                             forceRun = forceRun,
@@ -204,13 +239,12 @@ class AutomationForegroundService : Service() {
                             triggeredByAlarm = triggeredByAlarm,
                             isRetryRun = isRetry
                         )
-                        if (triggeredByAlarm && !isRetry) {
-                            runCatching { AutomationServiceHooks.onAlarmStartedReschedule?.invoke(applicationContext) }
-                        }
+                        if (triggeredByAlarm) AutomationServiceHooks.onDailyResult?.invoke(false, "后台已启动，正在执行")
                         val runner = AutomationServiceHooks.runWorkflow
                         val record = runner?.invoke(applicationContext, options) { stage ->
                             updateNotification("当前阶段：$stage")
                         }
+                        if (triggeredByAlarm) AutomationServiceHooks.onDailyResult?.invoke(false, DailyTiming.outcome(record))
                         if (record != null && ServiceLifecyclePolicy.shouldRetryDaily(record, triggeredByAlarm, isRetry)) {
                             runCatching {
                                 AutomationServiceHooks.onTransientFailureRetry?.invoke(applicationContext, options, record)
@@ -231,6 +265,11 @@ class AutomationForegroundService : Service() {
                     }
                     else -> Unit
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!triggeredByAlarm || mode != ServiceLifecyclePolicy.CommandMode.RUN_WORKFLOW) throw failure
+                AutomationServiceHooks.onDailyResult?.invoke(false, "后台已启动，执行异常，请查看执行日志")
             } finally {
                 runCatching {
                     if (wakeLock?.isHeld == true) wakeLock.release()
@@ -364,6 +403,7 @@ class AutomationForegroundService : Service() {
 
     companion object {
         const val ACTION_RUN_DAILY = "io.github.lkyauto.lynkco.action.RUN_DAILY"
+        const val ACTION_TEST_SCHEDULE = "io.github.lkyauto.lynkco.action.TEST_SCHEDULE"
         const val ACTION_RUN_COUPON = "io.github.lkyauto.lynkco.action.RUN_COUPON"
         const val ACTION_RUN_DEPARTURE = "io.github.lkyauto.lynkco.action.RUN_DEPARTURE"
         const val ACTION_SYNC_KEEP_ALIVE = "io.github.lkyauto.lynkco.action.SYNC_KEEP_ALIVE"

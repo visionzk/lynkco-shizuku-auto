@@ -194,6 +194,14 @@ fun RunHistoryScreen(
                     }
                 }
             } else {
+                item(key = "local_alarm") {
+                    val alarm = uiState.dailyAlarm
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("下次定时 · ${uiState.nextTriggerText}", color = colors.text, fontSize = 12.sp)
+                        if (alarm.lastText().isNotBlank()) Text(alarm.lastText(), color = colors.text, fontSize = 12.sp)
+                        if (alarm.probeText().isNotBlank()) Text(alarm.probeText(), color = colors.muted, fontSize = 12.sp)
+                    }
+                }
                 if (uiState.recentRuns.isEmpty()) {
                     item(key = "local_empty") {
                         EmptyHistoryNotice(
@@ -436,6 +444,9 @@ private fun LocalRunHistoryCard(
             StatusBadgePill(label = record.displayStatus, tone = statusColor)
         }
 
+        if (record.sourceLabel.isNotBlank()) {
+            Text(record.sourceLabel, color = colors.muted, fontSize = 12.sp)
+        }
         Text(
                 text = if (record.engineMode == ExecutionMode.PROTOCOL_API.name) record.stepSummary
                     else "${record.stepSummary}  ·  清障：${record.popupsDismissed}",
@@ -459,7 +470,7 @@ private fun LocalRunHistoryCard(
             if (record.displayReason.isNotBlank()) {
                 Text(
                     text = record.displayReason,
-                    color = if (record.partialDaily || record.signNeedsCheck) colors.amber else colors.tail,
+                    color = if (record.status == "success") colors.muted else if (record.partialDaily || record.signNeedsCheck || record.isShareOnly) colors.amber else colors.tail,
                 fontSize = 12.sp,
                 lineHeight = 17.sp
             )

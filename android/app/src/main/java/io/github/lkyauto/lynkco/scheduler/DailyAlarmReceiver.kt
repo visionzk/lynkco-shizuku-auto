@@ -9,17 +9,21 @@ import io.github.lkyauto.lynkco.notify.NotifyPriority
 
 class DailyAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val probe = intent.action == DailyAlarmScheduler.ACTION_DAILY_PROBE
+        if (!probe && intent.action != DailyAlarmScheduler.ACTION_DAILY_ALARM) return
+        if (AutomationServiceHooks.receiveDaily?.invoke(intent) != true) return
         val isRetry = intent.getBooleanExtra(DailyAlarmScheduler.EXTRA_IS_RETRY, false)
         val svcIntent = Intent(context, AutomationForegroundService::class.java).apply {
-            action = AutomationForegroundService.ACTION_RUN_DAILY
+            action = if (probe) AutomationForegroundService.ACTION_TEST_SCHEDULE else AutomationForegroundService.ACTION_RUN_DAILY
             putExtra(AutomationForegroundService.EXTRA_TRIGGERED_BY_ALARM, true)
             putExtra(AutomationForegroundService.EXTRA_IS_RETRY, isRetry)
             putExtra(AutomationForegroundService.EXTRA_FORCE_RUN, false)
             putExtra(AutomationForegroundService.EXTRA_SIGN_ONLY, false)
         }
         runCatching {
-            ContextCompat.startForegroundService(context, svcIntent)
+            checkNotNull(ContextCompat.startForegroundService(context, svcIntent))
         }.onFailure { err ->
+            AutomationServiceHooks.onDailyResult?.invoke(probe, "闹钟已触发，系统阻止了后台启动，请检查精确闹钟与后台运行权限")
             runCatching {
                 AndroidLocalNotifier(context.applicationContext).post(
                     title = "领克定时任务未能后台启动",

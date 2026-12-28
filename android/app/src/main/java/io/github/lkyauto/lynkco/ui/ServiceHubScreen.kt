@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -85,7 +87,7 @@ fun ServiceHubScreen(
         it.runId.startsWith("proto_${today}_") && it.status != "skipped"
     } else null
     val hasDaily = direct && day?.runId?.startsWith("proto_${today}_") == true
-    val reviewOnly = direct && (day?.needsReview == true || day?.done == true ||
+    val reviewOnly = direct && (day?.needsReview == true || day?.done == true || directCheck?.daySignStatus == 1 ||
         lastDaily?.pointsPending == true)
     val showShareCheck = direct && day?.shareVerificationPending == true && directCheck?.dailyShareCompleted != true
     val showShareApp = direct && directCheck?.dailyShareCompleted != true &&
@@ -230,7 +232,7 @@ fun ServiceHubScreen(
                             cfg.cloudAccountLabel.takeIf { it.isNotBlank() }
                         ).joinToString(" · ")
                         cfg.executionMode == ExecutionMode.PROTOCOL_API ->
-                            "单机协议直连 · ${uiState.nextTriggerText}"
+                            "单机协议直连 · 下次定时 ${uiState.nextTriggerText}"
                         else ->
                             "Shizuku 控屏模式 · ${uiState.nextTriggerText}"
                     }
@@ -344,6 +346,7 @@ fun ServiceHubScreen(
                 val signText = directCheck?.signText ?: when {
                     confirmed -> "今日已签到"
                     day?.signStatus == "not_signed" -> "上次回读未签到"
+                    day?.signStatus == "not_attempted" -> "今日未执行签到"
                     day?.signStatus == "failed" -> "签到失败"
                     else -> "签到待核对"
                 }
@@ -352,7 +355,8 @@ fun ServiceHubScreen(
                     showShareCheck -> "分享待验证"
                     directCheck?.dailyShareCompleted == false || day?.shareStatus == "not_shared" -> "今日分享未完成"
                     day?.shareStatus == "reported" -> "分享已上报，进度待核对"
-                    day?.shareStatus == "shared" -> "已记录分享"
+                    day?.shareStatus == "shared" -> "今日分享已完成"
+                    day?.shareStatus == "failed" -> "分享未完成"
                     !cfg.protocolDoShare -> "已关闭分享"
                     else -> "分享待核对"
                 }
@@ -411,6 +415,34 @@ fun ServiceHubScreen(
                         }
                     }
                 }
+            }
+
+            if (direct && hasLogin) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (lastDaily?.isShareOnly == true && directCheck == null) {
+                        val detail = lastDaily.shareDetail.ifBlank { lastDaily.error }
+                        Text(
+                            "分享测试 · ${lastDaily.startedAtIso.substringAfter('T').take(5)}  $detail",
+                            color = colors.text, fontSize = 12.sp, lineHeight = 18.sp
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ShareTestButton(uiState, viewModel)
+                        if (!reviewOnly) {
+                            WhisperPillButton(
+                                text = "核对今日任务", enabled = !busy, onClick = { viewModel.verifyTodayTasks() }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!isCloudLinked && uiState.dailyAlarm.lastText().isNotBlank()) {
+                Text(uiState.dailyAlarm.lastText(), color = colors.muted, fontSize = 12.sp,
+                    lineHeight = 18.sp, modifier = Modifier.padding(top = 8.dp))
             }
 
             // 3. Primary Dual Capsule Action Row
@@ -616,4 +648,48 @@ private fun firstNonBlank(vararg values: String?): String {
         if (!t.isNullOrEmpty()) return t
     }
     return ""
+}
+
+/** A single foreground confirmation shared by the service page and the onboarding test panel. */
+@Composable
+internal fun ShareTestButton(uiState: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    if (uiState.config.connectionMode != ConnectionMode.STANDALONE_LOCAL ||
+        uiState.config.executionMode != ExecutionMode.PROTOCOL_API) return
+    val today = LynkCoClock.today().toString()
+    val day = uiState.todayDone.takeIf { it.date == today }
+    val checked = uiState.protocolStatusSnapshot?.takeIf { it.checkedDate == today && it.tokenSource != "cloud_linked" }
+    val complete = checked?.dailyShareCompleted ?: (day?.shareStatus == "shared")
+    val showShareCheck = day?.shareVerificationPending == true && !complete
+    val busy = uiState.isRunning || uiState.protocolBusy || uiState.couponBusy || uiState.cloudBusy
+    val hasLogin = uiState.protocolHasCredentials && !uiState.protocolState.loggedOut && !uiState.protocolState.authInvalid
+    var shareDay by remember(today, uiState.protocolState.updatedAtIso) { mutableStateOf<String?>(null) }
+    shareDay?.let { confirmedDate ->
+        AlertDialog(
+            onDismissRequest = { shareDay = null },
+            title = { Text("仅测试分享") },
+            text = {
+                Text(buildString {
+                    append("先核对「分享热爱」。未完成时会尝试一次真实的分享请求，不提交签到，不改变自动定时设置。")
+                    if (showShareCheck) append("\n\n上次领克要求验证。请先在领克 App 处理验证。再次要求验证时立即停止。")
+                    append("\n\n已完成或上次上报结果仍不明确时只核对。积分还需要当天实际浏览。")
+                })
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        shareDay = null
+                        viewModel.tryShareOnly(confirmedDate)
+                    }
+                ) { Text(if (showShareCheck) "已处理验证，试一次" else "确认试一次") }
+            },
+            dismissButton = { TextButton(onClick = { shareDay = null }) { Text("取消") } }
+        )
+    }
+    WhisperPillButton(
+        text = if (complete) "今日分享已完成" else "仅测试分享",
+        enabled = !busy && hasLogin && !complete,
+        modifier = modifier,
+        onClick = { shareDay = today }
+    )
 }

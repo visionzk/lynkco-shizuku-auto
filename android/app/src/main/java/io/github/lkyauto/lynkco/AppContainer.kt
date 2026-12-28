@@ -153,7 +153,7 @@ class AppContainer(context: Context) {
         localSink = localNotifier
     )
 
-    val alarmScheduler = DailyAlarmScheduler(appContext)
+    val alarmScheduler = DailyAlarmScheduler(appContext) { configStore.load() }
 
     val couponAlarmScheduler = CouponAlarmScheduler(appContext)
 

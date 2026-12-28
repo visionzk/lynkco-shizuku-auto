@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import io.github.lkyauto.lynkco.state.BouncerTrigger
 import io.github.lkyauto.lynkco.state.CURRENT_LEGAL_CONSENT_VERSION
 import io.github.lkyauto.lynkco.state.ConnectionMode
+import io.github.lkyauto.lynkco.state.ScheduleWindowMode
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import io.github.lkyauto.lynkco.state.ShareMode
 import io.github.lkyauto.lynkco.state.UnlockMode
@@ -1450,23 +1451,32 @@ private fun StandalonePermissionsAndScheduleStage(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = draft.hourStr,
-                onValueChange = { s -> draft = draft.copy(hourStr = s.filter(Char::isDigit).take(2)) },
-                label = { Text("小时 (0-23)", fontSize = 12.sp) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-                singleLine = true
+        if (engine == ExecutionMode.PROTOCOL_API && cfg.scheduleWindowMode != ScheduleWindowMode.FIXED) {
+            Text("当前为${cfg.scheduleWindowMode.label} · ${cfg.scheduleWindowMode.rangeText}，每天安排一次", color = colors.text, fontSize = 12.sp)
+            OnboardPillButton(
+                text = "切换到固定时间",
+                primary = false,
+                onClick = { viewModel.applyScheduleWindowMode(ScheduleWindowMode.FIXED) }
             )
-            OutlinedTextField(
-                value = draft.minStr,
-                onValueChange = { s -> draft = draft.copy(minStr = s.filter(Char::isDigit).take(2)) },
-                label = { Text("分钟 (0-59)", fontSize = 12.sp) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-                singleLine = true
-            )
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = draft.hourStr,
+                    onValueChange = { s -> draft = draft.copy(hourStr = s.filter(Char::isDigit).take(2)) },
+                    label = { Text("小时 (0-23)", fontSize = 12.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = draft.minStr,
+                    onValueChange = { s -> draft = draft.copy(minStr = s.filter(Char::isDigit).take(2)) },
+                    label = { Text("分钟 (0-59)", fontSize = 12.sp) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                    singleLine = true
+                )
+            }
         }
 
         if (engine == ExecutionMode.PROTOCOL_API) {
@@ -1579,7 +1589,7 @@ private fun StandalonePermissionsAndScheduleStage(
 }
 
 @Composable
-private fun StandaloneFinalVerifyStage(
+internal fun StandaloneFinalVerifyStage(
     engine: ExecutionMode,
     uiState: UiState,
     viewModel: MainViewModel
@@ -1596,7 +1606,7 @@ private fun StandaloneFinalVerifyStage(
         )
         Text(
             text = if (engine == ExecutionMode.PROTOCOL_API) {
-                "当前为「直连协议模式」：可先只读查验当前 Co 积分与签到状态，或直接执行一次每日任务。"
+                "直连模式支持只读核对、仅测试签到或仅测试分享。完整试跑遵循每日分享开关。"
             } else {
                 "当前为「Shizuku 控屏模式」：点击下方按钮实测领克签到与分享闭环。"
             },
@@ -1653,6 +1663,10 @@ private fun StandaloneFinalVerifyStage(
             )
         }
 
+        if (engine == ExecutionMode.PROTOCOL_API) {
+            ShareTestButton(uiState, viewModel, Modifier.fillMaxWidth())
+        }
+
         uiState.protocolStatusSnapshot?.takeIf { engine == ExecutionMode.PROTOCOL_API }?.let { snap ->
             Column(
                 modifier = Modifier
@@ -1665,7 +1679,12 @@ private fun StandaloneFinalVerifyStage(
             ) {
                 Text("只读查验结果", color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "${snap.signText} · 连签 ${snap.continueDays ?: "-"} 天 · Co 积分 ${snap.coPoints}",
+                    text = "${snap.signText} · 连签 ${snap.continueDays ?: "-"} 天 · Co 积分 ${snap.coPoints} " +
+                        when (snap.dailyShareCompleted) {
+                            true -> "· 分享已完成"
+                            false -> "· 分享未完成"
+                            null -> "· 未读到分享进度"
+                        },
                     color = colors.text,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace

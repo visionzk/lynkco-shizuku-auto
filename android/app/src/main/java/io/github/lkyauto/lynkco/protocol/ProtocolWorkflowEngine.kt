@@ -52,7 +52,13 @@ class ProtocolWorkflowEngine(
         val secrets: ResolvedProtocolSecrets
     )
 
-    suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord {
+    suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord = runExclusive(options, null)
+
+    /** Only an explicit foreground confirmation can request this. Neither a retry nor a daily alarm can. */
+    suspend fun tryShareOnly(confirmedDay: LocalDate): RunRecord =
+        runExclusive(WorkflowRunOptions(forceRun = true, sendNotifications = false), confirmedDay)
+
+    private suspend fun runExclusive(options: WorkflowRunOptions, shareDay: LocalDate?): RunRecord {
         if (!executionMutex.tryLock()) {
             val today = clockDate()
             return RunRecord(
@@ -64,7 +70,7 @@ class ProtocolWorkflowEngine(
             )
         }
         try {
-            return runLocked(options)
+            return runLocked(options, shareDay)
         } finally {
             executionMutex.unlock()
         }
@@ -125,7 +131,11 @@ class ProtocolWorkflowEngine(
                     else -> pending.shareStatus
                 }
                 dailyDoneStore.recordProtocolProgress(
-                    today, pending.runId, if (alreadySigned) "already_signed" else "not_signed", share
+                    today, pending.runId, when {
+                        alreadySigned -> "already_signed"
+                        pending.signStatus == "not_attempted" -> "not_attempted"
+                        else -> "not_signed"
+                    }, share
                 )
             }
 
@@ -155,7 +165,7 @@ class ProtocolWorkflowEngine(
         }
     }
 
-    private suspend fun runLocked(options: WorkflowRunOptions): RunRecord {
+    private suspend fun runLocked(options: WorkflowRunOptions, shareDay: LocalDate?): RunRecord {
         val config = configStore.load()
         if (config.connectionMode == io.github.lkyauto.lynkco.state.ConnectionMode.CLOUD_LINKED) {
             val now = nowIso()
@@ -167,8 +177,21 @@ class ProtocolWorkflowEngine(
                 error = "当前处于云端联动模式，已禁止本机协议执行防顶号"
             )
         }
-        val effectiveDoShare = !options.signOnlyOverride && config.protocolDoShare
         val today = clockDate()
+        val shareOnly = shareDay != null
+        if (shareOnly) {
+            check(shareDay == today && config.executionMode == ExecutionMode.PROTOCOL_API) {
+                "日期或执行方式已变更，请重新确认分享"
+            }
+        }
+        val effectiveDoShare = shareOnly || (!options.signOnlyOverride && config.protocolDoShare)
+        val source = when {
+            shareOnly -> "share_only"
+            options.isRetryRun -> "retry"
+            options.triggeredByAlarm -> "alarm"
+            options.signOnlyOverride -> "sign_only"
+            else -> "manual"
+        }
         val runId = "proto_${today}_${nowMillis()}"
         val startedAt = nowIso()
 
@@ -192,8 +215,10 @@ class ProtocolWorkflowEngine(
             if (it.runId.isBlank()) it.withLegacyShareHint(runArchiveStore.listRecent()) else it
         }
         val automatic = !options.forceRun || options.isRetryRun || options.triggeredByAlarm
-        val pending = prior.signNeedsCheck || (effectiveDoShare && prior.shareNeedsCheck)
-        if (automatic || (pending && !options.signOnlyOverride)) {
+        // An earlier share-only check must never consume today's scheduled sign-in.
+        val holdShare = effectiveDoShare && prior.shareNeedsCheck && prior.signStatus == "not_attempted"
+        val pending = prior.signNeedsCheck || (effectiveDoShare && prior.shareNeedsCheck && !holdShare)
+        if (!shareOnly && (automatic || (pending && !options.signOnlyOverride))) {
             val doneCheck = prior
             if (doneCheck.done || pending) {
                 log(if (pending) "今日任务待核对，未重新提交签到或分享" else
@@ -204,6 +229,7 @@ class ProtocolWorkflowEngine(
                     status = "skipped",
                     engineMode = ExecutionMode.PROTOCOL_API.name,
                     stateHistory = states,
+                    triggerSource = source,
                     signStatus = doneCheck.signStatus,
                     signReadback = if (doneCheck.signCompleted) 1 else null,
                     signDetail = if (pending) "请在服务页核对今日任务" else "当日防重锁生效，跳过重复执行",
@@ -266,14 +292,15 @@ class ProtocolWorkflowEngine(
             log("基线读取完成：Co积分=$pointBefore，能量体=$growthBefore，签到状态=${initialSign ?: "未知"}")
             checkCurrentDay(today, config, client)
 
-            enterState("DAILY_SIGN")
-            val submitted = initialSign == 0
+            if (!shareOnly) enterState("DAILY_SIGN")
+            val submitted = !shareOnly && initialSign == 0
             val signResp = if (submitted) tryResponse { client.doSign() } else null
             val accepted = signResp?.isSubmissionAccepted() == true
             val rewards = if (accepted) SignRewards.from(signResp) else SignRewards()
             rewardSummary = rewards.summary
             signReadback = initialSign.takeIf { alreadySigned }
             when {
+                shareOnly -> log("本次仅测试分享，未提交签到，未修改定时设置")
                 alreadySigned -> log("领克已返回今日已签到，跳过提交")
                 !submitted -> log("未读取到明确的今日签到状态，暂停提交")
                 accepted -> log("签到已提交，等待领克回读当天状态")
@@ -285,21 +312,31 @@ class ProtocolWorkflowEngine(
 
             enterState("POST_SHARE")
             var shareOk = !effectiveDoShare
-            val knownShared = effectiveDoShare && initialSign != null && (prior.shareStatus == "shared" ||
-                dailyShareCompletion(tryResponse { client.getTaskList() }, energyBeforeResp, growthBeforeResp) == true)
-            if (options.signOnlyOverride && config.protocolDoShare && prior.shareNeedsCheck) {
+            val shareBefore = if (effectiveDoShare && (initialSign != null || shareOnly)) {
+                dailyShareCompletion(tryResponse { client.getTaskList() }, energyBeforeResp, growthBeforeResp)
+            } else null
+            val knownShared = effectiveDoShare && (prior.shareStatus == "shared" || shareBefore == true)
+            if (!shareOnly && holdShare && !knownShared) {
+                shareOk = false
+                shareStatus = prior.shareStatus
+                shareDetail = "已保留上次分享结果，本次定时只处理签到"
+            } else if (options.signOnlyOverride && config.protocolDoShare && prior.shareNeedsCheck) {
                 // Correcting the sign cannot clear the previously unconfirmed share.
                 shareOk = false
                 shareStatus = prior.shareStatus
                 shareDetail = if (prior.shareVerificationPending) "本次仅签到，分享仍需在领克 App 完成验证"
                     else "本次仅签到，未重复上报分享"
-            } else if (effectiveDoShare && initialSign == null) {
+            } else if (!shareOnly && effectiveDoShare && initialSign == null) {
                 shareStatus = "skipped"
                 shareDetail = "未取得今日签到状态，暂未提交分享"
             } else if (knownShared) {
                 shareOk = true
                 shareStatus = "shared"
                 shareDetail = "已记录今日分享，不重复提交"
+            } else if (shareOnly && shareBefore == null && prior.shareStatus in setOf("reported", "unconfirmed")) {
+                shareOk = false
+                shareStatus = prior.shareStatus
+                shareDetail = "上次分享结果尚不明确，本次只查进度，未重复上报"
             } else if (effectiveDoShare) {
                 checkCurrentDay(today, config, client)
                 val shareRes = runCatching { client.doShare() }.getOrElse { err ->
@@ -332,16 +369,19 @@ class ProtocolWorkflowEngine(
                 client, config, today, submitted, alreadySigned, signResp,
                 pointBefore, rewards.points
             )
-            signReadback = settlement.dayStatus
+            signReadback = if (shareOnly) initialSign else settlement.dayStatus
             val signOk = signReadback == 1
             signStatus = when {
                 signOk && alreadySigned -> "already_signed"
+                shareOnly && prior.signNeedsCheck -> prior.signStatus
+                shareOnly && initialSign == null && prior.signCompleted -> "already_signed"
+                shareOnly -> "not_attempted"
                 signOk -> "signed"
                 signResp != null && !accepted -> "failed"
                 signReadback == 0 -> "not_signed"
                 else -> "unconfirmed"
             }
-            signDetail = when (signStatus) {
+            signDetail = if (shareOnly) "本次仅测试分享，未提交签到" else when (signStatus) {
                 "already_signed" -> "今日已签到，未重复提交"
                 "signed" -> "领克回读确认今日已签到"
                 "failed" -> SecretMasker.redact(signResp?.message.orEmpty().ifBlank { "签到请求未获确认" }).take(120)
@@ -368,7 +408,7 @@ class ProtocolWorkflowEngine(
                         shareStatus = "not_shared"
                         shareDetail = "领克任务中心显示今日分享未完成，请稍后在“服务”核对"
                     }
-                    shareStatus == "reported" -> {
+                    shareStatus == "reported" && !(shareOnly && shareBefore == null && prior.shareStatus == "reported") -> {
                         shareOk = false
                         shareDetail = "分享请求已上报，是否被浏览及奖励到账情况请在领克 App 核对"
                     }
@@ -404,16 +444,17 @@ class ProtocolWorkflowEngine(
                 )
             }
 
-            val overallOk = signOk && shareOk
+            val overallOk = (shareOnly || signOk) && shareOk
             status = when {
                 overallOk -> "success"
+                shareOnly -> if (shareStatus == "failed") "failed" else "partial"
                 signOk -> "partial"
                 signStatus == "unconfirmed" -> "unconfirmed"
                 else -> "failed"
             }
             if (!overallOk) {
                 errorMsg = buildList {
-                    if (!signOk) add(signDetail)
+                    if (!shareOnly && !signOk) add(signDetail)
                     if (shareStatus == "verification_required") add(shareDetail)
                     else if (!shareOk) add(shareDetail)
                 }.joinToString("；")
@@ -465,6 +506,7 @@ class ProtocolWorkflowEngine(
                 stateHistory = states,
                 signStatus = signStatus,
                 signDetail = signDetail,
+                triggerSource = source,
                 signReadback = signReadback,
                 pointReview = pointReview,
                 pointsPending = pointsPending,

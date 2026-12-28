@@ -190,6 +190,95 @@ class LynkCoApiClientAndWorkflowTest {
     }
 
     @Test
+    fun manualShareTestChecksAgainWithoutRepeatingSignOrEnablingAutomaticRetries() = runTest {
+        val c = directDailyCase()
+        c.signed = true
+        val first = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true))
+        assertEquals("alarm", first.triggerSource)
+        assertTrue(first.shareVerificationRequired)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+        val tried = c.engine.tryShareOnly(c.today)
+        assertTrue(tried.isShareOnly)
+        assertFalse("DAILY_SIGN" in tried.stateHistory)
+        assertTrue(tried.shareVerificationRequired)
+        assertTrue(tried.signCompleted)
+        assertEquals("分享待验证", tried.displayStatus)
+        assertTrue(c.archive.listRecent().any { it.runId == tried.runId && it.isShareOnly })
+        assertEquals(2, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SIGN_UPGRADE))
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE))
+        val before = c.calls.size
+        val skipped = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true))
+        assertEquals("skipped", skipped.status)
+        assertEquals(before, c.calls.size)
+        assertEquals(1, c.notifications.events.size)
+    }
+
+    @Test
+    fun manualShareBeforeDailyAlarmDoesNotConsumeSignAndAnUnclearReportIsNotDuplicated() = runTest {
+        val c = directDailyCase()
+        c.codeReply = """{"code":"200","data":{"shareCode":"SYNTHETIC_SHARE"}}"""
+        val tried = c.engine.tryShareOnly(c.today)
+        assertEquals("not_attempted", tried.signStatus)
+        assertEquals("reported", tried.shareStatus)
+        assertFalse(tried.signCompleted)
+        assertFalse(c.done.isDoneToday(c.today, false).done)
+        c.engine.verifyTodayTasks()
+        assertEquals("not_attempted", c.done.isDoneToday(c.today, true).signStatus)
+        val repeated = c.engine.tryShareOnly(c.today)
+        assertTrue(repeated.shareDetail.contains("未重复上报"))
+        assertEquals(0, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        val scheduled = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true))
+        assertTrue(scheduled.signCompleted)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+        assertEquals("reported", scheduled.shareStatus)
+    }
+
+    @Test
+    fun manualShareAfterOnlySignAcceptsAConfirmedTaskAndSuppressesDuplicateReport() = runTest {
+        val c = directDailyCase()
+        val signed = c.engine.run(WorkflowRunOptions(forceRun = true, signOnlyOverride = true))
+        assertTrue(signed.signCompleted)
+        assertEquals("sign_only", signed.triggerSource)
+        c.codeReply = """{"code":"200","data":{"shareCode":"SYNTHETIC_SHARE"}}"""
+        c.taskReply = """{"success":true,"data":[{"taskName":"分享热爱","taskProcess":"去完成"}]}"""
+        val tried = c.engine.tryShareOnly(c.today)
+        assertEquals("not_shared", tried.shareStatus)
+        assertTrue(tried.isShareOnly)
+        assertFalse(c.done.isDoneToday(c.today, true).done)
+        c.taskReply = """{"success":true,"data":{"dailyTaskList":[{"taskName":"分享热爱","buttonText":"已完成"}]}}"""
+        assertEquals("shared", c.engine.tryShareOnly(c.today).shareStatus)
+        assertTrue(c.done.isDoneToday(c.today, true).done)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SIGN_UPGRADE })
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_GET_SHARE_CODE })
+    }
+
+    @Test
+    fun manualShareWithYesterdayConsentDoesNotExecute() = runTest {
+        val c = directDailyCase()
+        val attempt = runCatching { c.engine.tryShareOnly(c.today.minusDays(1)) }
+        assertTrue(attempt.isFailure)
+        assertTrue(c.calls.isEmpty())
+    }
+
+    @Test
+    fun manualShareWithLostReportChecksTaskBeforeAnyFurtherAttempt() = runTest {
+        val c = directDailyCase()
+        c.signed = true
+        c.loseShareResponse = true
+        c.codeReply = """{"code":"200","data":{"shareCode":"SYNTHETIC_SHARE"}}"""
+        assertEquals("unconfirmed", c.engine.tryShareOnly(c.today).shareStatus)
+        val after = c.engine.tryShareOnly(c.today)
+        assertEquals("unconfirmed", after.shareStatus)
+        assertEquals(1, c.calls.count { it == LynkCoApiClient.EP_SHARE_REPORTING_SIMPLE })
+        assertTrue(after.shareDetail.contains("未重复上报"))
+        assertFalse(c.calls.contains(LynkCoApiClient.EP_SIGN_UPGRADE))
+    }
+
+    @Test
     fun signSucceededButShareNeedsVerificationRetainsStreakAndNeverRetriesTheChallenge() = runTest {
         val c = directDailyCase()
         val record = c.engine.run(WorkflowRunOptions(triggeredByAlarm = true))
