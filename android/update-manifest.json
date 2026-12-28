@@ -11,6 +11,12 @@
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
+      "id": "cnb-release",
+      "name": "腾讯 CNB Release（国内骨干直连）",
+      "region": "cn",
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.10/lynkco-shizuku-auto-v2.0.10-arm64.apk"
+    },
+    {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
