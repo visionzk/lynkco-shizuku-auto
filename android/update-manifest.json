@@ -1,26 +1,20 @@
 {
   "schemaVersion": 1,
-  "versionCode": 19,
-  "versionName": "2.0.9",
+  "versionCode": 20,
+  "versionName": "2.0.10",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-28T14:46:46Z",
-  "releaseNotes": "Android 2.0.9｜修复单时段预约充电无法重新开启的问题\n\n• 如果领克 App 只提供一组时段，设置每日预约时，请在「车控 → 充电管理」选择「每日预约（单时段）」，核对时间后保存。单次预约仍按单次设置。\n• 保存单时段每日预约前会重新核对原车时段。若计划发生变化，应用会提示刷新，避免误改其他预约。\n• 领克提示已有指令在执行时，应用会提醒稍后核对。等待回执期间会继续查询进度，避免重复提交。请以「原车已回读确认」为准。\n\n本次修复适用于 Android 单机直连（含抓 Token 模式）。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.9-arm64.apk",
-  "sha256": "8c80c3ef111be40c45fb9fe1f6068b2ef7665fd4525b13caf6630dcc141c193c",
-  "bytes": 20379178,
+  "publishedAtIso": "2026-12-28T15:15:07Z",
+  "releaseNotes": "Android 2.0.10｜原车提醒和哨兵报警\n\n• 打开「服务 → 通知」即可查看默认车辆的原车消息，按提醒或报警筛选。直接使用轻云签当前登录，无需同时登录领克 App。\n• 「原车消息推送」默认关闭。开启并允许系统通知后，手机会定期检查并提示新消息，自动去重。首次同步只加载历史，不补发通知。\n• 前台服务正常运行时约每 30 秒查询一次。系统省电、网络和服务端限流可能导致延迟。\n\n单机直连需配置 GRIC 车联服务。端云联动请先将服务端升级到 2.0.5 或更高版本，并解锁隐私库。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.10-arm64.apk",
+  "sha256": "dd0ece7dc77d300436e76e62821c4e9298e8155088b190fdb9e65742f0068c31",
+  "bytes": 20428442,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
-    {
-      "id": "cnb-release",
-      "name": "腾讯 CNB Release（国内骨干直连）",
-      "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk"
-    },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.10/lynkco-shizuku-auto-v2.0.10-arm64.apk"
     }
   ]
 }
