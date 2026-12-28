@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "versionCode": 15,
-  "versionName": "2.0.5",
+  "versionCode": 16,
+  "versionName": "2.0.6",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-28T01:12:23Z",
-  "releaseNotes": "Android 2.0.5｜独立测试分享与定时自检\n\n• 单机直连可在「服务」或向导「一键试跑验收」点「仅测试分享」。确认后先核对当天进度，再按需尝试一次分享，不提交签到，不改每日设置。遇到验证时请按领克 App 提示处理。分享内容需在当日被浏览，奖励以领克 App 为准。\n• 固定时间与动态错峰分开设置。错峰时段内开启会优先选择今天剩余的时间，重启应用或修改其他设置时保留已登记的时间。\n• 「设置 → 本机定时闹钟与后台保活」新增「1 分钟定时自检」，只测试闹钟和后台启动。执行日志区分手动、定时、重试、待验证和当日已完成跳过。\n\n从 2.0.4 升级后，请核对当前选择的定时模式。如果旧版已切回固定时间，可重新选择需要的错峰时段。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.5-arm64.apk",
-  "sha256": "f4194508a94a1622e75d14986654c7c7910ef4515eafa76754f1dbaef91d023a",
+  "publishedAtIso": "2026-12-28T02:07:33Z",
+  "releaseNotes": "Android 2.0.6｜修复未插枪时误显示预约充电\n\n• 「爱车」首页分开展示充电状态和预约时段。设置了跨夜预约，未插枪时仍显示「未插枪」，预约时段单独保留。\n• 首页、车控和车辆详情统一显示实时状态，可区分已插枪未充电、预约待充、充电中、超充中、充电完成、电池预热、充电故障及对外放电。\n• 修复拔枪后旧数据导致的误判，仅在充电时显示功率和剩余时间。车况信息不足时显示「状态未知」。\n\n升级后请刷新一次车况，无需重新设置预约。使用端云联动的用户请同步升级服务端至 2.0.3。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.6-arm64.apk",
+  "sha256": "1f672c03b20a40cdc4ef2050d496c7b5b3cdc9a0b9f607a503d8e77ec8afcdca",
   "bytes": 20346410,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
@@ -14,13 +14,13 @@
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.5/lynkco-shizuku-auto-v2.0.5-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.6/lynkco-shizuku-auto-v2.0.6-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.5/lynkco-shizuku-auto-v2.0.5-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.6/lynkco-shizuku-auto-v2.0.6-arm64.apk"
     }
   ]
 }
