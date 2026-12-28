@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 14,
-  "versionName": "2.0.4",
+  "versionCode": 15,
+  "versionName": "2.0.5",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-27T23:44:51Z",
-  "releaseNotes": "Android 2.0.4｜改进预约充电与签到、分享核对\n\n• 预约充电区分「插枪后开始」和固定时段，保存时核对车辆返回的预约分组、开始方式与时间。健康充电分开展示开关读数和指令回执，支持查询原指令。\n• 「服务」新增今日任务核对。签到、分享、能量体和 Co 积分分别显示。直连查验明确未签到时，可单独补当天签到。\n• 直连和云端联动区分分享待验证、已上报和任务完成。遇到验证或回执不明确时，避免重复提交。\n\n「分享热爱」要求车主当日首次分享内容且当日被浏览，验证与奖励以领克 App 为准。车辆回传因车型而异，保存预约后请对照领克端核对。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.4-arm64.apk",
-  "sha256": "d5ae9830769f2deec574a5395a4ca13a9fea2d7d2211930b65e8607ae9a6c19f",
-  "bytes": 20313642,
+  "publishedAtIso": "2026-12-28T01:12:23Z",
+  "releaseNotes": "Android 2.0.5｜独立测试分享与定时自检",
+  "apkFile": "lynkco-shizuku-auto-v2.0.5-arm64.apk",
+  "sha256": "f4194508a94a1622e75d14986654c7c7910ef4515eafa76754f1dbaef91d023a",
+  "bytes": 20346410,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.4/lynkco-shizuku-auto-v2.0.4-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.5/lynkco-shizuku-auto-v2.0.5-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.4/lynkco-shizuku-auto-v2.0.4-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.5/lynkco-shizuku-auto-v2.0.5-arm64.apk"
     }
   ]
 }
