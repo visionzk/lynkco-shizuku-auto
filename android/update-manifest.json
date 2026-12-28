@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 18,
-  "versionName": "2.0.8",
+  "versionCode": 19,
+  "versionName": "2.0.9",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-28T14:07:17Z",
-  "releaseNotes": "Android 2.0.8｜修复单机直连关闭预约充电后无法重新开启的问题\n\n• 关闭预约后，刷新车况或重启应用时会核对同一辆车的定时器和分组，避免重新开启时选错时段。\n• 有多条已关闭的预约时，请在「车控 → 充电管理」中点选要开启的预约，核对时段后保存。若原车计划已变化，应用会提示刷新。\n• 保存结果会显示开启或关闭的目标，并区分「已请求」与「原车已回读确认」。若暂未确认，请下拉刷新并在领克 App 中核对，避免重复下发。\n\n本次修复适用于 Android 单机直连（含抓 Token 模式）。已通过模拟测试，尚未实车验证。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.8-arm64.apk",
-  "sha256": "e745827187f2e500ab59a9c50ddad9cabcb9168128e8cccb8b06ec1b671ebab9",
-  "bytes": 20362794,
+  "publishedAtIso": "2026-12-28T14:46:46Z",
+  "releaseNotes": "Android 2.0.9｜修复单时段预约充电无法重新开启的问题\n\n• 如果领克 App 只提供一组时段，设置每日预约时，请在「车控 → 充电管理」选择「每日预约（单时段）」，核对时间后保存。单次预约仍按单次设置。\n• 保存单时段每日预约前会重新核对原车时段。若计划发生变化，应用会提示刷新，避免误改其他预约。\n• 领克提示已有指令在执行时，应用会提醒稍后核对。等待回执期间会继续查询进度，避免重复提交。请以「原车已回读确认」为准。\n\n本次修复适用于 Android 单机直连（含抓 Token 模式）。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.9-arm64.apk",
+  "sha256": "8c80c3ef111be40c45fb9fe1f6068b2ef7665fd4525b13caf6630dcc141c193c",
+  "bytes": 20379178,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.8/lynkco-shizuku-auto-v2.0.8-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.8/lynkco-shizuku-auto-v2.0.8-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.9/lynkco-shizuku-auto-v2.0.9-arm64.apk"
     }
   ]
 }
