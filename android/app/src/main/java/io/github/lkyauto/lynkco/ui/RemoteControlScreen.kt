@@ -1294,14 +1294,32 @@ private fun MistChargeManagementSection(
     val savedEnabled = charging?.bookingEnabled == true || charging?.isScheduledCharging == true ||
         charging?.chargePhaseCode == "scheduled" ||
         (charging?.bookingEnabled == null && !charging?.scheduledStart.isNullOrBlank())
-    val savedStart = normalizeClockTime(charging?.scheduledStart).orEmpty()
-    val savedEnd = normalizeClockTime(charging?.scheduledEnd).orEmpty()
-    val groupId = charging?.bookingGroupId ?: 1
+    fun BookingChargeConfig.targetKey() = observedTimerId?.let { "timer/$it" } ?: if (observedGroup) "group/$groupId" else "new"
+    fun BookingChargeConfig.targetLabel() = if (observedTimerId != null) "每日定时器 $observedTimerId" else "多时段分组 $groupId"
+    val options = charging?.inactiveBookingOptions.orEmpty()
+    val original = BookingChargeConfig(
+        enabled = savedEnabled,
+        startTime = normalizeClockTime(charging?.scheduledStart).orEmpty(),
+        endTime = normalizeClockTime(charging?.scheduledEnd).orEmpty(),
+        groupId = charging?.bookingGroupId ?: 1,
+        observedGroup = charging?.bookingGroupId != null,
+        observedTimerId = charging?.bookingTimerId,
+        priorityToSoc = charging?.bookingPriorityToSoc == true
+    )
+    val originalKey = "$vehicleKey/${charging?.bookingSource}/${original.targetKey()}"
+    val optionKeys = options.map { it.targetKey() }.toSet()
+    var selectedTarget by rememberSaveable(originalKey, optionKeys) {
+        mutableStateOf<String?>(null)
+    }
+    val selection = options.firstOrNull { it.targetKey() == selectedTarget }
+    val plan = selection ?: original
+    val savedStart = plan.startTime
+    val savedEnd = plan.endTime
     val savedRepeat = charging?.bookingRepeat != false
-    val savedPriority = charging?.bookingPriorityToSoc == true
-    val key = "$vehicleKey/${charging?.bookingSource}/$groupId/${charging?.bookingTimerId}"
+    val savedPriority = plan.priorityToSoc
+    val key = "$originalKey/${plan.targetKey()}"
     // An older or partial refresh must never replace a time the user is editing.
-    var editedEnabled by rememberSaveable(key) { mutableStateOf<Boolean?>(null) }
+    var editedEnabled by rememberSaveable(originalKey, optionKeys) { mutableStateOf<Boolean?>(null) }
     var editedStart by rememberSaveable(key) { mutableStateOf<String?>(null) }
     var editedEnd by rememberSaveable(key) { mutableStateOf<String?>(null) }
     var editedRepeat by rememberSaveable(key) { mutableStateOf<Boolean?>(null) }
@@ -1311,6 +1329,8 @@ private fun MistChargeManagementSection(
     val bookingEnd = editedEnd ?: savedEnd
     val bookingRepeat = editedRepeat ?: savedRepeat
     val bookingPrioritySoc = editedPriority ?: savedPriority
+    val submitRepeat = if (bookingEnabled) bookingRepeat else savedRepeat
+    val needsTarget = bookingRepeat && options.isNotEmpty() && selection == null
     fun resetDraft() {
         editedEnabled = null
         editedStart = null
@@ -1326,7 +1346,7 @@ private fun MistChargeManagementSection(
     val end = normalizeClockTime(bookingEnd)
     val startValid = start != null
     val endValid = end != null && end != start
-    val canSave = !busy && if (bookingEnabled) startValid && endValid else
+    val canSave = !busy && !needsTarget && if (bookingEnabled) startValid && endValid else
         savedEnabled && (savedStart.isNotBlank() || charging?.bookingStartOnPlug == true) && savedEnd.isNotBlank()
     val draftChanged = bookingEnabled != savedEnabled || bookingStart != savedStart || bookingEnd != savedEnd ||
         bookingRepeat != savedRepeat || bookingPrioritySoc != savedPriority
@@ -1525,21 +1545,18 @@ private fun MistChargeManagementSection(
                         text = "填入并启用 ${vr.startTime}–${vr.endTime}",
                         active = true,
                         activeColor = colors.accent,
-                        enabled = !busy,
+                        enabled = !busy && !needsTarget,
                         onClick = {
                             editedStart = vr.startTime
                             editedEnd = vr.endTime
                             editedEnabled = true
                             onSaveBooking(
-                                BookingChargeConfig(
+                                plan.copy(
                                     enabled = true,
                                     startTime = vr.startTime,
                                     endTime = vr.endTime,
                                     priorityToSoc = bookingPrioritySoc,
-                                    repeat = bookingRepeat,
-                                    groupId = groupId,
-                                    observedTimerId = charging?.bookingTimerId,
-                                    observedGroup = charging?.bookingGroupId != null
+                                    repeat = bookingRepeat
                                 )
                             )
                         }
@@ -1550,6 +1567,33 @@ private fun MistChargeManagementSection(
             }
 
             Text(readback, color = colors.ink, fontSize = 12.sp, lineHeight = 18.sp)
+            if (options.isNotEmpty() && bookingRepeat) {
+                Text("点选要开启的预约，核对时段后保存", fontSize = 11.sp, color = colors.muted)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (option in options) {
+                        val clock = if (option.startTime.isNotEmpty() && option.endTime.isNotEmpty())
+                            " · ${option.startTime}–${option.endTime}" else ""
+                        HairlineTogglePill(
+                            text = option.targetLabel() + clock,
+                            active = option.targetKey() == selection?.targetKey(),
+                            activeColor = colors.accent,
+                            enabled = !busy,
+                            onClick = {
+                                selectedTarget = option.targetKey()
+                                editedEnabled = true
+                            }
+                        )
+                    }
+                }
+            }
+            val target = when {
+                !submitRepeat -> "单次预约"
+                plan.observedTimerId != null || plan.observedGroup -> plan.targetLabel()
+                else -> null
+            }
+            if (!needsTarget && target != null && (bookingEnabled || savedEnabled)) {
+                Text("保存将${if (bookingEnabled) "开启" else "关闭"} · $target", fontSize = 12.sp, color = colors.muted)
+            }
             if (!charging?.chargeReadbackSummary.isNullOrBlank()) {
                 Text(
                     if (showChargeDetails) "收起充电回读" else "查看充电回读",
@@ -1608,7 +1652,7 @@ private fun MistChargeManagementSection(
             ) {
                 OutlinedTextField(
                     value = bookingStart,
-                    enabled = bookingEnabled && !busy,
+                    enabled = bookingEnabled && !busy && !needsTarget,
                     onValueChange = { editedStart = it.replace('：', ':').take(5) },
                     label = { Text("开始", fontSize = 11.sp) },
                     isError = bookingEnabled && !startValid && bookingStart.isNotBlank(),
@@ -1618,7 +1662,7 @@ private fun MistChargeManagementSection(
                 )
                 OutlinedTextField(
                     value = bookingEnd,
-                    enabled = bookingEnabled && !busy,
+                    enabled = bookingEnabled && !busy && !needsTarget,
                     onValueChange = { editedEnd = it.replace('：', ':').take(5) },
                     label = { Text("结束", fontSize = 11.sp) },
                     isError = bookingEnabled && !endValid && bookingEnd.isNotBlank(),
@@ -1628,9 +1672,12 @@ private fun MistChargeManagementSection(
                 )
             }
 
-            if (!bookingEnabled && !savedEnabled) {
+            if (needsTarget) {
+                Text(if (options.size == 1) "其他预约编号不完整，请核对上方可选的预约。"
+                    else "有多条已关闭的预约，请先在上方选择一条。", fontSize = 11.sp, color = colors.muted)
+            } else if (!bookingEnabled && !savedEnabled) {
                 Text("请先开启预约窗口，再设定时段并保存。", fontSize = 11.sp, color = colors.muted)
-            } else if (bookingEnabled && charging?.bookingStartOnPlug == true && bookingStart.isBlank()) {
+            } else if (bookingEnabled && plan.targetKey() == original.targetKey() && charging?.bookingStartOnPlug == true && bookingStart.isBlank()) {
                 Text("当前为插枪后开始。填写开始时间并保存，可改为定时开始。", fontSize = 11.sp, color = colors.muted)
             } else if (bookingEnabled && (!startValid || !endValid)) {
                 Text("请输入不同的起止时间，例如 22:00 到 08:00。", fontSize = 11.sp, color = colors.alertText)
@@ -1646,7 +1693,7 @@ private fun MistChargeManagementSection(
                     enabled = bookingEnabled && !busy,
                     onClick = { editedRepeat = !bookingRepeat }
                 )
-                if (charging?.bookingSource != "每日" && bookingRepeat) {
+                if (!needsTarget && plan.observedTimerId == null && (plan.observedGroup || charging?.bookingSource != "每日") && bookingRepeat) {
                     HairlineTogglePill(
                         text = if (bookingPrioritySoc) "优先目标电量: 开" else "优先目标电量: 关",
                         active = bookingPrioritySoc,
@@ -1671,15 +1718,12 @@ private fun MistChargeManagementSection(
                         role = Role.Button
                     ) {
                         onSaveBooking(
-                            BookingChargeConfig(
+                            plan.copy(
                                 enabled = bookingEnabled,
                                 startTime = if (bookingEnabled) start ?: savedStart else savedStart,
                                 endTime = if (bookingEnabled) end ?: savedEnd else savedEnd,
                                 priorityToSoc = bookingPrioritySoc,
-                                repeat = if (bookingEnabled) bookingRepeat else charging?.bookingRepeat != false,
-                                groupId = groupId,
-                                observedTimerId = charging?.bookingTimerId,
-                                observedGroup = charging?.bookingGroupId != null
+                                repeat = submitRepeat
                             )
                         )
                     },
@@ -1688,6 +1732,7 @@ private fun MistChargeManagementSection(
                 Text(
                     text = when {
                         bookingSaving -> "正在下发并核对…"
+                        needsTarget -> "请先选择预约"
                         bookingEnabled -> "保存并启用预约"
                         savedEnabled -> "关闭原车预约"
                         else -> "预约窗口未开启"

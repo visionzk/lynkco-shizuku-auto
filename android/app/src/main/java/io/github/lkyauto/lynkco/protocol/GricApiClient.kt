@@ -224,7 +224,8 @@ class GricApiClient(
     suspend fun fetchCoreAndExtended(
         gricSecret: String,
         lynkcoAppsecret: String = "",
-        includeExtended: Boolean = true
+        includeExtended: Boolean = true,
+        previousSnapshot: VehicleSnapshot? = null
     ): GricSnapshotData {
         val cleanedSecret = gricSecret.trim()
         if (cleanedSecret.isEmpty()) {
@@ -648,7 +649,8 @@ class GricApiClient(
                     chargingPlanData = extResults["gric_charge_plan_new"],
                     oncePlanData = extResults["gric_charge_once_plan"],
                     timerPlanData = timerPlan,
-                    widgetStatusData = extResults["gric_widget_status"]
+                    widgetStatusData = extResults["gric_widget_status"],
+                    previousBooking = previousSnapshot?.bookingForVehicle(chosen.vin)
                 )
             } else {
                 vehicleStatus
@@ -959,7 +961,8 @@ class GricApiClient(
         lynkcoAppsecret: String = "",
         vehicle: GricVehicleSummary? = null,
         includeChargingMeta: Boolean = true,
-        chargeReadMode: ChargeReadMode = ChargeReadMode.DEFAULT
+        chargeReadMode: ChargeReadMode = ChargeReadMode.DEFAULT,
+        previousSnapshot: VehicleSnapshot? = null
     ): GricSnapshotData {
         val cleanedSecret = gricSecret.trim()
         val epStatuses = linkedMapOf<String, EndpointCallStatus>()
@@ -1046,7 +1049,8 @@ class GricApiClient(
                     }
                     for ((key, task) in tasks) chargeMeta[key] = task.await() ?: JsonNull
                 }
-                val checkTimer = chargeReadMode == ChargeReadMode.DAILY_V1 || chargeReadMode == ChargeReadMode.HEALTH ||
+                // An unplugged car with a stopped timer has no live reservation signal.
+                val checkTimer = includeChargingMeta || chargeReadMode == ChargeReadMode.DAILY_V1 || chargeReadMode == ChargeReadMode.HEALTH ||
                     checkReservation || ChargeBookings.parsePlan(chargeMeta["charging_plan"])?.active == true
                 val timerPlan = if (checkTimer && ChargeBookings.needsTimerRead(ChargeBookings.parse(chargeMeta["booking_charge"]))) {
                     readMeta(EP_GRIC_CHARGE_PLAN_NEW, ChargeBookings.TIMER_TYPE)
@@ -1060,7 +1064,8 @@ class GricApiClient(
                     chargingPlanData = chargeMeta["charging_plan"],
                     oncePlanData = chargeMeta["once_charging_plan"],
                     latestSocData = chargeMeta["latest_soc"],
-                    preferOnce = once
+                    preferOnce = once,
+                    previousBooking = previousSnapshot?.bookingForVehicle(chosen.vin)
                 )
             }
             val chgExt = JsonObject(chargeMeta)
@@ -1208,25 +1213,24 @@ class GricApiClient(
             val timer = if (request.repeat && ChargeBookings.needsTimerRead(previous)) {
                 readDaily(ChargeBookings.TIMER_TYPE)
             } else null
-            val daily = ChargeBookings.dailyPlan(standard, timer)
-            val dailyType = if (timer != null && daily === timer) ChargeBookings.TIMER_TYPE else 1
-            val useDaily = daily?.primary?.let { timerSlot ->
-                timerSlot.partialTimer || (timerSlot.hasWindow &&
-                    (daily.active || previous?.primary == null && timerSlot.enabled == false))
-            } == true
+            val dailySource = ChargeBookings.dailyPlan(standard, timer)
+            val dailyType = if (timer != null && dailySource === timer) ChargeBookings.TIMER_TYPE else 1
+            val daily = dailySource?.preferDisabled(timerId = request.observedTimerId)
+            val useDaily = ChargeBookings.preferDaily(previous, daily, request.observedTimerId,
+                request.groupId.takeIf { request.observedGroup })
             if (!useDaily && current?.isOk() == true && previous == null &&
                 (current.dataElement as? JsonObject)?.isNotEmpty() == true
             ) {
                 return BookingChargeResult(message = "无法识别原车预约分组，已保留原设置，请下拉刷新后再试")
             }
-            if (useDaily && daily.slots.count { it.enabled == true } > 1) {
+            if (useDaily && daily != null && daily.slots.count { it.enabled == true } > 1) {
                 return BookingChargeResult(message = "原车存在多个每日计划，无法确认要修改哪一组，未下发")
             }
             val bookings = previous ?: ChargeBookings(emptyList(), null)
             val group = bookings.targetId(request.groupId)
             val existing = if (useDaily) daily?.primary else bookings.forGroup(group)
             if (request.repeat && request.observedTimerId != null &&
-                (!useDaily || request.observedTimerId != existing?.timerId)) {
+                (!useDaily || request.observedTimerId != existing?.timerId || daily?.forTimer(request.observedTimerId) == null)) {
                 return BookingChargeResult(message = "原车定时器已变化或暂时无法读取，未下发。请刷新后再编辑")
             }
             if (request.repeat && request.observedGroup &&
@@ -1236,33 +1240,35 @@ class GricApiClient(
             if (stopPlug && existing?.onPlug != true) {
                 return BookingChargeResult(message = "原车开始方式已变化，未关闭预约。请刷新核对")
             }
+            val requested = if (request.enabled) "开启预约 $start–$end" else "关闭预约"
             var version = "v2"
             var response = if (!useDaily && current?.isOk() == true) {
                 send(EP_GRIC_CHARGE_SET_BOOKING_V2, bookings.v2Payload(request))
             } else null
             if (response == null || (!response.isOk() && canUseAlternatePlanApi(response))) {
                 if ((stopPlug && !useDaily) || (request.repeat && request.observedGroup)) {
-                    return BookingChargeResult(message = "原车未接受此分组的更改，请在领克 App 核对")
+                    return BookingChargeResult(message = "多时段分组 $group · 原车未接受$requested，请在领克 App 核对")
                 }
                 version = "v1"
                 response = send(EP_GRIC_CHARGE_SET_PLAN_V1, bookingV1Payload(request, daily?.primary))
             }
-            if (!response.isOk()) {
-                return BookingChargeResult(
-                    protocolVersion = version,
-                    message = formatRespError(response).ifEmpty { "预约充电设置失败" }
-                )
-            }
-            val sid = RemoteControlEngine.dispatchReference(response)
-            val requested = if (request.enabled) "$start–$end" else "关闭预约"
+            val expectedTimer = daily?.primary?.timerId.takeIf { version == "v1" && request.repeat }
             val source = when {
-                version == "v2" -> "多时段"
+                version == "v2" -> "多时段分组 $group"
+                expectedTimer != null -> "每日定时器 $expectedTimer"
                 request.repeat -> "每日"
                 else -> "单次"
             }
-            val expectedTimer = daily?.primary?.timerId.takeIf { version == "v1" && request.repeat }
-            fun readSlot(plan: ChargeBookings?): ChargeSlot? =
-                if (version == "v2") plan?.forGroup(group) else plan?.forTimer(expectedTimer)
+            if (!response.isOk()) {
+                val reason = formatRespError(response).ifEmpty { "原车未接受设置" }
+                return BookingChargeResult(protocolVersion = version, message = "$source · $requested 失败，$reason")
+            }
+            val sid = RemoteControlEngine.dispatchReference(response)
+            fun readSlot(plan: ChargeBookings?): ChargeSlot? = when {
+                version != "v2" -> plan?.forTimer(expectedTimer)
+                existing?.id != null -> plan?.slots?.singleOrNull { it.id == group }
+                else -> plan?.forGroup(group)
+            }
             val accepted = BookingChargeResult(
                 ok = true, protocolVersion = version, sessionId = sid,
                 commandStatus = if (sid.isBlank()) "submitted" else "processing",
@@ -1290,7 +1296,7 @@ class GricApiClient(
                 }
                 if (result.status == "failed" || result.status == "timeout" || response.dataElement == JsonPrimitive(false)) {
                     val reason = SecretMasker.redact(result.message.ifBlank { "原车未执行预约充电指令" }).take(120)
-                    return accepted.copy(ok = false, commandStatus = "failed", message = reason)
+                    return accepted.copy(ok = false, commandStatus = "failed", message = "$source · $requested 失败，$reason")
                 }
                 // A type-6 timer can appear for the first time after the write.
                 // A cached type-1 clock is insufficient if the setter's own timer is now present.
@@ -1310,8 +1316,8 @@ class GricApiClient(
                     actual.slots.isEmpty() && (payload as? JsonObject)?.get("settings") is JsonArray
                 if (off || (slot?.matches(request) == true &&
                         (version != "v2" || actual.priority == null || actual.priority == request.priorityToSoc))) {
-                    val time = if (request.enabled) "$start–$end" else "已关闭"
-                    return accepted.copy(commandStatus = "verified", message = "原车已回读确认，预约充电$time")
+                    val state = if (request.enabled) "已开启 $start–$end" else "已关闭"
+                    return accepted.copy(commandStatus = "verified", message = "$source · 原车已回读确认，预约充电$state")
                 }
             }
             val actual = readSlot(last)

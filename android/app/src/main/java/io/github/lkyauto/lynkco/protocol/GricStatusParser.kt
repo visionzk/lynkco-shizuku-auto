@@ -968,7 +968,8 @@ object GricStatusParser {
         oncePlanData: JsonElement? = null,
         preferOnce: Boolean = false,
         timerPlanData: JsonElement? = null,
-        widgetStatusData: JsonElement? = null
+        widgetStatusData: JsonElement? = null,
+        previousBooking: VehicleChargingStatus? = null
     ): VehicleGricStatus {
         var chg = status.charging
         val qrObj = (qrvsData as? JsonObject)?.let { (it["data"] as? JsonObject) ?: it }
@@ -994,13 +995,17 @@ object GricStatusParser {
         val signal = if (reportedHealth.size > 1 || chg.healthChargingSignal == HEALTH_CONFLICT) HEALTH_CONFLICT
             else chg.healthChargingSignal.ifBlank { unknownHealthSignal(sources) }
         val health = reportedHealth.singleOrNull()?.takeUnless { signal == HEALTH_CONFLICT }
-        val v2 = ChargeBookings.parse(bookingChargeData)
+        val groupId = previousBooking?.bookingGroupId
+        val timerId = previousBooking?.bookingTimerId
+        val v2 = ChargeBookings.parse(bookingChargeData)?.preferDisabled(groupId = groupId)
         val standard = ChargeBookings.parsePlan(chargingPlanData)
         val timer = ChargeBookings.parsePlan(timerPlanData)
-        val daily = ChargeBookings.dailyPlan(standard, timer)
+        val dailySource = ChargeBookings.dailyPlan(standard, timer)
+        val daily = dailySource?.preferDisabled(timerId = timerId)
         val once = ChargeBookings.parsePlan(oncePlanData, repeat = false)
-        val choices = if (preferOnce) listOf("单次" to once, "多时段" to v2, "每日" to daily)
-            else listOf("多时段" to v2, "每日" to daily, "单次" to once)
+        val recurring = if (ChargeBookings.preferDaily(v2, daily, timerId, groupId))
+            listOf("每日" to daily, "多时段" to v2) else listOf("多时段" to v2, "每日" to daily)
+        val choices = if (preferOnce) listOf("单次" to once) + recurring else recurring + ("单次" to once)
         // A disabled placeholder in getBookingCharge must not mask an enabled daily timer.
         val selected = choices.firstOrNull {
             it.second?.activeWindow == true || it.second?.primary?.partialTimer == true
@@ -1031,7 +1036,7 @@ object GricStatusParser {
             }
             daily?.primary?.let { entry ->
                 val fields = listOfNotNull(
-                    if (daily === timer) "类型 6" else "类型 1",
+                    if (dailySource === timer) "类型 6" else "类型 1",
                     entry.timerId?.let { "定时器 $it" },
                     entry.model?.let { "模式 $it" }
                 )
@@ -1062,6 +1067,8 @@ object GricStatusParser {
             bookingStartOnPlug = showWindow && slot?.onPlug == true,
             scheduledStart = if (showWindow) slot?.start.orEmpty() else chg.scheduledStart,
             scheduledEnd = if (showWindow) slot?.end.orEmpty() else chg.scheduledEnd,
+            inactiveBookingOptions = if (showWindow && slot?.enabled == false && (booking === v2 || booking === daily))
+                ChargeBookings.inactiveOptions(v2, daily) else emptyList(),
             chargeReadbackSummary = summary
         )
         return status.copy(charging = chg)

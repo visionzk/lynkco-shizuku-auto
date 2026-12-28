@@ -251,7 +251,8 @@ class VehicleController(
                 lynkcoAppsecret = config.lynkcoAppsecret,
                 vehicle = selected,
                 includeChargingMeta = true,
-                chargeReadMode = readMode
+                chargeReadMode = readMode,
+                previousSnapshot = baseSnap
             )
             if (!fast.ok || fast.vehicleStatus == null) {
                 val safeErr = SecretMasker.redact(fast.message.ifEmpty { "极速车况刷新失败" })
@@ -350,7 +351,8 @@ class VehicleController(
                 gricApiClient.fetchCoreAndExtended(
                     gricSecret = config.gricSecret,
                     lynkcoAppsecret = config.lynkcoAppsecret,
-                    includeExtended = true
+                    includeExtended = true,
+                    previousSnapshot = _uiState.value.snapshot ?: vehicleCacheStore.load().lastVehicleSnapshot
                 )
             } else {
                 GricSnapshotData(

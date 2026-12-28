@@ -107,12 +107,24 @@ internal data class ChargeSlot(
 internal data class ChargeBookings(
     val slots: List<ChargeSlot>,
     val priority: Boolean?,
-    val repeat: Boolean = true
+    val repeat: Boolean = true,
+    private val preferred: ChargeSlot? = null
 ) {
     val primary = slots.firstOrNull { it.enabled == true && it.hasWindow }
-        ?: slots.firstOrNull { it.enabled == true } ?: slots.firstOrNull()
+        ?: slots.firstOrNull { it.enabled == true } ?: preferred
+        ?: slots.firstOrNull { it.hasWindow } ?: slots.firstOrNull()
     val active get() = primary?.enabled == true
     val activeWindow get() = active && primary?.hasWindow == true
+
+    // A previous ID can break a tie between disabled slots. Never reuse cached
+    // times, override a live reservation or change the order of the write payload.
+    fun preferDisabled(groupId: Int? = null, timerId: String? = null): ChargeBookings {
+        if (active || (groupId == null && timerId == null)) return this
+        val match = slots.singleOrNull {
+            if (timerId != null) it.timerId == timerId else it.id == groupId
+        } ?: return this
+        return if (match.enabled == false) copy(preferred = match) else this
+    }
 
     fun summary(): String = when {
         slots.isEmpty() -> "未返回时段"
@@ -124,7 +136,7 @@ internal data class ChargeBookings(
         else -> "状态未知"
     }
 
-    fun forGroup(id: Int): ChargeSlot? = slots.firstOrNull { it.id == id }
+    fun forGroup(id: Int): ChargeSlot? = slots.singleOrNull { it.id == id }
         ?: slots.singleOrNull()?.takeIf { it.id == null }
 
     fun forTimer(timerId: String?): ChargeSlot? = if (timerId == null) primary
@@ -168,8 +180,50 @@ internal data class ChargeBookings(
         // is inactive, read the same business type that setChargingPlan uses.
         fun needsTimerRead(v2: ChargeBookings?): Boolean = v2?.activeWindow != true
 
+        // Use the same rule in the editor and just before dispatch. On cars
+        // exposing both APIs, stopping the daily timer must not redirect the
+        // next start to a dormant v2 group.
+        fun preferDaily(v2: ChargeBookings?, daily: ChargeBookings?, timerId: String?, groupId: Int?): Boolean {
+            val slot = daily?.primary ?: return false
+            if (v2?.activeWindow == true) return false
+            if (daily.active) return slot.hasWindow || slot.partialTimer
+            if (v2?.active == true || slot.enabled != false || groupId != null) return false
+            if (timerId != null) return slot.timerId == timerId
+            return v2?.primary == null || (!v2.primary.hasWindow && slot.hasWindow && slot.timerId != null)
+        }
+
+        fun inactiveOptions(v2: ChargeBookings?, daily: ChargeBookings?): List<BookingChargeConfig> {
+            val groups = v2?.slots.orEmpty()
+            val timers = daily?.slots.orEmpty()
+            if (groups.any { it.enabled != false } || timers.any { it.enabled != false }) return emptyList()
+            // A v2 write resubmits every group. Reject incomplete or duplicate
+            // group identities here, just as v2Payload does before dispatch.
+            val validGroups = groups.mapNotNull { it.id }.distinct().size == groups.size
+            val uniqueTimers = timers.groupBy { it.timerId }.values.mapNotNull { it.singleOrNull() }
+            val options = buildList {
+                if (validGroups) for (slot in groups) {
+                    val id = slot.id ?: continue
+                    add(BookingChargeConfig(enabled = false, groupId = id, observedGroup = true,
+                        startTime = slot.start.orEmpty(), endTime = slot.end.orEmpty(), priorityToSoc = v2?.priority == true))
+                }
+                for (slot in uniqueTimers) {
+                    val timer = slot.timerId ?: continue
+                    add(BookingChargeConfig(enabled = false, observedTimerId = timer,
+                        startTime = slot.start.orEmpty(), endTime = slot.end.orEmpty()))
+                }
+            }
+            // When one API supplies unusable IDs, keep the other API's single
+            // identifiable option selectable instead of defaulting to group 1.
+            return if (options.size > 1 || options.size < groups.size + timers.size) options else emptyList()
+        }
+
         fun dailyPlan(standard: ChargeBookings?, timer: ChargeBookings?): ChargeBookings? {
             if (timer?.primary?.partialTimer == true) return timer
+            // Type 1 can still mirror the old start after type 6 confirms a stop.
+            // Only supersede that mirror for the very same identified timer.
+            val id = standard?.primary?.timerId
+            if (id != null && timer?.forTimer(id)?.enabled == false &&
+                standard.slots.count { it.enabled == true } <= 1) return timer
             val plans = listOfNotNull(timer, standard)
             return plans.firstOrNull { it.activeWindow } ?: plans.firstOrNull { it.active }
                 ?: plans.firstOrNull { it.primary?.hasWindow == true } ?: plans.firstOrNull()
@@ -211,10 +265,16 @@ internal data class ChargeBookings(
                 else -> return null
             }
             // A target-SOC response or generic success envelope alone is not a reservation.
-            val timers = slots.filter { it.start != null || it.end != null || it.onPlug }
+            val timers = slots.filter { it.start != null || it.end != null || it.onPlug ||
+                (repeat && it.timerId != null && it.enabled == false) }
             return if (timers.isEmpty()) null else ChargeBookings(timers, null, repeat)
         }
     }
+}
+
+internal fun VehicleSnapshot.bookingForVehicle(vin: String): VehicleChargingStatus? {
+    val previous = gricVehicleDetail ?: gricVehicles.firstOrNull { it.defaultCarFlag } ?: gricVehicles.firstOrNull()
+    return gricVehicleStatus?.charging?.takeIf { vin.isNotBlank() && previous?.vin == vin }
 }
 
 internal fun bookingV1Payload(config: BookingChargeConfig, existing: ChargeSlot? = null): String = buildJsonObject {

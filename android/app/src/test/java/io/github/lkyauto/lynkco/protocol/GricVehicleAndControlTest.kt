@@ -1415,6 +1415,295 @@ class GricVehicleAndControlTest {
     }
 
     @Test
+    fun reopeningAfterRefreshKeepsTheSameDailyTimerEvenWithAnInactiveGroup() = runTest {
+        lateinit var client: GricApiClient
+        val writes = mutableListOf<Pair<String, JsonObject>>()
+        var command = "start"
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST ->
+                    """{"code":"success","data":{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"0","isPluggedIn":false}}}}"""
+                GricApiClient.EP_GRIC_CHARGE_BOOKING ->
+                    """{"code":"success","data":{"settings":[{"id":1,"sts":0,"startTime":"22:00","endTime":"06:00"}]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> if (req.requestUrl?.queryParameter("bizType") == "6")
+                    """{"code":"success","data":{"timerId":"5","command":"$command","startTime":"21:30","endTime":"08:00","target":85}}"""
+                else """{"code":"success","data":{"targetSoc":85}}"""
+                GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2 -> {
+                    val body = json.parseToJsonElement(req.body.readUtf8()).jsonObject
+                    writes.add(path to body)
+                    command = body["command"]?.jsonPrimitive?.content ?: command
+                    """{"code":"success","data":{}}"""
+                }
+                else -> """{"code":"success","data":{}}"""
+            }
+        }, onClient = { client = it }) { control, clock, _ ->
+            fun controller() = VehicleController({ VehicleSnapshot(ok = true) }, client, configStore,
+                stateStore, cacheStore, clock)
+            val car = controller()
+            val first = car.refreshFastStatus(ChargeReadMode.DAILY_V1).gricVehicleStatus!!.charging
+            assertEquals("5", first.bookingTimerId)
+            val stop = control.setBookingCharge(BookingChargeConfig(enabled = false,
+                startTime = first.scheduledStart, endTime = first.scheduledEnd, observedTimerId = first.bookingTimerId))
+            assertEquals("verified", stop.commandStatus)
+            val afterStop = car.refreshFastStatus(ChargeReadMode.DAILY_V1).gricVehicleStatus!!.charging
+            val restarted = controller().apply { loadCached() }
+            val afterRefresh = restarted.refreshFastStatus().gricVehicleStatus!!.charging
+            for (read in listOf(afterStop, afterRefresh)) {
+                assertEquals(false, read.bookingEnabled)
+                assertEquals("5", read.bookingTimerId)
+                assertNull(read.bookingGroupId)
+                assertEquals("21:30", read.scheduledStart)
+                assertEquals("08:00", read.scheduledEnd)
+            }
+            val start = control.setBookingCharge(BookingChargeConfig(enabled = true,
+                startTime = afterRefresh.scheduledStart, endTime = afterRefresh.scheduledEnd,
+                observedTimerId = afterRefresh.bookingTimerId))
+            assertEquals("verified", start.commandStatus)
+            assertTrue(start.message, start.message.contains("开启"))
+            assertTrue(stop.message, stop.message.contains("关闭"))
+            assertEquals(listOf("stop", "start"), writes.map { it.second["command"]?.jsonPrimitive?.content })
+            for ((path, body) in writes) {
+                assertEquals(GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, path)
+                assertEquals("5", body["timerId"]?.jsonPrimitive?.content)
+                assertEquals("85", body["target"]?.jsonPrimitive?.content)
+                assertEquals("21:30", body["startTime"]?.jsonPrimitive?.content)
+            }
+        }
+    }
+
+    @Test
+    fun reopeningInactiveGroupDoesNotChangeTheFirstGroupInstead() = runTest {
+        lateinit var client: GricApiClient
+        val writes = mutableListOf<JsonObject>()
+        var settings = """[{"id":1,"sts":0,"startTime":"13:00","endTime":"14:00"},{"id":7,"sts":1,"startTime":"22:00","endTime":"06:00"}]"""
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":{"settings":$settings}}"""
+                GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2 -> {
+                    val body = json.parseToJsonElement(req.body.readUtf8()).jsonObject
+                    writes.add(body)
+                    settings = body.getValue("bookingDetailSetting").jsonObject.getValue("settings").toString()
+                    """{"code":"success","data":{}}"""
+                }
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW ->
+                    """{"code":"success","data":{"timerId":"5","command":"stop","startTime":"21:30","endTime":"08:00"}}"""
+                else -> """{"code":"success","data":{}}"""
+            }
+        }, onClient = { client = it }) { control, clock, _ ->
+            val car = VehicleController({ VehicleSnapshot(ok = true) }, client, configStore, stateStore, cacheStore, clock)
+            for (enable in listOf(false, true)) {
+                val read = car.refreshFastStatus().gricVehicleStatus!!.charging
+                assertEquals(!enable, read.bookingEnabled)
+                assertEquals(7, read.bookingGroupId)
+                val saved = control.setBookingCharge(BookingChargeConfig(enabled = enable, groupId = read.bookingGroupId!!,
+                    observedGroup = true, startTime = read.scheduledStart, endTime = read.scheduledEnd))
+                assertEquals("verified", saved.commandStatus)
+            }
+            assertEquals(listOf(0, 1), writes.map { body ->
+                val groups = body.getValue("bookingDetailSetting").jsonObject.getValue("settings").jsonArray
+                assertEquals(JsonPrimitive(0), groups.first().jsonObject["sts"])
+                assertEquals(JsonPrimitive(7), groups.last().jsonObject["id"])
+                groups.last().jsonObject.getValue("sts").jsonPrimitive.content.toInt()
+            })
+        }
+    }
+
+    @Test
+    fun reopeningAnExplicitlyChosenTimerCannotBeVerifiedByAnAcknowledgementAlone() = runTest {
+        val groups = """{"priorityToSoc":true,"settings":[{"id":7,"sts":0,"startTime":"13:00","endTime":"14:00"}]}"""
+        val timers = """{"timerDataList":[{"timerId":"2","command":"stop","startTime":"21:30","endTime":"07:00"},{"timerId":"5","command":"stop","startTime":"22:00","endTime":"06:00"}]}"""
+        val read = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(),
+            bookingChargeData = json.parseToJsonElement(groups), timerPlanData = json.parseToJsonElement(timers)).charging
+        assertEquals(3, read.inactiveBookingOptions.size)
+        val group = read.inactiveBookingOptions.single { it.observedGroup }
+        assertEquals(7, group.groupId)
+        assertTrue(group.priorityToSoc)
+        val option = read.inactiveBookingOptions.single { it.observedTimerId == "5" }
+        assertEquals(false, option.enabled)
+        assertEquals("22:00", option.startTime)
+        val writes = mutableListOf<Pair<String, JsonObject>>()
+        directScenario({ path, req ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":$groups}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> """{"code":"success","data":$timers}"""
+                GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY -> """{"code":"success","data":{"serviceResult":"CMD_SUCCESS"}}"""
+                else -> {
+                    writes.add(path to json.parseToJsonElement(req.body.readUtf8()).jsonObject)
+                    """{"code":"success","data":{"sessionId":"S1"}}"""
+                }
+            }
+        }) { control, _, _ ->
+            val result = control.setBookingCharge(option.copy(enabled = true))
+            assertFalse(result.ok)
+            assertEquals("unconfirmed", result.commandStatus)
+            assertTrue(result.message, result.message.contains("每日定时器 5"))
+            assertTrue(result.message, result.message.contains("已请求开启预约 22:00–06:00"))
+            assertTrue(result.message, result.message.contains("预约已关闭"))
+            val (path, body) = writes.single()
+            assertEquals(GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, path)
+            assertEquals("start", body["command"]?.jsonPrimitive?.content)
+            assertEquals("5", body["timerId"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun reopeningNeverUsesAnotherVehiclesHistoryOrOverridesANewActivePlan() {
+        val cache = VehicleSnapshot(gricVehicleDetail = GricVehicleSummary(vin = "CAR_A"),
+            gricVehicleStatus = VehicleGricStatus(charging = VehicleChargingStatus(bookingTimerId = "5")))
+        fun read(vin: String, sts: Int) = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(),
+            bookingChargeData = json.parseToJsonElement("""{"settings":[{"id":7,"sts":$sts,"startTime":"13:00","endTime":"14:00"}]}"""),
+            timerPlanData = json.parseToJsonElement("""{"timerId":"5","command":"stop"}"""),
+            previousBooking = cache.bookingForVehicle(vin)).charging
+        val stopped = read("CAR_A", 0)
+        assertEquals("5", stopped.bookingTimerId)
+        assertEquals("", stopped.scheduledStart)
+        assertEquals(7, read("CAR_B", 0).bookingGroupId)
+        val active = read("CAR_A", 1)
+        assertTrue(active.inactiveBookingOptions.isEmpty())
+        assertEquals(7, active.bookingGroupId)
+        assertNull(active.bookingTimerId)
+        assertEquals(true, active.bookingEnabled)
+    }
+
+    @Test
+    fun reopeningCannotGuessWhenATimerIsMissingDuplicatedOrReplaced() = runTest {
+        val writes = AtomicInteger()
+        var slots = ""
+        directScenario({ path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":{"settings":[{"id":1,"sts":0}]}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> """{"code":"success","data":{"timerDataList":[$slots]}}"""
+                else -> {
+                    writes.incrementAndGet()
+                    """{"code":"success","data":{}}"""
+                }
+            }
+        }) { control, _, _ ->
+            val timer = """{"timerId":"5","command":"stop","startTime":"22:00","endTime":"06:00"}"""
+            for (rows in listOf("", "$timer,$timer", timer.replace("5", "3"))) {
+                slots = rows
+                val result = control.setBookingCharge(BookingChargeConfig(enabled = true, observedTimerId = "5"))
+                assertFalse(result.ok)
+                assertTrue(result.message, result.message.contains("未下发"))
+            }
+            assertEquals(0, writes.get())
+        }
+    }
+
+    @Test
+    fun reopeningKeepsGroupAndTimerNumbersSeparateAndRejectsCompetingEdits() = runTest {
+        var groupOn = 0
+        var timerCommand = "stop"
+        fun groups() = """{"settings":[{"id":5,"sts":$groupOn,"startTime":"20:00","endTime":"08:00"}]}"""
+        fun timer() = """{"timerId":"5","command":"$timerCommand","startTime":"22:00","endTime":"06:00"}"""
+        val read = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(),
+            bookingChargeData = json.parseToJsonElement(groups()), timerPlanData = json.parseToJsonElement(timer())).charging
+        val group = read.inactiveBookingOptions.single { it.observedGroup }.copy(enabled = true)
+        val daily = read.inactiveBookingOptions.single { it.observedTimerId != null }.copy(enabled = true)
+        assertEquals("5", daily.observedTimerId)
+        assertNull(group.observedTimerId)
+        val writes = mutableListOf<String>()
+        directScenario({ path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":${groups()}}"""
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> """{"code":"success","data":${timer()}}"""
+                else -> {
+                    writes.add(path)
+                    if (path == GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1) timerCommand = "start" else groupOn = 1
+                    """{"code":"success","data":{}}"""
+                }
+            }
+        }) { control, _, _ ->
+            groupOn = 1
+            assertTrue(control.setBookingCharge(daily).message.contains("未下发"))
+            groupOn = 0
+            timerCommand = "start"
+            assertTrue(control.setBookingCharge(group).message.contains("未下发"))
+            assertTrue(writes.isEmpty())
+            timerCommand = "stop"
+            assertEquals("verified", control.setBookingCharge(daily).commandStatus)
+            timerCommand = "stop"
+            assertEquals("verified", control.setBookingCharge(group).commandStatus)
+            assertEquals(listOf(GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2), writes)
+        }
+    }
+
+    @Test
+    fun reopeningUsesTheStoppedTimersOwnReadbackInsteadOfItsOldMirror() {
+        val read = GricStatusParser.enrichChargingStatusWithMeta(VehicleGricStatus(),
+            chargingPlanData = json.parseToJsonElement("""{"timerId":"5","command":"start","startTime":"20:00","endTime":"06:00"}"""),
+            timerPlanData = json.parseToJsonElement("""{"timerId":"5","command":"stop","startTime":"22:00","endTime":"07:00"}""")).charging
+        assertEquals(false, read.bookingEnabled)
+        assertEquals("5", read.bookingTimerId)
+        assertEquals("22:00", read.scheduledStart)
+        assertEquals("07:00", read.scheduledEnd)
+    }
+
+    @Test
+    fun reopeningAGroupNeedsTheSameUniqueGroupIdOnReadback() = runTest {
+        val writes = AtomicInteger()
+        val reads = AtomicInteger()
+        val group = """{"id":7,"sts":1,"startTime":"22:00","endTime":"08:00"}"""
+        directScenario({ path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_CHARGE_BOOKING -> when (reads.getAndIncrement()) {
+                    0 -> """{"code":"success","data":{"settings":[{"id":7,"sts":0}]}}"""
+                    1 -> """{"code":"success","data":{"settings":[{"sts":1,"startTime":"22:00","endTime":"08:00"}]}}"""
+                    else -> """{"code":"success","data":{"settings":[$group,$group]}}"""
+                }
+                GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> """{"code":"success","data":{}}"""
+                else -> {
+                    writes.incrementAndGet()
+                    """{"code":"success","data":{}}"""
+                }
+            }
+        }) { control, _, _ ->
+            val result = control.setBookingCharge(BookingChargeConfig(groupId = 7, observedGroup = true))
+            assertEquals("unconfirmed", result.commandStatus)
+            assertTrue(result.message.contains("未读到同一条预约"))
+            assertTrue(reads.get() >= 3)
+            assertEquals(1, writes.get())
+        }
+    }
+
+    @Test
+    fun reopeningFromColdStartCanSelectTheOnlyIdentifiablePlanDespiteMalformedGroups() = runTest {
+        val group = """{"id":1,"sts":0,"startTime":"13:00","endTime":"14:00"}"""
+        for (rows in listOf("$group,$group", """{"sts":0,"startTime":"13:00","endTime":"14:00"}""")) {
+            lateinit var client: GricApiClient
+            val writes = mutableListOf<Pair<String, JsonObject>>()
+            directScenario({ path, req ->
+                when (path) {
+                    GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST ->
+                        """{"code":"success","data":{"vehicleStatus":{"electricVehicleStatus":{"chargerState":"0","isPluggedIn":false}}}}"""
+                    GricApiClient.EP_GRIC_CHARGE_BOOKING -> """{"code":"success","data":{"settings":[$rows]}}"""
+                    GricApiClient.EP_GRIC_CHARGE_PLAN_NEW -> if (req.requestUrl?.queryParameter("bizType") == "6") {
+                        val command = if (writes.isEmpty()) "stop" else "start"
+                        """{"code":"success","data":{"timerId":"5","command":"$command","startTime":"22:00","endTime":"06:00"}}"""
+                    } else """{"code":"success","data":{}}"""
+                    GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, GricApiClient.EP_GRIC_CHARGE_SET_BOOKING_V2 -> {
+                        writes.add(path to json.parseToJsonElement(req.body.readUtf8()).jsonObject)
+                        """{"code":"success","data":{}}"""
+                    }
+                    else -> """{"code":"success","data":{}}"""
+                }
+            }, onClient = { client = it }) { control, _, _ ->
+                val vehicle = cacheStore.load().lastVehicleSnapshot!!.gricVehicleDetail!!
+                val read = client.fetchFastVehicleStatus(configStore.load().gricSecret, vehicle = vehicle)
+                val option = read.vehicleStatus!!.charging.inactiveBookingOptions.single()
+                assertEquals("5", option.observedTimerId)
+                assertFalse(option.observedGroup)
+                assertEquals("22:00", option.startTime)
+                assertTrue(writes.isEmpty())
+                val saved = control.setBookingCharge(option.copy(enabled = true))
+                assertEquals("verified", saved.commandStatus)
+                assertEquals(GricApiClient.EP_GRIC_CHARGE_SET_PLAN_V1, writes.single().first)
+                assertEquals("5", writes.single().second["timerId"]?.jsonPrimitive?.content)
+            }
+        }
+    }
+
+    @Test
     fun writeTargetsActiveDailyTimerOncePreservingTimerAndSocThenVerifiesIt() = runTest {
         val calls = mutableListOf<Pair<String, String>>()
         val dailyReads = AtomicInteger()

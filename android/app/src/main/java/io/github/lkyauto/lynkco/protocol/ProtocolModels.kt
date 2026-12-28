@@ -320,7 +320,9 @@ data class VehicleChargingStatus(
     val bookingStartOnPlug: Boolean = false,
     val healthChargingSignal: String = "",
     // Only normalized times and flags. Never store a raw vehicle response in UI diagnostics.
-    val chargeReadbackSummary: String = ""
+    val chargeReadbackSummary: String = "",
+    // Choices for overlapping disabled plans. Omit any with ambiguous IDs.
+    val inactiveBookingOptions: List<BookingChargeConfig> = emptyList()
 )
 
 @Serializable
