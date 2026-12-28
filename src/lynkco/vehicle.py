@@ -2103,6 +2103,94 @@ def _extract_tire(mapping: Mapping[str, Any] | None, prefix: str) -> dict[str, A
     }
 
 
+def _parse_live_charging(ev: Mapping[str, Any]) -> dict[str, Any]:
+    """按实时信号确定唯一阶段。预约开关和时段不代表车辆正在等候充电。"""
+    # chargeSts 的 1 是辅助待充信号，不能作为 chargerState 的 1 解析。
+    charge_state = _safe_str(_first_present(ev, "chargerState", "chargeState", "chargingStatus"))
+    state = charge_state.lower()
+    charge_sts = _safe_str(_first_present(ev, "chargeSts"))
+    connection = _safe_str(_first_present(ev, "statusOfChargerConnection", "chargerConnectionStatus", "plugStatus"))
+    dc = _safe_str(_first_present(ev, "dcDcConnectStatus", "dcConnectStatus"))
+    bms = _safe_str(_first_present(ev, "bmshChgConnState"))
+    plugged = _safe_bool(_first_present(ev, "isPluggedIn"))
+    if plugged is None:
+        if connection == "0" or state == "disconnected":
+            plugged = False
+        elif connection in ("1", "2", "3", "9") or dc in ("1", "2", "3", "5", "12") or bms in ("1", "2"):
+            plugged = True
+        elif bms == "0":
+            plugged = False
+
+    raw_charging = _safe_bool(_first_present(ev, "isCharging"))
+    soc_state = _safe_str(_first_present(ev, "stateOfCharge"))
+    idle = state in ("0", "9", "10", "idle", "not_charging")
+    active = (
+        state in ("1", "2", "12", "15", "24", "30", "charging", "fast_charging", "slow_charging")
+        or dc in ("2", "3", "12")
+        or _safe_str(_first_present(ev, "dcChargeSts")) == "2"
+    )
+
+    if (
+        _safe_bool(_first_present(ev, "discharging")) is True
+        or state == "8"
+        or _safe_str(_first_present(ev, "disChargeConnectStatus")) == "5"
+    ):
+        phase, label = "discharging", "对外放电中"
+    elif state in ("14", "17", "27") or dc in ("4", "5", "6", "7", "8"):
+        phase, label = "fault", "充电故障"
+    elif plugged is False:
+        phase, label = "unplugged", "未插枪"
+    elif state in ("3", "4", "complete", "completed") or dc in ("10", "13"):
+        phase, label = "completed", "充电完成"
+    elif state == "5" or dc == "11":
+        phase, label = "heating", "电池预热中"
+    elif raw_charging is not False and state in ("31", "super_charging"):
+        phase, label = "super_charging", "超充中"
+    elif raw_charging is True or (raw_charging is None and active):
+        phase, label = "charging", "充电中"
+    elif plugged is None and dc == "0":
+        # 直流口未连接不能否定明确的交流充电信号。
+        phase, label = "unplugged", "未插枪"
+    elif state == "6" or soc_state == "6" or (plugged and charge_sts == "1"):
+        phase, label = "scheduled", "预约待充"
+    elif raw_charging is None and not idle and soc_state == "1":
+        phase, label = "charging", "充电中"
+    elif plugged:
+        phase, label = "plugged_idle", "已插枪未充电"
+    elif idle or raw_charging is False:
+        phase, label = "idle", "未充电"
+    else:
+        phase, label = "unknown", "状态未知"
+
+    if phase == "unplugged":
+        plugged = False
+    elif plugged is None and phase in ("super_charging", "charging", "heating", "completed", "fault", "discharging"):
+        plugged = True
+    is_charging = None if phase == "unknown" else phase in ("charging", "super_charging")
+    power_kw = _safe_float(_first_present(ev, "chargePower", "chargingPower", "acChargePower", "dcChargePower"))
+    if power_kw is None and is_charging:
+        charge_u = _safe_float(_first_present(ev, "chargeUAct", "dcUAct", "chargeVoltage"))
+        charge_i = _safe_float(_first_present(ev, "chargeIAct", "dcIAct", "chargeCurrent"))
+        if charge_u is not None and charge_i is not None and charge_u > 0 and charge_i > 0:
+            power_kw = round(charge_u * charge_i / 1000.0, 2)
+    time_to_full_min = _safe_int(_first_present(ev, "timeToFullyCharged", "remainChargeTime", "chargeTime"))
+    if time_to_full_min is not None and not 0 <= time_to_full_min < 2000:
+        time_to_full_min = None
+    return {
+        "status": charge_state or None,
+        "is_charging": is_charging,
+        "is_plugged_in": plugged,
+        "is_scheduled_charging": phase == "scheduled",
+        "charge_phase_code": phase,
+        "charge_status_label": label,
+        "charger_connection_status": connection or None,
+        "dc_connect_status": dc or None,
+        "charge_sts": charge_sts or None,
+        "power_kw": power_kw,
+        "time_to_full_min": time_to_full_min,
+    }
+
+
 def parse_gric_vehicle_status(
     payload: Mapping[str, Any] | None,
     *,
@@ -2205,133 +2293,12 @@ def parse_gric_vehicle_status(
     )
     discharging = _safe_bool(_first_present(ev, "discharging"))
 
-    # ---- Charging (aligned with APK ElectricUtil / IEnergyApi / QrvsStatusRsp) ----
-    charge_state = _safe_str(_first_present(ev, "chargerState", "chargeState", "chargeSts", "chargingStatus"))
-    charger_conn_status = _safe_str(
-        _first_present(ev, "statusOfChargerConnection", "chargerConnectionStatus", "plugStatus")
-    )
-    dc_connect_status = _safe_str(_first_present(ev, "dcDcConnectStatus", "dcConnectStatus"))
-    dc_charge_sts = _safe_str(_first_present(ev, "dcChargeSts"))
-    charge_sts = _safe_str(_first_present(ev, "chargeSts"))
-    bmsh_conn_state = _safe_str(_first_present(ev, "bmshChgConnState"))
-    state_of_charge = _safe_str(_first_present(ev, "stateOfCharge"))
-    discharge_conn_status = _safe_str(_first_present(ev, "disChargeConnectStatus"))
-    book_charge_sts = _safe_str(_first_present(ev, "bookChargeSts"))
-    raw_is_plugged = _safe_bool(_first_present(ev, "isPluggedIn"))
     health_charging_active = _safe_bool(
         _first_present(ev, "healthChargingActive", "isHealthChargeOpen")
     )
     health_charging_supported = _safe_bool(
         _first_present(ev, "healthChargingSupported", "isHealthChargingEnabled")
     )
-
-    is_plugged_in: bool | None = None
-    if (
-        charger_conn_status in ("1", "2", "3", "9")
-        or dc_connect_status in ("1", "2", "3", "5")
-        or bmsh_conn_state in ("1", "2")
-        or raw_is_plugged is True
-    ):
-        is_plugged_in = True
-    elif (
-        charger_conn_status == "0"
-        or dc_connect_status == "0"
-        or bmsh_conn_state == "0"
-        or raw_is_plugged is False
-    ):
-        is_plugged_in = False
-
-    is_charging = _safe_bool(_first_present(ev, "isCharging"))
-    cl = charge_state.lower()
-    if is_charging is None:
-        if (
-            cl in ("1", "2", "12", "15", "24", "30", "31", "charging", "fast_charging", "slow_charging", "super_charging")
-            or dc_connect_status in ("2", "3", "12")
-            or dc_charge_sts == "2"
-            or state_of_charge == "1"
-        ):
-            is_charging = True
-        elif (
-            cl in ("0", "3", "4", "5", "6", "8", "9", "10", "14", "17", "27", "idle", "not_charging", "complete", "completed", "disconnected")
-            or dc_connect_status in ("0", "4", "5", "6", "7", "8", "10", "11", "13")
-        ):
-            is_charging = False
-
-    is_super_charging = charge_state == "31" or cl == "super_charging"
-    is_discharging = (
-        discharging is True
-        or charge_state == "8"
-        or discharge_conn_status == "5"
-    )
-    is_battery_heating = charge_state == "5" or dc_connect_status == "11"
-    is_charge_fault = (
-        charge_state in ("14", "17", "27")
-        or dc_connect_status in ("4", "5", "6", "7", "8")
-    )
-    is_charge_completed = (
-        charge_state in ("3", "4")
-        or dc_connect_status in ("10", "13")
-        or cl in ("complete", "completed")
-    )
-    is_scheduled_charging = (not bool(is_charging)) and (
-        charge_sts == "1"
-        or charge_state == "6"
-        or state_of_charge == "6"
-        or book_charge_sts.lower() in ("1", "true")
-    )
-
-    if is_discharging:
-        charge_phase_code = "discharging"
-        charge_status_label = "对外放电中"
-    elif is_super_charging:
-        is_charging = True
-        charge_phase_code = "super_charging"
-        charge_status_label = "超充中"
-    elif is_charging is True:
-        charge_phase_code = "charging"
-        charge_status_label = "充电中"
-    elif is_scheduled_charging:
-        charge_phase_code = "scheduled"
-        charge_status_label = "预约充电中"
-    elif is_battery_heating:
-        charge_phase_code = "heating"
-        charge_status_label = "电池预热中"
-    elif is_charge_fault:
-        charge_phase_code = "fault"
-        charge_status_label = "充电故障"
-    elif is_charge_completed:
-        charge_phase_code = "completed"
-        charge_status_label = "充电完成"
-    elif is_plugged_in is True:
-        charge_phase_code = "plugged_idle"
-        charge_status_label = "已插枪未充电"
-    else:
-        charge_phase_code = "unplugged"
-        charge_status_label = "未插枪"
-
-    if is_plugged_in is None and charge_phase_code in (
-        "super_charging", "charging", "scheduled", "heating", "completed", "fault", "discharging"
-    ):
-        is_plugged_in = True
-
-    power_kw = _safe_float(
-        _first_present(ev, "chargePower", "chargingPower", "acChargePower", "dcChargePower")
-    )
-    if power_kw is None:
-        charge_u = _safe_float(_first_present(ev, "chargeUAct", "dcUAct", "chargeVoltage"))
-        charge_i = _safe_float(_first_present(ev, "chargeIAct", "dcIAct", "chargeCurrent"))
-        if (
-            charge_u is not None
-            and charge_i is not None
-            and charge_u > 0
-            and charge_i > 0
-            and (is_charging is True or charge_phase_code in ("charging", "super_charging"))
-        ):
-            power_kw = round(abs(charge_u * charge_i) / 1000.0, 2)
-
-    time_to_full_min = _safe_int(_first_present(ev, "timeToFullyCharged", "remainChargeTime", "chargeTime"))
-    if time_to_full_min is not None and (time_to_full_min < 0 or time_to_full_min >= 2000):
-        time_to_full_min = None
 
     # ---- Doors, Locks & Windows ----
     doors_map = {
@@ -2472,22 +2439,13 @@ def parse_gric_vehicle_status(
             "discharging": discharging,
         },
         "charging": {
-            "status": charge_state or None,
-            "is_charging": is_charging,
-            "is_plugged_in": is_plugged_in,
-            "is_scheduled_charging": is_scheduled_charging,
-            "charge_phase_code": charge_phase_code,
-            "charge_status_label": charge_status_label,
-            "charger_connection_status": charger_conn_status or None,
-            "dc_connect_status": dc_connect_status or None,
-            "charge_sts": charge_sts or None,
+            **_parse_live_charging(ev),
+            "booking_enabled": _safe_bool(_first_present(ev, "bookChargeSts")) or None,
             "health_charging_active": health_charging_active,
             "health_charging_supported": health_charging_supported,
             "target_soc": None,
             "scheduled_start": "",
             "scheduled_end": "",
-            "power_kw": power_kw,
-            "time_to_full_min": time_to_full_min,
         },
         "security": {
             "central_locked": central_locked,
@@ -5635,27 +5593,30 @@ def enrich_charging_status_with_meta(
 
     if isinstance(qrvs_data, Mapping):
         qr = qrvs_data.get("data") if isinstance(qrvs_data.get("data"), Mapping) else qrvs_data
-        q_state = _safe_str(qr.get("chargerState"))
-        if q_state and not chg.get("status"):
-            chg["status"] = q_state
-        q_power = _safe_float(qr.get("chargePower"))
-        if q_power is None:
-            qu = _safe_float(qr.get("chargeVoltage"))
-            qi = _safe_float(qr.get("chargeCurrent"))
-            if qu is not None and qi is not None and qu > 0 and qi > 0:
-                q_power = round(abs(qu * qi) / 1000.0, 2)
-        if q_power is not None and q_power > 0 and chg.get("power_kw") is None:
-            chg["power_kw"] = q_power
-        if q_state == "31":
-            chg["is_charging"] = True
-            chg["is_plugged_in"] = True
-            chg["charge_phase_code"] = "super_charging"
-            chg["charge_status_label"] = "超充中"
-        elif q_state in ("2", "12", "15", "24", "30") and chg.get("charge_phase_code") in ("unplugged", "plugged_idle", ""):
-            chg["is_charging"] = True
-            chg["is_plugged_in"] = True
-            chg["charge_phase_code"] = "charging"
-            chg["charge_status_label"] = "充电中"
+        vs = _first_mapping(qr, "vehicleStatus") or qr
+        ev = (
+            _first_mapping(_first_mapping(vs, "additionalVehicleStatus"), "electricVehicleStatus")
+            or _first_mapping(vs, "electricVehicleStatus", "qrvsStatus") or vs
+        )
+        supplement = _parse_live_charging(ev)
+        current = chg.get("charge_phase_code") or "unknown"
+        extra = supplement["charge_phase_code"]
+        # QRVS 可能滞后于主车况，尤其是刚拔枪时。
+        if chg.get("is_plugged_in") is not False and (
+            (current == "unknown" and extra != "unknown")
+            or (current == "idle" and extra not in ("unknown", "idle"))
+            or (current == "plugged_idle" and extra not in ("unknown", "idle", "unplugged", "plugged_idle"))
+            or (current == "scheduled" and chg.get("is_plugged_in") is None and extra == "unplugged")
+            or (current == "charging" and extra == "super_charging")
+        ):
+            for key, value in supplement.items():
+                if value is not None and key not in ("power_kw", "time_to_full_min"):
+                    chg[key] = value
+        if chg.get("is_charging"):
+            if chg.get("power_kw") is None and (supplement["power_kw"] or 0) > 0:
+                chg["power_kw"] = supplement["power_kw"]
+            if chg.get("time_to_full_min") is None:
+                chg["time_to_full_min"] = supplement["time_to_full_min"]
 
     if latest_soc_data is not None:
         soc_obj = (
@@ -5675,12 +5636,9 @@ def enrich_charging_status_with_meta(
     if booking_charge_data is not None:
         has_active, st_hm, et_hm, _ = _extract_active_booking_window(booking_charge_data)
         if has_active:
+            chg["booking_enabled"] = True
             chg["scheduled_start"] = st_hm
             chg["scheduled_end"] = et_hm
-            if chg.get("is_charging") is not True and chg.get("charge_phase_code") in ("plugged_idle", "scheduled"):
-                chg["is_scheduled_charging"] = True
-                chg["charge_phase_code"] = "scheduled"
-                chg["charge_status_label"] = "预约充电中"
     return out
 
 
@@ -5761,8 +5719,8 @@ def fetch_vehicle_fast_status(
         booking_data = None
         latest_soc_data = None
         chg = vs_parsed.get("charging") or {}
-        need_meta = include_charging_meta or bool(chg.get("is_plugged_in")) or bool(chg.get("is_charging"))
-        if need_meta:
+        check_connection = bool(chg.get("is_plugged_in") or chg.get("is_charging") or chg.get("is_scheduled_charging"))
+        if include_charging_meta or check_connection:
             def _safe_opt(key: str, fn: Callable[[], dict[str, Any]]) -> Any:
                 ts0 = time.monotonic()
                 try:
@@ -5784,7 +5742,7 @@ def fetch_vehicle_fast_status(
                 ("gric_charge_booking", lambda: _safe_opt("gric_charge_booking", veh_client.get_booking_charge)),
                 ("gric_charge_latest_soc", lambda: _safe_opt("gric_charge_latest_soc", veh_client.get_latest_soc)),
             ]
-            if bool(chg.get("is_plugged_in")) or bool(chg.get("is_charging")):
+            if check_connection:
                 meta_tasks.append(
                     ("gric_vehicle_qrvs", lambda: _safe_opt("gric_vehicle_qrvs", veh_client.vehicle_status_qrvs))
                 )

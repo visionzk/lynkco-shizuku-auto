@@ -3049,6 +3049,85 @@ class TestVehicleModule(unittest.TestCase):
         self.assertFalse(res_auth["ok"])
         self.assertEqual(res_auth["error_kind"], "auth_invalid")
 
+    def test_saved_booking_is_independent_of_live_charging(self) -> None:
+        booking = {"settings": [{"sts": 1, "startTime": "21:00", "endTime": "08:00"}]}
+        cases = (
+            ({"isPluggedIn": False, "chargerState": 0}, "unplugged", "未插枪", False),
+            ({"isPluggedIn": False, "chargeSts": 1, "chargerState": 6}, "unplugged", "未插枪", False),
+            ({"statusOfChargerConnection": 0, "chargerState": 2, "isCharging": True}, "unplugged", "未插枪", False),
+            ({"chargerState": 0, "stateOfCharge": 1}, "idle", "未充电", None),
+            ({"isPluggedIn": True, "chargerState": 0}, "plugged_idle", "已插枪未充电", True),
+            ({"chargeSts": 1}, "unknown", "状态未知", None),
+            ({"isPluggedIn": True, "chargeSts": 1}, "scheduled", "预约待充", True),
+            ({"stateOfCharge": 6}, "scheduled", "预约待充", None),
+            ({"chargerState": 6, "stateOfCharge": 1}, "scheduled", "预约待充", None),
+            ({"chargerState": 6, "dcDcConnectStatus": 0}, "unplugged", "未插枪", False),
+            ({"chargerState": 1, "dcDcConnectStatus": 0}, "charging", "充电中", True),
+            ({"chargerState": 31}, "super_charging", "超充中", True),
+            ({}, "unknown", "状态未知", None),
+        )
+        for signals, phase, label, plugged in cases:
+            with self.subTest(signals=signals):
+                ev = {"bookChargeSts": "1", **signals}
+                parsed = vehicle.parse_gric_vehicle_status({"electricVehicleStatus": ev})
+                self.assertIs(parsed["charging"]["booking_enabled"], True)
+                merged = vehicle.enrich_charging_status_with_meta(parsed, booking_charge_data=booking)
+                chg = merged["charging"]
+                self.assertEqual((chg["scheduled_start"], chg["scheduled_end"]), ("21:00", "08:00"))
+                self.assertEqual(chg["charge_phase_code"], phase)
+                self.assertEqual(chg["charge_status_label"], label)
+                self.assertIs(chg["is_plugged_in"], plugged)
+                self.assertIs(chg["is_scheduled_charging"], phase == "scheduled")
+                active = None if phase == "unknown" else phase in ("charging", "super_charging")
+                self.assertIs(chg["is_charging"], active)
+
+    def test_qrvs_cannot_override_unplugged_or_specific_live_phases(self) -> None:
+        cases = (
+            (3, "completed"), (5, "heating"), (8, "discharging"),
+            (14, "fault"), (6, "scheduled"), (0, "unplugged"),
+        )
+        for state, phase in cases:
+            with self.subTest(state=state):
+                ev = {
+                    "isPluggedIn": state != 0, "chargerState": state, "chargeSts": 1,
+                    "bookChargeSts": 1, "isCharging": state != 6,
+                }
+                parsed = vehicle.parse_gric_vehicle_status({"electricVehicleStatus": ev})
+                merged = vehicle.enrich_charging_status_with_meta(
+                    parsed, qrvs_data={"chargerState": "31", "chargePower": 50}
+                )
+                chg = merged["charging"]
+                self.assertEqual(chg["charge_phase_code"], phase)
+                self.assertIs(chg["is_charging"], False)
+                self.assertIs(chg["is_scheduled_charging"], state == 6)
+                self.assertIsNone(chg["power_kw"])
+
+    def test_qrvs_supplements_missing_idle_and_charging_phases(self) -> None:
+        waiting = vehicle.parse_gric_vehicle_status({"electricVehicleStatus": {"chargerState": 6, "bookChargeSts": 1}})
+        disconnected = vehicle.enrich_charging_status_with_meta(
+            waiting, qrvs_data={"statusOfChargerConnection": 0}
+        )["charging"]
+        self.assertEqual(disconnected["charge_phase_code"], "unplugged")
+        self.assertIs(disconnected["is_scheduled_charging"], False)
+        self.assertIs(disconnected["booking_enabled"], True)
+        cases = (
+            ({}, {"chargerState": 5}, "heating"),
+            ({"chargerState": 0}, {"chargerState": 14}, "fault"),
+            ({"isPluggedIn": True}, {"chargerState": 6}, "scheduled"),
+            ({"isPluggedIn": True}, {"isPluggedIn": False}, "plugged_idle"),
+            ({"isPluggedIn": True}, {"chargerState": 2}, "charging"),
+            ({"chargerState": 2}, {"chargerState": 31}, "super_charging"),
+        )
+        for signals, extra, phase in cases:
+            with self.subTest(signals=signals, extra=extra):
+                parsed = vehicle.parse_gric_vehicle_status({"electricVehicleStatus": signals})
+                qrvs = {"data": {"vehicleStatus": {"electricVehicleStatus": extra}}}
+                chg = vehicle.enrich_charging_status_with_meta(parsed, qrvs_data=qrvs)["charging"]
+                self.assertEqual(chg["charge_phase_code"], phase)
+                self.assertIs(chg["is_plugged_in"], True)
+                self.assertIs(chg["is_charging"], phase in ("charging", "super_charging"))
+                self.assertIs(chg["is_scheduled_charging"], phase == "scheduled")
+
     def test_charging_state_machine_fast_refresh_valley_booking_and_health_soc(self) -> None:
         # 1. APK ElectricUtil charging / plug / scheduled / super / heating / completed / fault / discharging enums
         plugged_idle = vehicle.parse_gric_vehicle_status(
@@ -3115,8 +3194,9 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(merged_meta["target_soc"], 85)
         self.assertEqual(merged_meta["scheduled_start"], "22:00")
         self.assertEqual(merged_meta["scheduled_end"], "06:00")
-        self.assertTrue(merged_meta["is_scheduled_charging"])
-        self.assertEqual(merged_meta["charge_phase_code"], "scheduled")
+        self.assertTrue(merged_meta["booking_enabled"])
+        self.assertFalse(merged_meta["is_scheduled_charging"])
+        self.assertEqual(merged_meta["charge_phase_code"], "plugged_idle")
 
         # 3. health_charge_start/stop (RSM rsm=44) and charge_target_soc (RCS soc*10 + v1 fallback)
         raw_vin = "L6T79999X9P777888"

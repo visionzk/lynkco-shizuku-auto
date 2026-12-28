@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.2",
-    [string]$TagName = "win-v2.0.2",
+    [string]$Version = "2.0.3",
+    [string]$TagName = "win-v2.0.3",
     [string]$VenvPath = ".venv-winbuild",
     [string]$PipIndexUrl = "",
     [switch]$SkipSmokeTest,

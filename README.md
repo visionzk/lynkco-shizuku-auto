@@ -18,13 +18,13 @@
 
 | 运行平台与方案 | 适用人群 | 是否踢官方 App | 前置依赖 | 定时与后台方式 | 核心亮点 |
 | --- | --- | --- | --- | --- | --- |
-| **Android · 端云扫码联动**（`v2.0.5`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.2` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
+| **Android · 端云扫码联动**（`v2.0.5`） | 已部署 Web 服务端或 Win 桌面端，手机端随身查车/控车 | **不额外互踢**（与服务端共用单会话） | 轻云签 `server-v2.0.3` / `win-v2.0.1` + 手机扫码 | 服务端统一托管定时，手机自动停用本机闹钟 | `cclink://v1` 一次性 X25519 扫码绑定、领克全系矢量车模与 3D 俯视、生物识别锁、动态裁剪底栏 |
 | **Android · Shizuku 控屏**（单机主力控车机推荐） | 日常用安卓主力机控车 / 蓝牙钥匙，不想自建服务器 | **绝不互踢** | [Shizuku](https://shizuku.rikka.app/)（免 Root）+ 微信（或仅签到） | 精确闹钟 + 常驻通知栏保活 + 安全解锁 | 5 步实时探测向导、复用本机官方 App、离线 OCR / 4 点标定、纯服务单页动态隐藏、应用内在线 OTA |
 | **Android · 直连协议**（单机备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 签到与分享进度分别核对、一键提密钥 + 内置滑块登录、独立 GRIC 车联/远控、SMTP 邮箱推送 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
 | **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（`win-v2.0.1`） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 扫码零顶号联动、Passkey/Windows Hello、SMTP 邮箱推送、X25519 零知识车联保险库、远程车控/预约出行、7 路 OTA |
-| **轻云签 CloudCheck · Web 服务端**（`server-v2.0.2`） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 扫码零顶号联动、Passkey 登录、30 天管理员免重登、可选邀请码开关、SMTP 邮箱推送、只读 Docker 热更、GHCR 多架构镜像 |
+| **轻云签 CloudCheck · Web 服务端**（`server-v2.0.3`） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢**（但可扫码同步给手机不二次互踢） | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 扫码零顶号联动、Passkey 登录、30 天管理员免重登、可选邀请码开关、SMTP 邮箱推送、只读 Docker 热更、GHCR 多架构镜像 |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
 
@@ -78,12 +78,12 @@
 
 Windows 10 / 11 64 位系统需安装 Edge WebView2。此版本早于下方服务器的分享修复。
 
-### 轻云签 Web 服务器（`server-v2.0.2`）
+### 轻云签 Web 服务器（`server-v2.0.3`）
 
-[腾讯 CNB 下载更新包](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.2/cloudcheck-server-server-v2.0.2.tar.gz) · [GitHub 下载更新包](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.2/cloudcheck-server-server-v2.0.2.tar.gz) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.2) · [文件大小及 SHA-256](server/update-manifest.json)
+[腾讯 CNB 下载更新包](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v2.0.3/cloudcheck-server-server-v2.0.3.tar.gz) · [GitHub 下载更新包](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.3/cloudcheck-server-server-v2.0.3.tar.gz) · [版本说明](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.3) · [文件大小及 SHA-256](server/update-manifest.json)
 
-- 源码环境使用 Python 3.12 及以上版本，下载后可对照 [SHA256SUMS.txt](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.2/SHA256SUMS.txt) 校验。
-- Docker 镜像为 `ghcr.io/zimiaonei/cloudcheck:2.0.2`，支持 `linux/amd64` 和 `linux/arm64`。
+- 源码环境使用 Python 3.12 及以上版本，下载后可对照 [SHA256SUMS.txt](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v2.0.3/SHA256SUMS.txt) 校验。
+- Docker 镜像为 `ghcr.io/zimiaonei/cloudcheck:2.0.3`，支持 `linux/amd64` 和 `linux/arm64`。
 
 ---
 
@@ -441,6 +441,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 
 ## 版本更新日志
 
+- [服务器 2.0.3](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.3) 修复预约开关造成的充电状态误判，统一网页和端云联动的实时状态。
 - [Android 2.0.5](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.5) 增加仅测试分享、定时自检和触发记录，修复动态错峰重复抽取及固定时间覆盖错峰选择的问题。
 - [Android 2.0.4](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v2.0.4) 区分插枪充电和固定预约，改进健康充电回执查询，增加每日签到与分享进度核对。
 - [服务器 2.0.2](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v2.0.2) 分开展示签到与分享、Co 积分和能量体变化。分享需要验证或上报结果不明时停止自动重试。

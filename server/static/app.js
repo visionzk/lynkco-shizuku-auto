@@ -1024,6 +1024,34 @@
     }
   }
 
+  function chargingVisualState(chg) {
+    // 优先使用车况阶段，旧快照缺少阶段时再看布尔标志。预约开关不参与判断。
+    let phase = chg.charge_phase_code;
+    if (chg.is_plugged_in === false && phase !== "fault" && phase !== "discharging") {
+      phase = "unplugged";
+    } else if (!phase) {
+      if (chg.is_charging === true) phase = "charging";
+      else if (chg.is_scheduled_charging === true) phase = "scheduled";
+      else if (chg.is_plugged_in === true) phase = "plugged_idle";
+      else if (chg.is_charging === false) phase = "idle";
+    }
+    const charging = phase === "charging" || phase === "super_charging";
+    const labels = {
+      unplugged: "未插枪", plugged_idle: "已插枪未充电", idle: "未充电", scheduled: "预约待充",
+      charging: "充电中", super_charging: "超充中", heating: "电池预热中", completed: "充电完成",
+      fault: "充电故障", discharging: "对外放电中", unknown: "状态未知",
+    };
+    return {
+      charging,
+      superCharging: phase === "super_charging",
+      scheduled: phase === "scheduled",
+      plugged: chg.is_plugged_in === true || charging,
+      chargeLabel: labels[phase] || chg.charge_status_label || "状态未知",
+      powerKw: charging && chg.power_kw > 0 ? chg.power_kw : null,
+      remainMin: charging && chg.time_to_full_min > 0 ? chg.time_to_full_min : null,
+    };
+  }
+
   function renderVehicleCard(snapshot, gricConfigured) {
     const pill = document.getElementById("vehicle-gric-pill");
     const updatedEl = document.getElementById("vehicle-updated-at");
@@ -1282,20 +1310,14 @@
         addKv(energyDl, "动力电池温度", `${energy.hv_battery_temp_c ?? energy.battery_temp_c ?? energy.battery_temp_smart_c}°C`, "tnum");
       }
       if (hasVal(energy.soh_pct)) addKv(energyDl, "电池健康度 SOH", `${energy.soh_pct}%`, "tnum");
-      let chgText = chg.charge_status_label || chg.status || "--";
-      if (chg.charge_phase_code === "super_charging" || chg.is_charging === true) {
-        const extras = [];
-        if (hasVal(chg.power_kw)) extras.push(`${chg.power_kw} kW`);
-        if (hasVal(chg.time_to_full_min)) extras.push(`约 ${chg.time_to_full_min} 分钟充满`);
-        const baseLbl = chg.charge_status_label || "充电中";
-        chgText = extras.length > 0 ? `${baseLbl}（${extras.join(" · ")}）` : baseLbl;
-      } else if (chg.charge_phase_code === "scheduled" || chg.is_scheduled_charging === true) {
-        const winTxt = (chg.scheduled_start && chg.scheduled_end) ? `（${chg.scheduled_start}–${chg.scheduled_end}）` : "";
-        chgText = `预约充电中${winTxt}`;
-      } else if (!chg.charge_status_label && chg.is_charging === false) {
-        chgText = chg.is_plugged_in === true ? "已插枪未充电" : "未充电";
+      const { chargeLabel, powerKw, remainMin } = chargingVisualState(chg);
+      const extras = [];
+      if (powerKw) extras.push(`${powerKw} kW`);
+      if (remainMin) extras.push(`约 ${remainMin} 分钟充满`);
+      addKv(energyDl, "充电状态", extras.length ? `${chargeLabel}（${extras.join(" · ")}）` : chargeLabel);
+      if (chg.booking_enabled !== false && chg.scheduled_start && chg.scheduled_end) {
+        addKv(energyDl, "预约时段", `${chg.scheduled_start}–${chg.scheduled_end}`);
       }
-      addKv(energyDl, "充电状态", chgText);
       if (chg.health_charging_active !== undefined && chg.health_charging_active !== null) {
         addKv(energyDl, "健康充电", chg.health_charging_active ? "已开启" : "未开启");
       }
@@ -4005,15 +4027,9 @@
       interiorTemp: Number.isFinite(interiorTemp) ? interiorTemp : null,
       soc: energy.soc_pct !== null && energy.soc_pct !== undefined && energy.soc_pct !== "" ? Number(energy.soc_pct) : null,
       evRangeKm: energy.ev_range_km ?? null,
-      charging: chg.is_charging === true,
-      superCharging: chg.charge_phase_code === "super_charging",
-      scheduled: chg.is_scheduled_charging === true || chg.charge_phase_code === "scheduled",
-      plugged: chg.is_plugged_in === true || chg.is_charging === true,
+      ...chargingVisualState(chg),
       healthCharge: chg.health_charging_active === true,
       targetSoc: chg.target_soc !== null && chg.target_soc !== undefined && chg.target_soc !== "" ? Number(chg.target_soc) : null,
-      powerKw: chg.power_kw ?? null,
-      remainMin: chg.time_to_full_min ?? null,
-      chargeLabel: chg.charge_status_label || "",
       scheduledStart: chg.scheduled_start || "",
       scheduledEnd: chg.scheduled_end || "",
       pos: vs.position || null,
@@ -4153,21 +4169,10 @@
     const targetDraft = socRangeEl ? Number(socRangeEl.value || 90) : (Number.isFinite(vis.targetSoc) ? vis.targetSoc : 90);
     const clampedTarget = Math.max(50, Math.min(100, Number.isFinite(targetDraft) ? targetDraft : 90));
 
-    const isCharging = chg ? chg.is_charging === true : vis.charging;
-    const isSuper = chg ? chg.charge_phase_code === "super_charging" : vis.superCharging;
-    const isScheduled = chg ? (chg.is_scheduled_charging === true || chg.charge_phase_code === "scheduled") : vis.scheduled;
-    const isPlugged = chg ? (chg.is_plugged_in === true || isCharging) : vis.plugged;
-    const powerKw = chg?.power_kw ?? vis.powerKw;
-    const remainMin = chg?.time_to_full_min ?? vis.remainMin;
-    const statusTxt = isSuper
-      ? "超充中"
-      : isCharging
-        ? "交流充电中"
-        : isScheduled
-          ? "预约待充"
-          : isPlugged
-            ? "已插枪未充"
-            : "未插枪待机";
+    const {
+      charging: isCharging, superCharging: isSuper, scheduled: isScheduled, plugged: isPlugged,
+      chargeLabel: statusTxt, powerKw, remainMin,
+    } = chg ? chargingVisualState(chg) : vis;
     const lineClr = isSuper || isCharging ? "var(--success)" : isScheduled ? "var(--brand)" : "var(--text)";
     const fillW = Math.round(1.94 * soc);
     const targetX = 88 + Math.round(1.94 * clampedTarget);
@@ -4295,8 +4300,8 @@
     cap.className = "rc-stage-caption mono";
     if (isCharging || isSuper) cap.style.color = "var(--success)";
     const extras = [];
-    if (isCharging && powerKw !== null && powerKw !== undefined && powerKw !== "") extras.push(`${powerKw} kW`);
-    if (isCharging && remainMin !== null && remainMin !== undefined && remainMin !== "") extras.push(`约 ${remainMin} 分钟`);
+    if (powerKw) extras.push(`${powerKw} kW`);
+    if (remainMin) extras.push(`约 ${remainMin} 分钟`);
     cap.textContent = extras.length > 0 ? `${statusTxt} · ${extras.join(" · ")}` : statusTxt;
     stage.append(svg, cap);
   }
@@ -4464,17 +4469,16 @@
       cli.defrost_active = Boolean(params.enable);
     } else if (action === "cabin_ventilation") {
       cli.cabin_vent_active = Boolean(params.enable);
-    } else if (action === "charge_start") {
-      chg.is_charging = true;
-      chg.is_plugged_in = true;
+    } else if (action === "charge_start" || action === "charge_stop") {
+      chg.is_charging = action === "charge_start" && chg.is_plugged_in !== false;
+      if (chg.is_charging) chg.is_plugged_in = true;
       chg.is_scheduled_charging = false;
-      chg.charge_phase_code = "charging";
-      chg.charge_status_label = "充电中";
-    } else if (action === "charge_stop") {
-      chg.is_charging = false;
-      const plugged = chg.is_plugged_in === true;
-      chg.charge_phase_code = plugged ? "plugged_idle" : "unplugged";
-      chg.charge_status_label = plugged ? "已插枪未充电" : "未充电";
+      chg.power_kw = null;
+      chg.time_to_full_min = null;
+      chg.charge_phase_code = chg.is_charging ? "charging"
+        : chg.is_plugged_in === true ? "plugged_idle"
+        : chg.is_plugged_in === false ? "unplugged" : "idle";
+      chg.charge_status_label = chargingVisualState(chg).chargeLabel;
     } else if (action === "health_charge_start") {
       chg.health_charging_active = true;
     } else if (action === "health_charge_stop") {
@@ -4793,6 +4797,7 @@
       vis.cabinVent,
       vis.charging,
       vis.plugged,
+      vis.chargeLabel,
       state.rcClimateDraft.temp,
       state.rcClimateDraft.duration,
       list.map((a) => `${a.action}:${a.risk_level}`).join(","),
@@ -4909,7 +4914,7 @@
     chgInfo.className = "rc-charge-shortcut-info";
     chgInfo.append(makeStudioIcon("charge", vis.charging ? "var(--success)" : "var(--text-muted)"));
     const chgTxt = document.createElement("span");
-    chgTxt.textContent = vis.chargeLabel || (vis.charging ? "充电中" : vis.scheduled ? "预约待充" : vis.plugged ? "已插枪未充" : "未插枪");
+    chgTxt.textContent = vis.chargeLabel;
     chgInfo.append(chgTxt);
     if (Number.isFinite(vis.soc)) {
       const sp = document.createElement("span");
@@ -8690,14 +8695,17 @@
       const eEl = document.getElementById("chg-book-end");
       if (!chg || !pill || !summary) return;
       const hasVal = (v) => v !== null && v !== undefined && v !== "";
-      pill.textContent = chg.charge_status_label || (chg.is_charging ? "充电中" : (chg.is_plugged_in ? "已插枪未充电" : "未插枪"));
+      const { chargeLabel, powerKw, remainMin } = chargingVisualState(chg);
+      pill.textContent = chargeLabel;
       if (healthSw && chg.health_charging_active !== undefined && chg.health_charging_active !== null) {
         healthSw.checked = chg.health_charging_active === true;
       }
       const parts = [];
-      if (hasVal(chg.power_kw)) parts.push(`功率 ${chg.power_kw} kW`);
-      if (hasVal(chg.time_to_full_min)) parts.push(`剩余约 ${chg.time_to_full_min} 分钟`);
-      if (chg.scheduled_start && chg.scheduled_end) parts.push(`预约 ${chg.scheduled_start}–${chg.scheduled_end}`);
+      if (powerKw) parts.push(`功率 ${powerKw} kW`);
+      if (remainMin) parts.push(`剩余约 ${remainMin} 分钟`);
+      if (chg.booking_enabled !== false && chg.scheduled_start && chg.scheduled_end) {
+        parts.push(`预约 ${chg.scheduled_start}–${chg.scheduled_end}`);
+      }
       if (chg.health_charging_active === true) parts.push("健康充电已开");
       if (hasVal(chg.target_soc)) {
         parts.push(`目标上限 ${chg.target_soc}%`);
