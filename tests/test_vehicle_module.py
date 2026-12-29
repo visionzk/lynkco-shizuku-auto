@@ -777,6 +777,7 @@ class TestVehicleModule(unittest.TestCase):
             cached_gric_jwt=cached_jwt,
             cached_gric_jwt_exp=future_exp,
             session=session,
+            now_ts=ref_ts,
         )
         self.assertTrue(tp_res["ok"])
         self.assertEqual(len(tp_res["trackpoints"]), 2)
@@ -800,6 +801,7 @@ class TestVehicleModule(unittest.TestCase):
             cached_gric_jwt=cached_jwt,
             cached_gric_jwt_exp=future_exp,
             session=session,
+            now_ts=ref_ts,
         )
         self.assertTrue(chg_res["ok"])
         self.assertEqual(chg_res["total"], 1)

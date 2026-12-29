@@ -7,7 +7,7 @@ import { runProxyCaptureMain } from "../src/hosts/proxy_capture.js";
 import { STORE_KEYS } from "../src/hosts/proxy_env.js";
 import { runProxyTaskMain } from "../src/hosts/proxy_task.js";
 import { sha256Hex } from "../src/core/crypto.js";
-import { createEmptyState } from "../src/core/state.js";
+import { createEmptyState, getChinaDateKey } from "../src/core/state.js";
 import {
   BACKUP_FILE_NAME,
   DEFAULT_UPDATE_URLS,
@@ -151,6 +151,59 @@ test("proxy_task built-in web console serves HTML, saves config safely, and supp
   const dryBody = JSON.parse(qxDone.body);
   assert.equal(dryBody.mode, "dry_run");
   assert.equal(dryBody.networkCalls, 0);
+});
+
+test("Scriptable treats absent input and auto as a normal daily run", () => {
+  for (const raw of [null, undefined, "", "auto"]) {
+    assert.deepEqual(parseShortcutParam(raw), { mode: "auto", force: false });
+  }
+});
+
+// Exercise the real dispatch and daily lock, without relying on iOS scheduling or a live account.
+test("Shortcuts with None, Siri or explicit auto skip an already completed day offline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 29, 4) });
+  const today = getChinaDateKey();
+  for (const [config, args] of [
+    [{ runsInApp: false }, {}],
+    [{ runsInApp: false }, { shortcutParameter: null }],
+    [{ runsInApp: false }, { shortcutParameter: "" }],
+    [{ runsWithSiri: true, runsInApp: true }, {}],
+    [{ runsInApp: true }, { shortcutParameter: "auto" }],
+    [{ runsInApp: false }, { shortcutParameter: "auto" }],
+  ]) {
+    const outputs = [];
+    let completed = 0;
+    let requests = 0;
+    const result = await runScriptableMain({
+      config: { runsInWidget: false, ...config },
+      args,
+      Keychain: {
+        contains: (key) => key === KEYCHAIN_STATE_KEY,
+        get: (key) => {
+          assert.equal(key, KEYCHAIN_STATE_KEY);
+          return JSON.stringify({ dailyDone: { date: today } });
+        },
+        set: () => assert.fail("unexpected write to Keychain"),
+        remove: () => assert.fail("unexpected removal from Keychain"),
+      },
+      Script: {
+        setShortcutOutput: (value) => outputs.push(value),
+        complete: () => { completed += 1; },
+      },
+      Request: class {
+        constructor() {
+          requests += 1;
+          throw new Error("offline");
+        }
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, true);
+    assert.equal(result.date, today);
+    assert.deepEqual(outputs, [result]);
+    assert.equal(completed, 1);
+    assert.equal(requests, 0);
+  }
 });
 
 test("Scriptable host supports Widget rendering, Shortcuts headless mode, and Geetest WebView HTML", async () => {
