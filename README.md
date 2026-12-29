@@ -4,7 +4,7 @@
 
 领克车主的个人自动化工具。用手机完成每日签到和文章分享，或让常开的电脑、自建服务器负责定时任务。车况与原车通知按需使用。
 
-**[使用手册](docs/guide/Home.md)　·　[服务器部署](docs/guide/Server.md)　·　[版本与校验](docs/guide/Downloads.md)　·　[常见问题](docs/guide/Troubleshooting.md)**
+**[使用手册（Wiki）](https://github.com/zimiaonei/lynkco-shizuku-auto/wiki)　·　[服务器部署](https://github.com/zimiaonei/lynkco-shizuku-auto/wiki/Server)　·　[版本与校验](docs/guide/Downloads.md)　·　[常见问题](https://github.com/zimiaonei/lynkco-shizuku-auto/wiki/Troubleshooting)**
 
 > 本项目与领克、吉利官方无关联。直连登录可能使官方 App 下线，影响数字钥匙或控车。依赖官方 App 的安卓主力机可先了解 Shizuku 控屏模式。使用前请阅读[账号与车辆安全说明](docs/TERMS.md)。
 
@@ -29,7 +29,7 @@
 
 ## 手册和维护
 
-- [快速入门 PDF](docs/pdf/quick-start.pdf) · [多端使用手册 PDF](docs/pdf/user-guide.pdf) · [部署与运维 PDF](docs/pdf/server-guide.pdf)
+- [仓库版手册](docs/guide/Home.md) · [快速入门 PDF](docs/pdf/quick-start.pdf) · [多端使用手册 PDF](docs/pdf/user-guide.pdf) · [部署与运维 PDF](docs/pdf/server-guide.pdf)
 - [旧版 iOS 迁移](docs/guide/Shortcuts.md) · [其他 iOS 客户端](docs/guide/Modules.md) · [后台与通知](docs/guide/Tasks.md)
 - [验证范围与已知限制](docs/guide/Verification.md) · [历次发布](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) · [反馈问题](https://github.com/zimiaonei/lynkco-shizuku-auto/issues)
 

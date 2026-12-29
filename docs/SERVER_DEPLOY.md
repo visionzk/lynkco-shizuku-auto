@@ -1,6 +1,6 @@
 # 轻云签 · 部署指南
 
-使用服务器 2.0.5 的新安装请从[Docker Compose 部署](guide/Server.md)开始。已有实例请先阅读[备份、升级和回退](guide/Maintenance.md)。
+首次安装服务器 2.0.5，请从 [Wiki 部署教程](https://github.com/zimiaonei/lynkco-shizuku-auto/wiki/Server)开始。已有实例请先阅读[备份、升级和回退](guide/Maintenance.md)。
 
 | 现在要做什么 | 对应说明 |
 | --- | --- |
