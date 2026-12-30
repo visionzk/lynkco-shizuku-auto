@@ -1,26 +1,26 @@
 {
   "schemaVersion": 1,
-  "versionCode": 21,
-  "versionName": "2.0.11",
+  "versionCode": 22,
+  "versionName": "2.0.12",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-28T15:53:18Z",
-  "releaseNotes": "Android 2.0.11｜爱车首页通知铃铛、历史通知与自动清理缓存\n\n• 点击「爱车」右上角的铃铛或进入「服务 → 通知」查看历史。有未读消息时铃铛显示红点。浏览过的消息会在本机标为已读，也可以点「全部已读」，不影响领克侧状态。\n• 每辆车在本机加密保留最近 1,000 条已同步消息，未开启系统推送也能查看。首次同步只能获取领克当前提供的记录。\n• 「设置 → 在线更新、合规声明与维护 → 自动清理缓存」默认开启。清理超过 24 小时的导入和下载临时文件，以及超过 7 天的诊断导出包和旧安装包，保留通知历史和登录信息。\n\n端云联动查看原车通知仍需服务端 2.0.5 或更高版本。",
-  "apkFile": "lynkco-shizuku-auto-v2.0.11-arm64.apk",
-  "sha256": "4ce7d22438de04368feb569e17c3951383701e552b425acc81d318ffe24314e6",
-  "bytes": 20461206,
+  "publishedAtIso": "2026-12-30T02:32:32Z",
+  "releaseNotes": "Android 2.0.12｜新增远程启动发动机与熄火（测试状态）\n\n• 本机直连模式新增「远程启动发动机」与「远程熄火」入口（当前标注为测试中，尚未在燃油/混动实车上完成验证，纯电车及未声明支持的车辆自动隐藏）。\n• 进入「车控 → 座舱安防」刷新车况后，支持车型会在车窗控制下方显示带「测试中」标识的卡片；执行前需核对目标车辆、完成安全勾选及生物识别/车控 PIN 验证。\n• 严格安全护栏：启动前按服务端时钟实时复核两分钟内车况（熄火、P 挡、零车速、拉起电子手刹、全车落锁及四门与前后舱盖关闭）；熄火仅限本机本次远程启动回执 10 分钟内、15 秒内新鲜车况且无人接管时开放。\n\n请仅在室外通风处谨慎测试并核对原车状态，欢迎在 Issues 反馈车型适配情况。",
+  "apkFile": "lynkco-shizuku-auto-v2.0.12-arm64.apk",
+  "sha256": "83beabbaf050728ee012fc51a2f1099913e8716875fbbdc5defa9fe946ae95bc",
+  "bytes": 20493974,
   "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.11/lynkco-shizuku-auto-v2.0.11-arm64.apk"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.12/lynkco-shizuku-auto-v2.0.12-arm64.apk"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.11/lynkco-shizuku-auto-v2.0.11-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.12/lynkco-shizuku-auto-v2.0.12-arm64.apk"
     }
   ]
 }
