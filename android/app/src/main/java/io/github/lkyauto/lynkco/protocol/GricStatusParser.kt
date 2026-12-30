@@ -52,7 +52,7 @@ object GricStatusParser {
      * Supports BOTH nested (`basicVehicleStatus` + `additionalVehicleStatus`) and
      * flat (`tspPlatform=3` / `tspFramework=3` / `gric-g-api`) schemas.
      */
-    fun parseGricVehicleStatus(dataJson: JsonObject): VehicleGricStatus {
+    fun parseGricVehicleStatus(dataJson: JsonObject, engineAction: String? = null): VehicleGricStatus {
         val data = firstObject(dataJson, "data") ?: dataJson
         val vs = firstObject(data, "vehicleStatus") ?: data
         val basic = firstObject(vs, "basicVehicleStatus", "basic")
@@ -60,6 +60,7 @@ object GricStatusParser {
         val ev = firstObject(add, "electricVehicleStatus") ?: firstObject(vs, "electricVehicleStatus")
         val bigdata = firstObject(vs, "bigdataVehicleStatus") ?: firstObject(add, "bigdataVehicleStatus")
         val running = firstObject(vs, "runningStatus") ?: firstObject(add, "runningStatus")
+        val behaviour = firstObject(vs, "drivingBehaviourStatus") ?: firstObject(add, "drivingBehaviourStatus")
         val safety = firstObject(add, "drivingSafetyStatus") ?: firstObject(vs, "drivingSafetyStatus")
         val climate = firstObject(add, "climateStatus") ?: firstObject(vs, "climateStatus")
         val maint = firstObject(add, "maintenanceStatus", "additionalMaintenanceStatus")
@@ -169,13 +170,63 @@ object GricStatusParser {
             }
         }
 
+        val remoteActive = when (firstPresent(running, "rmtEngStartFuncActive")?.content?.trim()?.lowercase()) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> null
+        }
         val electricParkBrake = firstBool(safety, "electricParkBrakeStatus")
-        val speedKmh = extractSpeedKmh(running, safety, basic, vs)
+        val speedKmh = extractSpeedKmh(running, safety, basic, vs, allowAverage = remoteActive != true)
         val rawGear = firstStr(running, "gearPosition", "gear", "shiftPosition")
             ?: firstStr(safety, "gearPosition", "gear", "shiftPosition")
             ?: firstStr(basic, "gearPosition", "gear", "shiftPosition")
             ?: firstStr(vs, "gearPosition", "gear", "shiftPosition")
+            ?: firstStr(behaviour, "gearAutoStatus")
         val gearLabel = normalizeGearLabel(rawGear)
+        if (engineAction != null) {
+            require(isEngineControl(engineAction))
+            val stopping = engineAction == ENGINE_STOP
+            // Display parsing tolerates unknown codes and drops invalid speed/gear values.
+            // A command must not interpret those values as closed doors or a parked car.
+            check(safety != null && explicitlyClosed(firstStr(safety, "trunkOpenStatus")) &&
+                explicitlyClosed(firstStr(safety, "engineHoodOpenStatus", "hoodOpenStatus")) &&
+                ("hoodOpenStatus" !in safety || explicitlyClosed(firstStr(safety, "hoodOpenStatus")))) {
+                "无法确认机盖和尾门均已关闭"
+            }
+            for (key in listOf("centralLockingStatus", "centralLockingDisStatus", "lockStatus",
+                "doorLockStatusDriver", "doorLockStatusPassenger", "doorLockStatusDriverRear", "doorLockStatusPassengerRear")) {
+                check(key !in safety || firstPresent(safety, key)?.content?.lowercase() in setOf("1", "true", "locked")) {
+                    "无法确认车门已锁好"
+                }
+            }
+            if (stopping || running?.containsKey("rmtEngStartFuncActive") == true) {
+                check(remoteActive == stopping) { "原车远程启动状态不符合本次操作" }
+            }
+            if (stopping || running?.containsKey("engineEnableRunning") == true) {
+                val expected = if (stopping) setOf("1", "true", "on") else setOf("0", "false", "off")
+                check(firstPresent(running, "engineEnableRunning")?.content?.lowercase() in expected) { "无法确认发动机状态" }
+            }
+            for (key in listOf("engineStatus", "ignitionStatus")) {
+                if (basic != null && key in basic) {
+                    val expected = if (stopping) setOf("1", "on", "running", "true", "engine_running", "engine-running")
+                        else setOf("0", "off", "stopped", "false", "engine_off")
+                    check(firstPresent(basic, key)?.content?.lowercase() in expected) { "发动机与点火状态不一致" }
+                }
+            }
+            check(firstPresent(safety, "electricParkBrakeStatus")?.content?.lowercase() in setOf("1", "true", "on")) {
+                "无法确认驻车制动已拉起"
+            }
+            for (section in listOfNotNull(running, safety, basic, vs, behaviour)) {
+                for (key in listOf("vehicleSpeed", "speed")) {
+                    check(key !in section || firstPresent(section, key)?.content?.toDoubleOrNull() == 0.0) {
+                        "无法确认车辆已停稳"
+                    }
+                }
+                for (key in listOf("gearPosition", "gear", "shiftPosition", "gearAutoStatus")) {
+                    check(key !in section || normalizeGearLabel(firstStr(section, key)) == "P") { "无法确认 P 挡" }
+                }
+            }
+        }
         val isDriving: Boolean? = when {
             speedKmh != null -> speedKmh > 0.5
             gearLabel in setOf("P", "N") -> false
@@ -237,6 +288,7 @@ object GricStatusParser {
             security = VehicleSecurityStatus(
                 centralLocked = centralLocked,
                 engineRunning = engineRunning,
+                remoteEngineStartActive = remoteActive,
                 electricParkBrake = electricParkBrake,
                 speedKmh = speedKmh,
                 gearLabel = gearLabel,
@@ -762,7 +814,8 @@ object GricStatusParser {
         running: JsonObject?,
         safety: JsonObject?,
         basic: JsonObject?,
-        vs: JsonObject?
+        vs: JsonObject?,
+        allowAverage: Boolean
     ): Double? {
         for (section in listOf(running, safety, basic, vs)) {
             if (section == null) continue
@@ -773,6 +826,7 @@ object GricStatusParser {
                 }
             }
         }
+        if (!allowAverage) return null
         val avg = firstFloat(running, "avgSpeedKmh")
         if (avg != null && avg in 0.0..350.0) {
             return avg

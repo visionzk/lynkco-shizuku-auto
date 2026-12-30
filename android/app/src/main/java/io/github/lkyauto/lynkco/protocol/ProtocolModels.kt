@@ -265,7 +265,10 @@ data class GricVehicleSummary(
     val iccid: String = "",
     val imsi: String = "",
     val msisdn: String = "",
-    val tboxId: String = ""
+    val tboxId: String = "",
+    val modelCode: String = "",
+    val tspFramework: String = "",
+    val engineStartSupported: Boolean = false
 )
 
 @Serializable
@@ -393,6 +396,7 @@ data class VehicleTiresStatus(
 data class VehicleSecurityStatus(
     val centralLocked: Boolean? = null,
     val engineRunning: Boolean? = null,
+    val remoteEngineStartActive: Boolean? = null,
     val electricParkBrake: Boolean? = null,
     val speedKmh: Double? = null,
     val gearLabel: String? = null,

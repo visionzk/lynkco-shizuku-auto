@@ -216,7 +216,8 @@ class VehicleController(
     }
 
     suspend fun refreshFastStatus(
-        chargeReadMode: ChargeReadMode = ChargeReadMode.DEFAULT
+        chargeReadMode: ChargeReadMode = ChargeReadMode.DEFAULT,
+        refreshCapabilities: Boolean = false
     ): VehicleSnapshot = refreshMutex.withLock {
         val baseSnap = _uiState.value.snapshot ?: vehicleCacheStore.load().lastVehicleSnapshot
         val config = configStore.load()
@@ -252,7 +253,8 @@ class VehicleController(
                 vehicle = selected,
                 includeChargingMeta = true,
                 chargeReadMode = readMode,
-                previousSnapshot = baseSnap
+                previousSnapshot = baseSnap,
+                refreshCapabilities = refreshCapabilities
             )
             if (!fast.ok || fast.vehicleStatus == null) {
                 val safeErr = SecretMasker.redact(fast.message.ifEmpty { "极速车况刷新失败" })
@@ -260,6 +262,7 @@ class VehicleController(
                 return baseSnap.copy(ok = false, errorKind = "failed", errorMessage = safeErr)
             }
             val mergedExt = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(baseSnap.extendedGric)
+            fast.extendedGric["capabilities"]?.let { mergedExt["capabilities"] = it }
             val newChg = fast.extendedGric["charging"] as? JsonObject
             if (newChg != null) {
                 val oldChg = baseSnap.extendedGric["charging"] as? JsonObject
@@ -273,6 +276,9 @@ class VehicleController(
                 checkedAtIso = nowIso,
                 gricStatus = "ok",
                 gricMessage = "极速实时车况已同步",
+                gricVehicleDetail = if (refreshCapabilities) fast.selectedVehicle?.copy(
+                    engineStartSupported = supportsEngineStart(fast.extendedGric["capabilities"])
+                ) else baseSnap.gricVehicleDetail,
                 gricVehicleStatus = fast.vehicleStatus,
                 extendedGric = mergedExt,
                 endpointStatuses = baseSnap.endpointStatuses + fast.endpointStatuses
@@ -379,7 +385,9 @@ class VehicleController(
                 gricStatus = gricData.status,
                 gricMessage = SecretMasker.redact(gricData.message),
                 gricVehicles = gricData.vehicles,
-                gricVehicleDetail = gricData.vehicleDetail,
+                gricVehicleDetail = gricData.vehicleDetail?.copy(
+                    engineStartSupported = supportsEngineStart(gricData.extendedGric["capabilities"])
+                ),
                 gricVehicleStatus = gricData.vehicleStatus,
                 unreadCarMessages = gricData.unreadCarMessages,
                 jwtExpiresInSec = gricData.jwtExpiresInSec,

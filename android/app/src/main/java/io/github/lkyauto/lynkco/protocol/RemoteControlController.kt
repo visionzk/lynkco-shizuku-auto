@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -38,6 +39,7 @@ data class RemoteControlUiState(
     val isSavingPlan: Boolean = false,
     val isRunningPlan: Boolean = false,
     val lastResult: RemoteControlResult? = null,
+    val engineRun: EngineStartReceipt? = null,
     val lastHealthResult: RemoteControlResult? = null,
     val pendingSessionId: String = "",
     val auditLogs: List<RemoteControlAuditEntry> = emptyList(),
@@ -142,6 +144,7 @@ class RemoteControlController(
                 }
                 cur.copy(
                     disclaimerAccepted = accepted,
+                    engineRun = null,
                     disclaimerCountdownRemainingSec = rem,
                     disclaimerCanAccept = accepted || (cloudDisclaimerSynced && rem <= 0),
                     enabledByUser = cloudEnabledByUser ?: config.remoteControlEnabledByUser,
@@ -163,6 +166,11 @@ class RemoteControlController(
             activeCountdownTargetWaitSec = 0
         }
         val accepted = config.remoteControlDisclaimerVersion == REMOTE_CONTROL_DISCLAIMER_VERSION
+        val run = _uiState.value.engineRun
+        if (run != null && (!accepted || !config.remoteControlEnabledByUser ||
+                !run.belongsTo(currentCachedVehicle(cache)?.vin.orEmpty(), engineOwner(stateStore.load(), config)))) {
+            invalidateEngineRun(run)
+        }
 
         _uiState.update { cur ->
             val rem = when {
@@ -273,6 +281,7 @@ class RemoteControlController(
         _uiState.update {
             it.copy(
                 enabledByUser = enabled,
+                engineRun = if (enabled) it.engineRun else null,
                 errorMessage = "",
                 statusMessage = if (enabled) "已开启远程车控开关" else "已关闭远程车控开关"
             )
@@ -290,28 +299,64 @@ class RemoteControlController(
             currentCachedVehicle(vehicleCacheStore.load())?.vin == selected?.vin
     }
 
+    private fun engineOwner(state: ProtocolRuntimeState, config: AppConfig): String {
+        val login = state.token.ifBlank { config.protocolManualToken }.ifBlank { state.gricJwt }
+        if (login.isBlank() || state.loggedOut || state.authInvalid) return ""
+        return ProtocolCrypto.sha256Hex(state.deviceId + "\n" + login)
+    }
+
+    private fun invalidateEngineRun(run: EngineStartReceipt?) {
+        _uiState.update { if (it.engineRun === run) it.copy(engineRun = null) else it }
+    }
+
+    internal fun observeEngineSnapshot(snapshot: VehicleSnapshot?) {
+        val run = _uiState.value.engineRun ?: return
+        val status = snapshot?.gricVehicleStatus
+        val sec = status?.security
+        val newer = runCatching { java.time.Instant.parse(status?.updatedAt).toEpochMilli() }
+            .getOrNull()?.let { it > run.startedAtMs } == true
+        if (!run.current || snapshot?.engineStartVehicle()?.vin != run.vin || sec?.isDriving == true ||
+            (sec?.gearLabel != null && sec.gearLabel != "P") || (sec?.speedKmh != null && sec.speedKmh != 0.0) ||
+            sec?.centralLocked == false || sec?.doorsOpenCount?.let { it > 0 } == true ||
+            sec?.electricParkBrake == false || sec?.trunkOpen == true || sec?.hoodOpen == true ||
+            (newer && (sec?.remoteEngineStartActive == false || sec?.engineRunning == false))) {
+            invalidateEngineRun(run)
+        }
+    }
+
     suspend fun executeAction(
         action: String,
         params: Map<String, Any?> = emptyMap(),
-        pinCode: String = ""
-    ): RemoteControlResult = execMutex.withLock {
+        pinCode: String = "",
+        confirmedEngineVin: String = ""
+    ): RemoteControlResult {
+        if (isEngineControl(action)) {
+            if (!execMutex.tryLock()) return RemoteControlResult(
+                action = action, commandStatus = "busy", message = "另一条车控指令尚未完成，本次操作已取消"
+            )
+        } else {
+            execMutex.lock()
+        }
         try {
-            executeActionLocked(action, params, pinCode)
+            return executeActionLocked(action, params, pinCode, confirmedEngineVin)
         } finally {
             if (_uiState.value.isExecuting) _uiState.update { it.copy(isExecuting = false, statusMessage = "") }
+            execMutex.unlock()
         }
     }
 
     private suspend fun executeActionLocked(
         action: String,
         params: Map<String, Any?>,
-        pinCode: String
+        pinCode: String,
+        confirmedEngineVin: String
     ): RemoteControlResult {
         val cleanedPin = pinCode.trim()
         if (cleanedPin.isNotEmpty()) {
             SecretMasker.register(cleanedPin)
         }
 
+        val confirmedAt = if (isEngineControl(action)) gricApiClient.engineNowMs() else 0L
         val nowMs = clock.instant().toEpochMilli()
         val nowIsoStr = nowIso()
         val todayStr = LocalDate.now(clock.withZone(localDateZone)).toString()
@@ -374,9 +419,36 @@ class RemoteControlController(
             return failLocal("今日手动远程车控次数已达上限（$MAX_DAILY_MANUAL_CONTROLS 次/日）")
         }
 
-        _uiState.update { it.copy(isExecuting = true, errorMessage = "", statusMessage = "正在下发车控指令…") }
-
         val selectedVehicle = currentCachedVehicle(cache)
+        val previousRun = _uiState.value.engineRun
+        if (isEngineControl(action)) {
+            if (confirmedEngineVin.isBlank() || confirmedEngineVin != cache.lastVehicleSnapshot?.engineStartVehicle()?.vin) {
+                return failLocal("请刷新车辆能力并对当前车辆重新确认")
+            }
+            if (_uiState.value.pendingSessionId.isNotBlank()) return failLocal("请先查询上一条车控指令的结果")
+            if (action == ENGINE_STOP && previousRun?.authorizesStop(confirmedEngineVin, engineOwner(state, config)) != true) {
+                return failLocal("没有当前账号和车辆的有效远程启动回执，无法熄火")
+            }
+        }
+        if (action == ENGINE_START) {
+            if (currentUsed + 1 >= MAX_DAILY_MANUAL_CONTROLS) return failLocal("剩余车控次数不足以完成启动和熄火")
+            val recentStart = cache.remoteControlLogs.any { log ->
+                log.action == ENGINE_START && log.commandStatus != "failed" &&
+                    log.vinMasked == GricCrypto.maskVin(confirmedEngineVin) &&
+                    runCatching { java.time.Instant.parse(log.executedAtIso).toEpochMilli() }.getOrNull()
+                        ?.let { it > nowMs - 120_000L } == true
+            }
+            if (recentStart) return failLocal("两分钟内已尝试启动，请先核对原车状态")
+        }
+        val progress = if (isEngineControl(action)) "正在核对车辆能力和驻车状态…" else "正在下发车控指令…"
+        _uiState.update {
+            it.copy(isExecuting = true, errorMessage = "", statusMessage = progress,
+                engineRun = if (action == "unlock_doors" || action == "unlock_trunk") null else it.engineRun)
+        }
+
+        var responseTime: Long? = null
+        var startDispatchMs = -1L
+        var startOwner = ""
         val result = remoteControlEngine.execute(
             gricSecret = config.gricSecret,
             action = action,
@@ -387,7 +459,33 @@ class RemoteControlController(
             pollResult = true,
             pollAttempts = 5,
             pollIntervalMs = 800L,
-            dispatchPolicy = if (action == "health_charge_start" || action == "health_charge_stop") {
+            dispatchPolicy = if (isEngineControl(action)) {
+                ControlDispatchPolicy(busyRetries = 0, retryDelayMs = 0, stopReason = {
+                    val live = stateStore.load()
+                    when {
+                        !stillAllowed(config, selectedVehicle) || live.deviceId != state.deviceId ||
+                            live.token != state.token || vehicleCacheStore.load().lastVehicleSnapshot
+                                ?.engineStartVehicle()?.vin != confirmedEngineVin -> "车控权限、账号或车辆已变化，已取消操作"
+                        action == ENGINE_STOP && (_uiState.value.engineRun !== previousRun ||
+                            previousRun?.authorizesStop(confirmedEngineVin, engineOwner(live, configStore.load())) != true) ->
+                            "远程启动回执已失效，已取消熄火"
+                        gricApiClient.engineNowMs() - confirmedAt !in 0L..30_000L -> "确认已超时，请重新核对车辆"
+                        else -> null
+                    }
+                }, engineReceipt = previousRun.takeIf { action == ENGINE_STOP },
+                    onEngineInvalidated = { invalidateEngineRun(previousRun) },
+                    onEngineStartResponse = { responseTime = it }, onEngineDispatch = { dispatchMs ->
+                    if (action == ENGINE_START) {
+                        startDispatchMs = dispatchMs
+                        startOwner = engineOwner(stateStore.load(), configStore.load())
+                        _uiState.update { it.copy(engineRun = null) }
+                    } else {
+                        // Consume exactly once, even if the connection drops after the write.
+                        val old = _uiState.getAndUpdate { if (it.engineRun === previousRun) it.copy(engineRun = null) else it }
+                        check(old.engineRun === previousRun) { "远程启动已失效，已取消熄火" }
+                    }
+                })
+            } else if (action == "health_charge_start" || action == "health_charge_stop") {
                 ControlDispatchPolicy(busyRetries = 1, retryDelayMs = 1_500L, stopReason = {
                     if (stillAllowed(config, selectedVehicle) && stateStore.load().deviceId == state.deviceId) null
                     else "车控权限、账号或车辆已变化，停止下发"
@@ -427,10 +525,16 @@ class RemoteControlController(
         } else {
             ""
         }
+        val started = if (action == ENGINE_START && startOwner == engineOwner(stateStore.load(), configStore.load()) &&
+            stillAllowed(config, selectedVehicle)) {
+            EngineStartReceipt.fromStart(safeResult, confirmedEngineVin, startOwner, responseTime,
+                startDispatchMs, gricApiClient.engineNowMs)
+        } else null
         _uiState.update { cur ->
             cur.copy(
                 isExecuting = false,
                 lastResult = safeResult,
+                engineRun = started ?: cur.engineRun,
                 lastHealthResult = safeResult.takeIf { it.action in HEALTH_ACTIONS } ?: cur.lastHealthResult,
                 pendingSessionId = pendingSid,
                 auditLogs = updatedLogs,
@@ -548,7 +652,8 @@ class RemoteControlController(
             gricSecret = config.gricSecret,
             sessionId = cleanedSid,
             lynkcoAppsecret = config.lynkcoAppsecret,
-            vehicle = selectedVehicle
+            vehicle = selectedVehicle,
+            action = original.action
         )
         val stillPending = reply.commandStatus == "processing"
         val late = stillPending && original.commandStatus == "unconfirmed" && original.action in HEALTH_ACTIONS
@@ -568,6 +673,7 @@ class RemoteControlController(
             cur.copy(
                 isPolling = false,
                 lastResult = polled,
+                engineRun = cur.engineRun?.afterPoll(polled),
                 lastHealthResult = polled.takeIf { it.action in HEALTH_ACTIONS } ?: cur.lastHealthResult,
                 pendingSessionId = if (stillPending) cleanedSid else "",
                 statusMessage = if (polled.ok) polled.message else "",
@@ -1131,6 +1237,8 @@ class RemoteControlController(
         const val CLOUD_DISCLAIMER_WAIT_SEC = 50
 
         val RISKY_ACTIONS: Set<String> = setOf(
+            ENGINE_START,
+            ENGINE_STOP,
             "unlock_doors",
             "unlock_trunk",
             "open_windows",
@@ -1404,6 +1512,7 @@ class RemoteControlController(
                 isExecuting = false,
                 isPolling = false,
                 lastResult = result,
+                engineRun = null,
                 pendingSessionId = pendingSid,
                 auditLogs = logs,
                 dailyCountUsed = dailyUsed ?: cur.dailyCountUsed,

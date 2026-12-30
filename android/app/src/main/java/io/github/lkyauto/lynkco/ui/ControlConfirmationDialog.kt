@@ -33,6 +33,7 @@ internal fun ControlConfirmationDialog(
     warning: String,
     details: String = "",
     biometricEnabled: Boolean,
+    safetyAcknowledgement: String? = null,
     canSend: Boolean,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
@@ -42,6 +43,7 @@ internal fun ControlConfirmationDialog(
     val useBiometric = remember(activity, biometricEnabled) {
         biometricEnabled && activity != null && BiometricGateHelper.canAuthenticate(activity)
     }
+    val requireAcknowledgement = !useBiometric || safetyAcknowledgement != null
     // No rememberSaveable for PIN, acknowledgements or authentication state.
     var pin by remember { mutableStateOf("") }
     var acknowledged by remember { mutableStateOf(false) }
@@ -62,7 +64,7 @@ internal fun ControlConfirmationDialog(
         onDismiss()
     }
     fun submit() {
-        if (!active || !currentCanSend || (!useBiometric && !acknowledged)) return
+        if (!active || !currentCanSend || (requireAcknowledgement && !acknowledged)) return
         val once = pin
         active = false
         pin = ""
@@ -99,7 +101,7 @@ internal fun ControlConfirmationDialog(
                     enabled = !authenticating,
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (!useBiometric) {
+                if (requireAcknowledgement) {
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                             .toggleable(acknowledged, role = Role.Checkbox) { acknowledged = it },
@@ -107,7 +109,7 @@ internal fun ControlConfirmationDialog(
                     ) {
                         Checkbox(checked = acknowledged, onCheckedChange = null)
                         Spacer(Modifier.width(10.dp))
-                        Text("我已核实车辆和周边环境安全", fontSize = 14.sp)
+                        Text(safetyAcknowledgement ?: "我已核实车辆和周边环境安全", fontSize = 14.sp)
                     }
                 }
                 if (!canSend || error.isNotBlank()) {
@@ -126,7 +128,7 @@ internal fun ControlConfirmationDialog(
                 Button(
                     modifier = Modifier.weight(1.6f).heightIn(min = 48.dp),
                     contentPadding = PaddingValues(horizontal = 6.dp),
-                    enabled = active && canSend && !authenticating && (useBiometric || acknowledged),
+                    enabled = active && canSend && !authenticating && (!requireAcknowledgement || acknowledged),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     onClick = {
                         if (!active || authenticating) return@Button

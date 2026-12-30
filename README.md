@@ -12,7 +12,7 @@
 
 | 使用场景 | 下载或部署 | 从这里开始 |
 | --- | --- | --- |
-| 安卓手机，保留官方 App 操作流程 | [APK 2.0.11](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.11/lynkco-shizuku-auto-v2.0.11-arm64.apk) · [国内镜像](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.11/lynkco-shizuku-auto-v2.0.11-arm64.apk) | [Shizuku 控屏](docs/guide/Android.md) |
+| 安卓手机，保留官方 App 操作流程 | [APK 2.0.12](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v2.0.12/lynkco-shizuku-auto-v2.0.12-arm64.apk) · [国内镜像](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v2.0.12/lynkco-shizuku-auto-v2.0.12-arm64.apk) | [Shizuku 控屏](docs/guide/Android.md) |
 | 安卓独立直连，或绑定已有服务 | 同一 APK，Android 10+，arm64 | [选模式与配置定时](docs/guide/Android.md) |
 | iPhone，每天到点运行脚本 | [Scriptable 1.0.0](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0/lynkco-scriptable.js) · [国内镜像](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/fb0a76dcc70e7d2a5a0323922eb28a244a710bd3/ios/dist/lynkco-scriptable.js) | [导入脚本](docs/guide/iPhone.md) · [快捷指令图解](docs/guide/Shortcuts.md) |
 | 常开的 Windows 电脑 | [64 位 EXE 2.0.1](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v2.0.1/CloudCheck-win-v2.0.1-win64.exe) · [国内镜像](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v2.0.1/CloudCheck-win-v2.0.1-win64.exe) | [启动与登录](docs/guide/Windows.md) |

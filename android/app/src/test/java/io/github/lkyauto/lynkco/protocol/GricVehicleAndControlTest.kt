@@ -423,8 +423,8 @@ class GricVehicleAndControlTest {
     }
 
     @Test
-    fun remoteControlEngineCoversAll20ActionsRoutingFallbackAndStrictCmdTimeoutPrecedence() = runTest {
-        assertEquals(23, RemoteControlEngine.REMOTE_CONTROL_ACTIONS.size)
+    fun remoteControlEngineCoversActionRoutingFallbackAndStrictCmdTimeoutPrecedence() = runTest {
+        assertEquals(25, RemoteControlEngine.REMOTE_CONTROL_ACTIONS.size)
 
         // Parameter validation boundaries
         val invalidTemp = runCatching {
@@ -1119,7 +1119,8 @@ class GricVehicleAndControlTest {
         val jwt = buildFakeJwt(1_900_000_000L)
         stateStore.save(ProtocolRuntimeState(gricJwt = jwt, gricJwtExpireAtSec = 1_900_000_000L))
         cacheStore.saveSnapshot(
-            VehicleSnapshot(ok = true, gricVehicleDetail = GricVehicleSummary(vin = "L6T79999X9P000001", tspPlatform = "3"))
+            VehicleSnapshot(ok = true, gricVehicles = listOf(GricVehicleSummary(vin = engineVin)),
+                gricVehicleDetail = GricVehicleSummary(vin = engineVin, tspPlatform = "3"))
         )
         configStore.save(
             AppConfig(
@@ -1131,7 +1132,9 @@ class GricVehicleAndControlTest {
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse =
-                    okJson(reply(request.requestUrl?.encodedPath.orEmpty(), request))
+                    okJson(reply(request.requestUrl?.encodedPath.orEmpty(), request)).setHeader(
+                        "Date", java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(clock.local.withZoneSameInstant(ZoneOffset.UTC))
+                    )
             }
             server.start()
             val url = server.url("/").toString().trimEnd('/')
@@ -1142,7 +1145,7 @@ class GricVehicleAndControlTest {
                     override fun currentDeviceId() = "local-test"
                 },
                 stateStore = stateStore, baseUrl = url, apiBaseUrl = url, retries = 0, clock = clock,
-                useFixedBaseUrl = true, sleepFn = {}
+                useFixedBaseUrl = true, sleepFn = {}, engineNowMs = { clock.millis() }
             )
             onClient(client)
             val sleep: suspend (Long) -> Unit = { onDelay(clock, it) }
@@ -1153,6 +1156,373 @@ class GricVehicleAndControlTest {
                 localDateZone = clock.zone, sleepFn = sleep, bookingNowMs = { clock.millis() }
             )
             run(controller, clock, schedule)
+        }
+    }
+
+    private val engineVin = "L6T79999X9P000001"
+    private val supportedFlags = """{"C_RES_1":"Y","V_FUEL_2":"Y"}"""
+
+    private fun seedEngineCar() {
+        val snapshot = cacheStore.load().lastVehicleSnapshot!!
+        cacheStore.saveSnapshot(snapshot.copy(
+            gricVehicleDetail = snapshot.gricVehicleDetail!!.copy(engineStartSupported = true),
+            extendedGric = mapOf("capabilities" to json.parseToJsonElement(supportedFlags))
+        ))
+    }
+
+    private fun engineVehicleReply(vin: String = engineVin) =
+        """{"code":"0","data":[{"vin":"$vin","tspFramework":5,"modelCode":"TEST","defaultCarFlag":true}]}"""
+
+    private fun engineStatusReply(stamp: String, gear: String = "P") = """
+        {"code":"0","data":{"vehicleStatus":{"updateTime":"$stamp",
+          "runningStatus":{"engineEnableRunning":"0","gearPosition":"$gear","vehicleSpeed":"0"},
+          "additionalVehicleStatus":{"drivingSafetyStatus":{"centralLockingStatus":"1","electricParkBrakeStatus":"1",
+            "doorOpenStatusDriver":"0","doorOpenStatusPassenger":"0","doorOpenStatusDriverRear":"0",
+            "doorOpenStatusPassengerRear":"0","trunkOpenStatus":"0","engineHoodOpenStatus":"0"}}}}}
+    """.trimIndent()
+
+    @Test
+    fun cabinRefreshReplacesCachedEngineCapabilityIncludingOnReadFailure() = runTest {
+        var capReply = """{"code":"0","data":$supportedFlags}"""
+        val capabilityCalls = AtomicInteger()
+        lateinit var client: GricApiClient
+        directScenario(reply = { path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> {
+                    capabilityCalls.incrementAndGet()
+                    capReply
+                }
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> engineStatusReply("2026-12-14T07:44:00+08:00")
+                else -> """{"code":"0","data":{}}"""
+            }
+        }, onClient = { client = it }) { _, clock, _ ->
+            val car = VehicleController({ VehicleSnapshot(ok = true) }, client, configStore, stateStore, cacheStore, clock)
+            assertNull(car.refreshFastStatus().engineStartVehicle())
+            assertEquals(0, capabilityCalls.get())
+            assertEquals(engineVin, car.refreshFastStatus(refreshCapabilities = true).engineStartVehicle()?.vin)
+            assertEquals(engineVin, car.refreshFastStatus().engineStartVehicle()?.vin)
+            capReply = """{"code":"error"}"""
+            assertNull(car.refreshFastStatus(refreshCapabilities = true).engineStartVehicle())
+            assertNull(cacheStore.load().lastVehicleSnapshot?.engineStartVehicle())
+            assertEquals(2, capabilityCalls.get())
+        }
+    }
+
+    @Test
+    fun manualEngineStartChecksLiveCarAndUsesOnlyOrdinaryStartWithReceipt() = runTest {
+        val paths = mutableListOf<String>()
+        var model: String? = null
+        var body = ""
+        var stamp = ""
+        directScenario(reply = { path, request ->
+            paths.add(path)
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> engineVehicleReply()
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> {
+                    model = request.getHeader("X-VEHICLE-MODEL")
+                    """{"code":"0","data":$supportedFlags}"""
+                }
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> engineStatusReply(stamp)
+                GricApiClient.EP_GRIC_REMOTE_CONTROL -> {
+                    body = request.body.readUtf8()
+                    """{"code":"0","data":{"sessionId":"engine-test"}}"""
+                }
+                GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY -> """{"code":"0","data":{"cmdResult":"CMD_SUCCESS"}}"""
+                else -> """{"code":"bad-path"}"""
+            }
+        }) { controller, clock, _ ->
+            seedEngineCar()
+            stamp = clock.instant().toString()
+            assertTrue(RemoteControlController.isRiskyAction(ENGINE_START))
+            assertEquals(RemoteControlRisk.HIGH, RemoteControlEngine.REMOTE_CONTROL_ACTIONS.getValue(ENGINE_START).risk)
+            val res = controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin)
+            assertTrue(res.message, res.ok)
+            assertEquals("success", res.commandStatus)
+            assertEquals("TEST", model)
+            assertEquals(json.parseToJsonElement("""{"serviceId":"RES","command":"start","setting":{
+                "serviceParameters":[{"key":"engStrtType","value":"1"}]}}"""), json.parseToJsonElement(body))
+            assertEquals(listOf(
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES, GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE,
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST, GricApiClient.EP_GRIC_REMOTE_CONTROL,
+                GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY
+            ), paths)
+            clock.local = clock.local.plusSeconds(5)
+            assertFalse(controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin).ok)
+            assertEquals(5, paths.size)
+        }
+    }
+
+    @Test
+    fun engineStartFailsClosedBeforeWriteWhenVehicleCapabilityOrSafetyChanges() = runTest {
+        var vehicles = engineVehicleReply()
+        var flags = supportedFlags
+        var stamp = ""
+        var gear = "P"
+        var wrongReport = false
+        var disable = false
+        val calls = mutableListOf<String>()
+        directScenario(reply = { path, _ ->
+            calls.add(path)
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> vehicles
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> """{"code":"0","data":$flags}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> {
+                    if (disable) configStore.update { it.copy(remoteControlEnabledByUser = false) }
+                    val status = engineStatusReply(stamp, gear)
+                    if (wrongReport) status.replace("\"vehicleStatus\":", "\"vin\":\"OTHER\",\"vehicleStatus\":") else status
+                }
+                else -> """{"code":"bad-path"}"""
+            }
+        }) { controller, clock, _ ->
+            suspend fun blocked() {
+                assertFalse(controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin).ok)
+                clock.local = clock.local.plusSeconds(5)
+            }
+            blocked() // no cached capability, even with a confirmed VIN
+            seedEngineCar()
+            assertFalse(controller.executeAction(ENGINE_START).ok)
+            assertFalse(controller.executeAction(ENGINE_START, confirmedEngineVin = "OTHER").ok)
+            assertFalse(controller.executeAction(ENGINE_START, mapOf("engStrtType" to "2"), confirmedEngineVin = engineVin).ok)
+            assertTrue(calls.isEmpty())
+            vehicles = engineVehicleReply("OTHER")
+            blocked()
+            assertEquals(listOf(GricApiClient.EP_GRIC_FAVORITE_VEHICLES), calls)
+            vehicles = """{"code":"0","data":[{"vin":"$engineVin"},{"vin":"OTHER"}]}"""
+            blocked()
+            assertEquals(List(2) { GricApiClient.EP_GRIC_FAVORITE_VEHICLES }, calls)
+            vehicles = engineVehicleReply()
+            flags = """{"C_RES_1":"N","C_ZAT_1":"Y"}"""
+            blocked()
+            assertEquals(GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE, calls.last())
+            flags = supportedFlags
+            for (time in listOf("", clock.instant().minusSeconds(121).toString(), clock.instant().plusSeconds(300).toString())) {
+                stamp = time
+                blocked()
+            }
+            stamp = clock.instant().toString()
+            gear = "D"
+            blocked()
+            gear = "P"
+            wrongReport = true
+            blocked()
+            wrongReport = false
+            disable = true
+            blocked()
+            assertEquals(6, calls.count { it == GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST })
+            assertFalse(GricApiClient.EP_GRIC_REMOTE_CONTROL in calls)
+        }
+    }
+
+    @Test
+    fun engineStartDoesNotRetryAnAmbiguousWrite() = runTest {
+        var writes = 0
+        var stamp = ""
+        directScenario(reply = { path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> engineVehicleReply()
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> """{"code":"0","data":$supportedFlags}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> engineStatusReply(stamp)
+                else -> { writes++; "invalid response" }
+            }
+        }) { controller, clock, _ ->
+            seedEngineCar()
+            stamp = clock.instant().toString()
+            val result = controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin)
+            assertEquals("unconfirmed", result.commandStatus)
+            assertFalse(result.ok)
+            clock.local = clock.local.plusSeconds(10)
+            assertFalse(controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin).ok)
+            assertEquals(1, writes)
+        }
+    }
+
+    private fun runningReport(stamp: String) = engineStatusReply(stamp).replace(
+        """"engineEnableRunning":"0"""", """"engineEnableRunning":"1","rmtEngStartFuncActive":"1""""
+    )
+
+    @Test
+    fun engineStopRequiresOwnConfirmedStartAndSendsOnlyOneStop() = runTest {
+        val writes = mutableListOf<JsonObject>()
+        var report = ""
+        var calls = 0
+        directScenario(reply = { path, request ->
+            calls++
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> engineVehicleReply()
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> """{"code":"0","data":$supportedFlags}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> report
+                GricApiClient.EP_GRIC_REMOTE_CONTROL -> {
+                    writes.add(json.parseToJsonElement(request.body.readUtf8()).jsonObject)
+                    """{"code":"0","data":{"sessionId":"test-${writes.size}"}}"""
+                }
+                GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY -> """{"code":"0","data":{"cmdResult":"CMD_SUCCESS"}}"""
+                else -> """{"code":"bad-path"}"""
+            }
+        }) { controller, clock, _ ->
+            seedEngineCar()
+            assertTrue(RemoteControlController.isRiskyAction(ENGINE_STOP))
+            assertEquals(RemoteControlRisk.HIGH, RemoteControlEngine.REMOTE_CONTROL_ACTIONS.getValue(ENGINE_STOP).risk)
+            assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin).ok)
+            assertEquals(0, calls)
+            report = engineStatusReply(clock.instant().toString())
+            assertTrue(controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin).ok)
+            clock.local = clock.local.plusSeconds(5)
+            report = runningReport(clock.instant().toString())
+            assertFalse(controller.executeAction(ENGINE_STOP).ok)
+            assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = "other").ok)
+            assertFalse(controller.executeAction(ENGINE_STOP, mapOf("duration" to 10), confirmedEngineVin = engineVin).ok)
+            val stop = controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin)
+            assertTrue(stop.message, stop.ok)
+            assertEquals("success", stop.commandStatus)
+            assertNull(controller.uiState.value.engineRun)
+            assertEquals(json.parseToJsonElement("""{"serviceId":"RES","command":"stop","setting":{
+                "serviceParameters":[{"key":"engStrtType","value":"1"}]}}"""), writes.last())
+            clock.local = clock.local.plusSeconds(5)
+            assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin).ok)
+            assertEquals(2, writes.size)
+            assertEquals(10, calls)
+        }
+    }
+
+    @Test
+    fun engineStopWaitsForStartReceiptAndNeverReplaysAnUncertainStop() = runTest {
+        var writes = 0
+        var report = ""
+        var complete = false
+        directScenario(reply = { path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> engineVehicleReply()
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> """{"code":"0","data":$supportedFlags}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> report
+                GricApiClient.EP_GRIC_REMOTE_CONTROL ->
+                    if (++writes == 1) """{"code":"0","data":{"sessionId":"test-start"}}""" else "unreadable"
+                GricApiClient.EP_GRIC_REMOTE_CONTROL_QUERY -> if (complete) """{"code":"0","data":{"cmdResult":"CMD_SUCCESS"}}"""
+                    else """{"code":"0","data":{"commandStatus":"processing"}}"""
+                else -> """{"code":"bad-path"}"""
+            }
+        }) { controller, clock, _ ->
+            seedEngineCar()
+            report = engineStatusReply(clock.instant().toString())
+            assertEquals("processing", controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin).commandStatus)
+            clock.local = clock.local.plusSeconds(5)
+            report = runningReport(clock.instant().toString())
+            assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin).ok)
+            complete = true
+            assertEquals("success", controller.pollPendingStatus("test-start").commandStatus)
+            val stop = controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin)
+            assertEquals("unconfirmed", stop.commandStatus)
+            assertTrue(stop.message.contains("熄火"))
+            clock.local = clock.local.plusSeconds(5)
+            assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin).ok)
+            assertEquals(2, writes)
+        }
+    }
+
+    @Test
+    fun engineStopRechecksReportAndRevokesRunOnTakeover() = runTest {
+        var writes = 0
+        var report = ""
+        directScenario(reply = { path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> engineVehicleReply()
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> """{"code":"0","data":$supportedFlags}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> report
+                GricApiClient.EP_GRIC_REMOTE_CONTROL -> {
+                    writes++
+                    """{"code":"0","data":{"cmdResult":"CMD_SUCCESS"}}"""
+                }
+                else -> """{"code":"bad-path"}"""
+            }
+        }) { controller, clock, _ ->
+            seedEngineCar()
+            report = engineStatusReply(clock.instant().toString())
+            assertTrue(controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin).ok)
+            suspend fun blocked() {
+                assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin).ok)
+                assertEquals(1, writes)
+                clock.local = clock.local.plusSeconds(5)
+            }
+            clock.local = clock.local.plusSeconds(30)
+            report = runningReport(clock.instant().minusSeconds(16).toString())
+            blocked()
+            assertTrue(controller.uiState.value.engineRun?.confirmed == true)
+            report = runningReport(clock.instant().toString()).replace("Active\":\"1", "Active\":\"0")
+            blocked()
+            assertNull(controller.uiState.value.engineRun)
+            report = runningReport(clock.instant().toString())
+            blocked()
+        }
+    }
+
+    private suspend fun engineStartScenario(
+        receipt: String = """{"cmdResult":"CMD_SUCCESS"}""",
+        checkRun: suspend (RemoteControlController, DirectClock) -> Unit
+    ) {
+        cacheStore.clearAll() // Each synthetic receipt belongs to an independent launch.
+        var writes = 0
+        var report = ""
+        directScenario(reply = { path, _ ->
+            when (path) {
+                GricApiClient.EP_GRIC_FAVORITE_VEHICLES -> engineVehicleReply()
+                GricApiClient.EP_GRIC_CAPABILITY_AVAILABLE -> """{"code":"0","data":$supportedFlags}"""
+                GricApiClient.EP_GRIC_VEHICLE_STATUS_LATEST -> report
+                GricApiClient.EP_GRIC_REMOTE_CONTROL -> {
+                    writes++
+                    """{"code":"0","data":$receipt}"""
+                }
+                else -> """{"code":"bad-path"}"""
+            }
+        }) { controller, clock, _ ->
+            seedEngineCar()
+            report = engineStatusReply(clock.instant().toString())
+            val start = controller.executeAction(ENGINE_START, confirmedEngineVin = engineVin)
+            assertEquals(start.message, 1, writes)
+            clock.local = clock.local.plusSeconds(10)
+            report = runningReport(clock.instant().toString())
+            checkRun(controller, clock)
+            assertNull(controller.uiState.value.engineRun)
+            assertFalse(controller.executeAction(ENGINE_STOP, confirmedEngineVin = engineVin).ok)
+            assertEquals(1, writes)
+        }
+    }
+
+    @Test
+    fun engineStopNeverAcceptsAnUnsuccessfulOrAmbiguousStart() = runTest {
+        for (receipt in listOf(
+            """{"cmdResult":"unsuccessful"}""", """{"commandStatus":"finished"}""",
+            """{"cmdResult":"CMD_SUCCESS","vin":"other"}""",
+            """{"cmdResult":"CMD_SUCCESS","commandStatus":"failed"}""",
+            """{"cmdResult":"CMD_SUCCESS","serviceId":"OTHER"}""",
+            """{"cmdResult":"CMD_SUCCESS","command":"stop"}""",
+            """{"cmdResult":"CMD_FAILED","serviceResult":"success"}"""
+        )) {
+            engineStartScenario(receipt) { controller, _ ->
+                assertEquals(receipt, "unconfirmed", controller.uiState.value.lastResult?.commandStatus)
+                assertFalse(receipt, controller.uiState.value.lastResult?.ok == true)
+            }
+        }
+    }
+
+    @Test
+    fun engineStopRemainsUnavailableAfterUnlockAndRelock() = runTest {
+        engineStartScenario { controller, clock ->
+            val parked = GricStatusParser.parseGricVehicleStatus(json.parseToJsonElement(runningReport(clock.instant().toString())).jsonObject)
+            val snap = cacheStore.load().lastVehicleSnapshot!!
+            assertTrue(controller.uiState.value.engineRun?.confirmed == true)
+            controller.observeEngineSnapshot(snap.copy(gricVehicleStatus = parked.copy(security = parked.security.copy(centralLocked = false))))
+            controller.observeEngineSnapshot(snap.copy(gricVehicleStatus = parked))
+        }
+    }
+
+    @Test
+    fun engineStopClearsReceiptWhenLoginChanges() = runTest {
+        engineStartScenario { controller, _ ->
+            assertTrue(controller.uiState.value.engineRun?.confirmed == true)
+            val original = stateStore.load()
+            stateStore.save(original.copy(deviceId = "other-login"))
+            controller.loadState()
+            stateStore.save(original)
+            controller.loadState()
         }
     }
 

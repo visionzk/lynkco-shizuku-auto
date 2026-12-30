@@ -75,6 +75,13 @@ import io.github.lkyauto.lynkco.protocol.BookingChargeConfig
 import io.github.lkyauto.lynkco.protocol.ChargePhase
 import io.github.lkyauto.lynkco.protocol.DeparturePlanConfig
 import io.github.lkyauto.lynkco.protocol.RemoteControlActionSpec
+import io.github.lkyauto.lynkco.protocol.ENGINE_START
+import io.github.lkyauto.lynkco.protocol.ENGINE_STOP
+import io.github.lkyauto.lynkco.protocol.EngineStartReceipt
+import io.github.lkyauto.lynkco.protocol.engineStopBlockReason
+import io.github.lkyauto.lynkco.protocol.isEngineControl
+import io.github.lkyauto.lynkco.protocol.engineStartBlockReason
+import io.github.lkyauto.lynkco.protocol.engineStartVehicle
 import io.github.lkyauto.lynkco.protocol.RemoteControlAuditEntry
 import io.github.lkyauto.lynkco.protocol.RemoteControlEngine
 import io.github.lkyauto.lynkco.protocol.RemoteControlRisk
@@ -97,6 +104,8 @@ private data class PendingHighRiskConfirm(
     val spec: RemoteControlActionSpec,
     val params: Map<String, Any?>,
     val paramSummary: String,
+    val engineVin: String,
+    val engineRun: EngineStartReceipt?,
     val onConfirmedLocalEffect: () -> Unit = {}
 )
 
@@ -155,6 +164,18 @@ fun RemoteControlScreen(
     var climateDuration by rememberSaveable { mutableIntStateOf(15) }
 
     val vs = vehicleState.snapshot?.gricVehicleStatus
+    val engineVehicle = if (isCloudLinked) null else vehicleState.snapshot?.engineStartVehicle()
+    val stopping = vs?.security?.engineRunning == true || vs?.security?.remoteEngineStartActive == true
+    val engineAction = if (stopping) ENGINE_STOP else ENGINE_START
+    val engineRun = rcState.engineRun?.takeIf { it.confirmed && it.vin == engineVehicle?.vin }
+    val engineBlock = when {
+        engineVehicle == null -> null
+        rcState.pendingSessionId.isNotBlank() -> "请先刷新上一条车控指令的回执"
+        stopping && engineRun == null -> "仅可结束本机已确认的远程启动"
+        stopping -> engineStopBlockReason(vs.security)
+        engineRun != null -> "启动已受理，请刷新车况核实发动机状态"
+        else -> engineStartBlockReason(vs?.security)
+    }
     val isDriving = vs?.security?.isDriving == true
     val isLocked = vs?.security?.centralLocked != false
     val isTrunkOpen = vs?.security?.trunkOpen == true
@@ -241,7 +262,8 @@ fun RemoteControlScreen(
             return
         }
         if (isHighRiskControlAction(spec)) {
-            pendingHighRisk = PendingHighRiskConfirm(spec, params, paramSummary, onLocalEffect)
+            val engineVin = if (isEngineControl(actionKey)) engineVehicle?.vin ?: return else ""
+            pendingHighRisk = PendingHighRiskConfirm(spec, params, paramSummary, engineVin, engineRun, onLocalEffect)
         } else {
             if (actionKey in setOf("lock_doors", "unlock_doors")) sonarSeq++
             if (actionKey in setOf("find_car_flash", "find_car_horn_flash")) flashSeq++
@@ -255,7 +277,15 @@ fun RemoteControlScreen(
             warning = pending.spec.confirmWarning.ifBlank { "请确认车辆周边安全，车内无遗留人员或宠物。" },
             details = pending.paramSummary,
             biometricEnabled = cfg.biometricLockEnabled,
+            safetyAcknowledgement = when (pending.spec.action) {
+                ENGINE_START -> "我已确认车辆在室外通风处，已挂 P 挡，车内无人且无宠物"
+                ENGINE_STOP -> "我已确认车辆停稳在 P 挡，无人接管，可以结束远程启动"
+                else -> null
+            },
             canSend = rcState.enabledByUser && rcState.disclaimerAccepted && !rcState.isExecuting &&
+                (!isEngineControl(pending.spec.action) || (pending.engineVin == engineVehicle?.vin &&
+                    pending.spec.action == engineAction && pending.engineRun === engineRun &&
+                    engineBlock == null && !refreshing && rcState.pendingSessionId.isBlank())) &&
                 !(isDriving && pending.spec.category in setOf("lock", "window")),
             onDismiss = { pendingHighRisk = null },
             onConfirm = { pin ->
@@ -265,6 +295,7 @@ fun RemoteControlScreen(
                     action = pending.spec.action,
                     params = pending.params,
                     pinCode = pin,
+                    confirmedEngineVin = pending.engineVin,
                     onAccepted = pending.onConfirmedLocalEffect
                 )
             }
@@ -679,6 +710,46 @@ fun RemoteControlScreen(
                                                 }
                                                 .padding(horizontal = 10.dp, vertical = 3.dp)
                                         )
+                                    }
+                                }
+
+                                if (engineVehicle != null) {
+                                    MistGlassPanel {
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(if (stopping) "远程熄火" else "远程启动发动机", color = colors.ink, fontSize = 15.sp)
+                                                    Text(
+                                                        "测试中",
+                                                        color = colors.accent,
+                                                        fontSize = 11.sp,
+                                                        modifier = Modifier
+                                                            .clip(CircleShape)
+                                                            .border(1.dp, colors.accent.copy(alpha = 0.5f), CircleShape)
+                                                            .padding(horizontal = 7.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    engineBlock ?: if (stopping) "测试功能 · 发动机远程运行中，熄火前会再次核对车况"
+                                                        else "测试功能（未实车验证）· 仅限室外通风处，启动前会再次检查车况",
+                                                    color = colors.muted, fontSize = 12.sp
+                                                )
+                                            }
+                                            TextButton(
+                                                enabled = !busy && !refreshing && engineBlock == null &&
+                                                    rcState.pendingSessionId.isBlank(),
+                                                onClick = {
+                                                    val car = engineVehicle.plateMasked.ifBlank { engineVehicle.vinMasked }
+                                                    dispatchAction(engineAction, paramSummary = "目标车辆  $car")
+                                                }
+                                            ) { Text(if (stopping) "熄火" else "启动") }
+                                        }
                                     }
                                 }
 
@@ -2173,7 +2244,8 @@ private fun isHighRiskControlAction(spec: RemoteControlActionSpec): Boolean {
         "unlock_trunk",
         "vent_windows",
         "open_windows",
-        "engine_start"
+        ENGINE_START,
+        ENGINE_STOP
     )
 }
 

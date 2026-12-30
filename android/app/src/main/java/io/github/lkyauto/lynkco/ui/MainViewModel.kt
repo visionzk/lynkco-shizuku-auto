@@ -66,6 +66,7 @@ import io.github.lkyauto.lynkco.protocol.ProtocolCrypto
 import io.github.lkyauto.lynkco.protocol.ProtocolRuntimeState
 import io.github.lkyauto.lynkco.protocol.ProtocolStatusSnapshot
 import io.github.lkyauto.lynkco.protocol.RemoteControlController
+import io.github.lkyauto.lynkco.protocol.isEngineControl
 import io.github.lkyauto.lynkco.protocol.RemoteControlEngine
 import io.github.lkyauto.lynkco.protocol.RemoteControlResult
 import io.github.lkyauto.lynkco.protocol.RemoteControlUiState
@@ -314,6 +315,9 @@ class MainViewModel(
     val remoteControlState: StateFlow<RemoteControlUiState> = container.remoteControlController.uiState
 
     init {
+        viewModelScope.launch {
+            vehicleState.collect { container.remoteControlController.observeEngineSnapshot(it.snapshot) }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             container.alarmScheduler.state.collect { receipt ->
                 val old = _state.value.dailyAlarm
@@ -1125,7 +1129,7 @@ class MainViewModel(
             if (page == 1 && !_state.value.bookingChargeSaving && !_state.value.healthChargeBusy) {
                 _state.update { it.copy(bookingChargeMessage = "", bookingNeedsReview = false, healthChargeMessage = "") }
             }
-            refreshVehicleSnapshot(forceRefresh = true, fastOnly = page == 0)
+            refreshVehicleSnapshot(forceRefresh = true, fastOnly = page == 0, refreshCapabilities = page == 0)
             return
         }
         _state.update { it.copy(controlInfoRefreshing = true) }
@@ -1147,7 +1151,8 @@ class MainViewModel(
     fun refreshVehicleSnapshot(
         forceRefresh: Boolean = true,
         fastOnly: Boolean = true,
-        bypassBurstLimit: Boolean = false
+        bypassBurstLimit: Boolean = false,
+        refreshCapabilities: Boolean = false
     ) {
         if (container.vehicleController.uiState.value.isLoading) return
         if (!bypassBurstLimit) {
@@ -1169,7 +1174,7 @@ class MainViewModel(
             }
             if (fastOnly) {
                 setBanner("正在极速同步实时车况...")
-                val snap = container.vehicleController.refreshFastStatus()
+                val snap = container.vehicleController.refreshFastStatus(refreshCapabilities = refreshCapabilities)
                 val msg = if (snap.ok) {
                     "实时车况已极速同步"
                 } else {
@@ -1484,6 +1489,7 @@ class MainViewModel(
         action: String,
         params: Map<String, Any?> = emptyMap(),
         pinCode: String = "",
+        confirmedEngineVin: String = "",
         onAccepted: (() -> Unit)? = null
     ) {
         if (pinCode.isNotBlank()) {
@@ -1496,6 +1502,10 @@ class MainViewModel(
         if (healthTarget != null && _state.value.healthChargeBusy) return
         viewModelScope.launch(Dispatchers.IO) {
             val cfg = container.configStore.load()
+            if (isEngineControl(action) && (confirmedEngineVin.isBlank() || cfg.connectionMode == ConnectionMode.CLOUD_LINKED)) {
+                setBanner("请在本机直连模式下对当前车辆重新确认")
+                return@launch
+            }
             if (healthTarget != null && cfg.connectionMode != ConnectionMode.CLOUD_LINKED) {
                 if (!healthChargeMutex.tryLock()) return@launch
                 try {
@@ -1591,7 +1601,7 @@ class MainViewModel(
                 return@launch
             }
             val prevUpdatedAt = container.vehicleController.uiState.value.snapshot?.gricVehicleStatus?.updatedAt
-            val res = container.remoteControlController.executeAction(action, params, pinCode)
+            val res = container.remoteControlController.executeAction(action, params, pinCode, confirmedEngineVin)
             setBanner(res.message.ifBlank { if (res.ok) "指令已发送" else "指令失败" })
             if (res.ok) {
                 onAccepted?.let { withContext(Dispatchers.Main.immediate) { it() } }

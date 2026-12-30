@@ -39,6 +39,10 @@ class ControlDispatchPolicy internal constructor(
     val retryDelayMs: Long,
     val stopReason: (waitMs: Long) -> String?,
     val preferredServiceId: String = "",
+    internal val engineReceipt: EngineStartReceipt? = null,
+    internal val onEngineDispatch: (Long) -> Unit = {},
+    internal val onEngineStartResponse: (Long?) -> Unit = {},
+    internal val onEngineInvalidated: () -> Unit = {},
     val onWait: (attempt: Int) -> Unit = {}
 ) {
     fun checkBeforeDispatch() {
@@ -78,8 +82,14 @@ class RemoteControlEngine(
         var carVin = vehicle?.vin.orEmpty()
         var serviceId = ""
         var sessionId = ""
+        var engineWriteStarted = false
 
         return try {
+            if (isEngineControl(action)) {
+                check(vehicle != null && vehicle.vin.isNotBlank() && dispatchPolicy?.busyRetries == 0) {
+                    "发动机控制需要对当前车辆单独确认"
+                }
+            }
             val chosen = if (vehicle != null && vehicle.vin.isNotBlank()) {
                 vehicle
             } else {
@@ -125,7 +135,12 @@ class RemoteControlEngine(
                 if (cand.serviceId !in triedSids) {
                     triedSids.add(cand.serviceId)
                 }
-                suspend fun send() = gricApiClient.sendRemoteControlRequest(
+                suspend fun send() = if (isEngineControl(action)) {
+                    val policy = checkNotNull(dispatchPolicy)
+                    gricApiClient.sendEngineControl(
+                        chosen.vin, action, cand.body, gricSecret.trim(), lynkcoAppsecret, policy
+                    ) { engineWriteStarted = true }
+                } else gricApiClient.sendRemoteControlRequest(
                     vehicle = chosen,
                     endpointPath = cand.endpoint,
                     payload = cand.body,
@@ -146,6 +161,9 @@ class RemoteControlEngine(
                     resp = send()
                 }
                 sendResp = resp
+                if (isEngineControl(action) && resp.httpStatus !in 200..299) {
+                    error("发动机控制未收到有效响应")
+                }
                 if (resp.isOk()) {
                     break
                 }
@@ -188,7 +206,7 @@ class RemoteControlEngine(
             }
 
             sessionId = dispatchReference(sendResp)
-            val immediate = normalizeCommandStatus(sendResp)
+            val immediate = normalizeCommandStatus(sendResp).forAction(action, sendResp, carVin)
             if (sendResp.dataElement == JsonPrimitive(false) ||
                 (sendResp.dataElement is JsonObject && immediate.status in setOf("failed", "timeout"))
             ) {
@@ -200,6 +218,9 @@ class RemoteControlEngine(
                 )
             }
             val completed = sendResp.dataElement is JsonObject && immediate.status == "success"
+            if (isEngineControl(action) && !completed && sessionId.isBlank()) {
+                error("没有可核实的发动机控制回执")
+            }
             var commandStatus = if (completed) "success" else "submitted"
             var message = if (completed) immediate.message.ifBlank { "${meta.label}执行成功" } else "${meta.label}指令已下发"
             var cmdOk = true
@@ -219,7 +240,7 @@ class RemoteControlEngine(
                             gricSecret = gricSecret.trim(),
                             lynkcoAppsecret = lynkcoAppsecret
                         )
-                        normalizePoll(pollResp)
+                        normalizePoll(pollResp).forAction(action, pollResp, carVin, sessionId)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (exc: Exception) {
@@ -282,8 +303,9 @@ class RemoteControlEngine(
                 actionLabel = meta.label,
                 serviceId = serviceId,
                 sessionId = sessionId,
-                commandStatus = "failed",
-                message = redactPin(exc.message ?: exc.toString(), cleanedPin).take(180),
+                commandStatus = if (engineWriteStarted) "unconfirmed" else "failed",
+                message = if (engineWriteStarted) "${meta.label}结果未知，请核对原车状态，勿重复操作"
+                    else redactPin(exc.message ?: exc.toString(), cleanedPin).take(180),
                 vin = carVin,
                 executedAtIso = executedAtIso,
                 pollHistory = pollHistory
@@ -295,7 +317,8 @@ class RemoteControlEngine(
         gricSecret: String,
         sessionId: String,
         lynkcoAppsecret: String = "",
-        vehicle: GricVehicleSummary? = null
+        vehicle: GricVehicleSummary? = null,
+        action: String = ""
     ): RemoteControlResult {
         val cleanedSid = sessionId.trim()
         require(cleanedSid.isNotEmpty()) { "sessionId 不能为空" }
@@ -326,7 +349,7 @@ class RemoteControlEngine(
                 gricSecret = gricSecret.trim(),
                 lynkcoAppsecret = lynkcoAppsecret
             )
-            val polled = normalizePoll(pollResp)
+            val polled = normalizePoll(pollResp).forAction(action, pollResp, carVin, cleanedSid)
             val cmdOk = polled.status == "success" || polled.status == "processing"
             val msg = when (polled.status) {
                 "success" -> polled.message.ifEmpty { "指令执行成功" }
@@ -375,6 +398,20 @@ class RemoteControlEngine(
 
     companion object {
         val REMOTE_CONTROL_ACTIONS: Map<String, RemoteControlActionSpec> = linkedMapOf(
+            ENGINE_START to RemoteControlActionSpec(
+                action = ENGINE_START,
+                label = "远程启动发动机（测试）",
+                category = "engine",
+                risk = RemoteControlRisk.HIGH,
+                confirmWarning = "测试功能（尚未完成全车型实车验证）：严禁在车库或密闭空间启动，尾气可致一氧化碳中毒。请确认驻车制动已拉起、周围安全。运行时长由原车决定。"
+            ),
+            ENGINE_STOP to RemoteControlActionSpec(
+                action = ENGINE_STOP,
+                label = "远程熄火（测试）",
+                category = "engine",
+                risk = RemoteControlRisk.HIGH,
+                confirmWarning = "测试功能（尚未完成全车型实车验证）：将结束本机发起的远程启动，空调等设备可能随之停止。请确认车辆停稳、无人接管，车内无人且无宠物。"
+            ),
             "lock_doors" to RemoteControlActionSpec(
                 action = "lock_doors",
                 label = "远程锁车",
@@ -581,6 +618,7 @@ class RemoteControlEngine(
             require(action in REMOTE_CONTROL_ACTIONS) { "不支持的远程车控动作: $action" }
             val out = linkedMapOf<String, Any>()
             when (action) {
+                ENGINE_START, ENGINE_STOP -> require(params.isEmpty()) { "发动机控制不接受自定义参数" }
                 "climate_start" -> {
                     val tempRaw = params["temperature"] ?: 22.0
                     val durRaw = params["durationMin"] ?: params["duration_min"] ?: 15
@@ -673,6 +711,11 @@ class RemoteControlEngine(
             }
 
             return when (action) {
+                // QuickControlParams.getRemoteStartEngineReq(OPEN_ENGINE / CLOSE_ENGINE).
+                ENGINE_START, ENGINE_STOP -> listOf(
+                    pack(GricApiClient.EP_GRIC_REMOTE_CONTROL, if (action == ENGINE_START) "start" else "stop",
+                        "RES", listOf("engStrtType" to "1"))
+                )
                 "lock_doors" -> listOf(
                     pack(GricApiClient.EP_GRIC_REMOTE_CONTROL, "start", "RDL", listOf("door" to "all"))
                 )
@@ -1270,6 +1313,36 @@ class RemoteControlEngine(
                 return NormalizedCommandStatus("processing", result.rawStatus, "本次未查到回执，可稍后刷新")
             }
             return result
+        }
+
+        // A finished workflow, or a substring such as "unsuccessful", is not a confirmed start.
+        private fun NormalizedCommandStatus.forAction(
+            action: String, resp: GricApiResponse, vin: String, sessionId: String? = null
+        ): NormalizedCommandStatus {
+            if (!isEngineControl(action)) return this
+            val data = resp.dataElement as? JsonObject
+            val command = if (action == ENGINE_START) "start" else "stop"
+            for (part in listOfNotNull(resp.json, data)) {
+                fun mismatched(key: String, expected: String) =
+                    key in part && firstStr(part, key) != expected
+                if (mismatched("vin", vin) || mismatched("serviceId", "RES") ||
+                    mismatched("command", command) || (sessionId != null && mismatched("sessionId", sessionId))) {
+                    if (sessionId == null) error("回执与本次发动机指令不匹配")
+                    return copy(status = "failed", message = "回执与本次发动机指令不匹配，请核对原车状态")
+                }
+            }
+            if (status != "success") return this
+            val success = setOf("cmd_success", "success", "succeeded")
+            val results = listOf("serviceResult", "result", "cmdResult")
+            val states = listOf("commandStatus", "serviceStatus", "processStatus", "status", "state", "cmdStatus")
+            val completed = success + setOf("finished", "completed", "serviceprocessingfinished")
+            val consistent = data == null || results.all { key ->
+                key !in data || firstStr(data, key).lowercase(Locale.US) in success
+            } && states.all { key ->
+                key !in data || firstStr(data, key).lowercase(Locale.US) in completed
+            }
+            if (resp.httpStatus in 200..299 && rawStatus.trim().lowercase(Locale.US) in success && consistent) return this
+            return copy(status = "processing", message = "尚未确认发动机控制结果，请核实原车状态")
         }
 
         fun normalizeCommandStatus(resp: GricApiResponse?): NormalizedCommandStatus {

@@ -30,7 +30,9 @@ import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import java.io.IOException
 import java.net.URLEncoder
 import java.time.Clock
@@ -43,7 +45,8 @@ class GricAuthException(message: String, cause: Throwable? = null) : RuntimeExce
 data class GricApiResponse(
     val httpStatus: Int,
     val json: JsonObject,
-    val rawText: String = ""
+    val rawText: String = "",
+    val serverTimeMs: Long? = null
 ) {
     val codeStr: String
         get() = (json["code"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
@@ -128,7 +131,8 @@ class GricApiClient(
     private val retryDelayMs: Long = 3_000L,
     private val clock: Clock = Clock.system(LynkCoClock.CHINA_ZONE),
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
-    private val useFixedBaseUrl: Boolean = false
+    private val useFixedBaseUrl: Boolean = false,
+    internal val engineNowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val jwtMutex = Mutex()
@@ -201,6 +205,8 @@ class GricApiClient(
                 modelName = strField(obj, "modelName"),
                 itemName = strField(obj, "itemName"),
                 seriesCode = strField(obj, "seriesCode"),
+                modelCode = strField(obj, "modelCode"),
+                tspFramework = strField(obj, "tspFramework"),
                 colorName = strField(obj, "colorName").ifEmpty { strField(obj, "appearanceName") },
                 tspHost = strField(obj, "tspHost"),
                 tspPlatform = strField(obj, "tspPlatform").ifEmpty { "2" },
@@ -996,7 +1002,8 @@ class GricApiClient(
         vehicle: GricVehicleSummary? = null,
         includeChargingMeta: Boolean = true,
         chargeReadMode: ChargeReadMode = ChargeReadMode.DEFAULT,
-        previousSnapshot: VehicleSnapshot? = null
+        previousSnapshot: VehicleSnapshot? = null,
+        refreshCapabilities: Boolean = false
     ): GricSnapshotData {
         val cleanedSecret = gricSecret.trim()
         val epStatuses = linkedMapOf<String, EndpointCallStatus>()
@@ -1047,12 +1054,13 @@ class GricApiClient(
             epStatuses["gric_vehicle_status"] = EndpointCallStatus(ok = true, ms = ms)
             var parsed = GricStatusParser.parseGricVehicleStatus(statusResp.json)
             val chargeMeta = linkedMapOf<String, JsonElement>()
+            val extensions = linkedMapOf<String, JsonElement>()
             val once = chargeReadMode == ChargeReadMode.ONCE_V1
             val checkConnection = parsed.charging.isPluggedIn == true || parsed.charging.isCharging == true ||
                 parsed.charging.isScheduledCharging == true
             val checkReservation = parsed.charging.bookingEnabled == true || parsed.charging.isScheduledCharging == true ||
                 parsed.charging.chargeSts == "1"
-            if (includeChargingMeta || checkConnection) {
+            if (includeChargingMeta || checkConnection || refreshCapabilities) {
                 suspend fun readMeta(path: String, type: Int = 1): JsonElement? = readChargeResult {
                     val daily = path == EP_GRIC_CHARGE_PLAN_NEW
                     requestReadFlexibleWithReauth(
@@ -1062,11 +1070,12 @@ class GricApiClient(
                         gricSecret = cleanedSecret, lynkcoAppsecret = lynkcoAppsecret,
                         deviceId = devId, vehicle = chosen, initialJwt = jwt
                     )
-                }?.takeIf { it.isOk() }?.dataElement
+                }?.takeIf { it.isOk() && it.httpStatus in 200..299 }?.dataElement
 
                 // A disabled multi-window group cannot rule out a separate active
                 // daily timer. Read both for the same vehicle before choosing.
                 coroutineScope {
+                    val capabilities = if (refreshCapabilities) async { readMeta(EP_GRIC_CAPABILITY_AVAILABLE) } else null
                     val tasks = buildMap {
                         if (chargeReadMode == ChargeReadMode.HEALTH && parsed.charging.healthChargingActive == null) {
                             put("widget_status", async { readMeta(EP_GRIC_WIDGET_STATUS) })
@@ -1082,6 +1091,11 @@ class GricApiClient(
                         }
                     }
                     for ((key, task) in tasks) chargeMeta[key] = task.await() ?: JsonNull
+                    if (capabilities != null) {
+                        val result = capabilities.await()
+                        extensions["capabilities"] = result ?: JsonNull
+                        epStatuses["gric_capabilities"] = EndpointCallStatus(ok = result != null)
+                    }
                 }
                 // An unplugged car with a stopped timer has no live reservation signal.
                 val checkTimer = includeChargingMeta || chargeReadMode == ChargeReadMode.DAILY_V1 || chargeReadMode == ChargeReadMode.HEALTH ||
@@ -1102,7 +1116,7 @@ class GricApiClient(
                     previousBooking = previousSnapshot?.bookingForVehicle(chosen.vin)
                 )
             }
-            val chgExt = JsonObject(chargeMeta)
+            if (chargeMeta.isNotEmpty()) extensions["charging"] = JsonObject(chargeMeta)
             GricSnapshotData(
                 ok = true,
                 status = "ok",
@@ -1112,7 +1126,7 @@ class GricApiClient(
                 vehicleStatus = parsed,
                 unreadCarMessages = null,
                 jwtExpiresInSec = null,
-                extendedGric = if (chgExt.isNotEmpty()) mapOf("charging" to chgExt) else emptyMap(),
+                extendedGric = extensions,
                 endpointStatuses = epStatuses,
                 selectedVehicle = chosen
             )
@@ -1534,6 +1548,70 @@ class GricApiClient(
         }
     }
 
+    // Do not use a cached capability, an optimistic UI overlay or a different default car.
+    internal suspend fun sendEngineControl(
+        expectedVin: String,
+        action: String,
+        payload: JsonObject,
+        gricSecret: String,
+        lynkcoAppsecret: String,
+        policy: ControlDispatchPolicy,
+        onWrite: () -> Unit
+    ): GricApiResponse {
+        require(isEngineControl(action) && policy.busyRetries == 0)
+        val stopping = action == ENGINE_STOP
+        val start = policy.engineReceipt
+        if (stopping) check(start?.vin == expectedVin && start.confirmed) { "缺少本机远程启动成功回执" }
+        val expected = RemoteControlEngine.buildCandidates(action, emptyMap(), pinCode = strField(payload, "pinCode")).single()
+        require(payload == expected.body) { "发动机控制参数不匹配" }
+        policy.checkBeforeDispatch()
+        val session = bootstrapSession(gricSecret, lynkcoAppsecret)
+        val vehicle = session.selectedVehicle
+        check(expectedVin.isNotBlank() && vehicle?.vin == expectedVin &&
+            session.favoriteVehicles.engineTarget()?.vin == expectedVin) { "当前车辆已变化或不明确，请刷新后重新确认" }
+        val device = sessionProvider.currentDeviceId().trim()
+        suspend fun read(path: String): GricApiResponse {
+            policy.checkBeforeDispatch()
+            val response = sendGricRaw(
+                method = "GET", path = path, targetBaseUrl = session.resolvedBaseUrl,
+                jwt = session.jwt, gricSecret = gricSecret, deviceId = device, vehicle = vehicle
+            )
+            check(response.httpStatus in 200..299 && response.isOk()) { "无法核实当前车辆能力或车况，已取消操作" }
+            return response
+        }
+        check(supportsEngineStart(read(EP_GRIC_CAPABILITY_AVAILABLE).dataElement)) {
+            "当前车辆未明确支持远程启动发动机"
+        }
+        val requestedAt = engineNowMs()
+        val report = read(EP_GRIC_VEHICLE_STATUS_LATEST)
+        val raw = report.dataElement as? JsonObject ?: error("未获取到原车报告，已取消操作")
+        for (section in listOfNotNull(raw, raw["vehicleStatus"] as? JsonObject)) {
+            check("vin" !in section || strField(section, "vin") == expectedVin) { "车况与目标车辆不匹配，已取消操作" }
+        }
+        val status = try {
+            val parsed = GricStatusParser.parseGricVehicleStatus(raw, engineAction = action)
+            val reason = if (stopping) engineStopBlockReason(parsed.security) else engineStartBlockReason(parsed.security)
+            reason?.let { error(it) }
+            parsed
+        } catch (unsafe: IllegalStateException) {
+            if (stopping) policy.onEngineInvalidated()
+            throw unsafe
+        }
+        // A write with an uncertain outcome must never be replayed, even after reauthentication.
+        return sendGricRaw(
+            method = "POST", path = EP_GRIC_REMOTE_CONTROL, targetBaseUrl = session.resolvedBaseUrl,
+            body = payload.toString(), jwt = session.jwt, gricSecret = gricSecret,
+            deviceId = device, vehicle = vehicle, oneShotCheck = {
+                policy.checkBeforeDispatch()
+                val dispatchMs = engineNowMs()
+                val elapsedMs = dispatchMs - requestedAt
+                checkEngineStatusTime(status, report.serverTimeMs, elapsedMs, if (stopping) start?.startedAtMs else null)
+                policy.onEngineDispatch(dispatchMs)
+                onWrite()
+            }
+        ).also { if (!stopping) policy.onEngineStartResponse(it.serverTimeMs) }
+    }
+
     suspend fun sendRemoteControlRequest(
         vehicle: GricVehicleSummary,
         endpointPath: String,
@@ -1544,6 +1622,7 @@ class GricApiClient(
     ): GricApiResponse {
         val cleanedSecret = gricSecret.trim()
         require(cleanedSecret.isNotEmpty()) { "未配置 GRIC_SECRET（gricSecret）" }
+        require(payload["serviceId"] != JsonPrimitive("RES")) { "发动机控制需要独立核验" }
         val devId = sessionProvider.currentDeviceId().trim()
         val (jwt, _) = ensureValidJwt(cleanedSecret, lynkcoAppsecret, devId, forceRefresh = false)
         return sendGricWithReauth(
@@ -1802,7 +1881,8 @@ class GricApiClient(
         gricSecret: String,
         deviceId: String,
         vehicle: GricVehicleSummary?,
-        allow405NonJson: Boolean = false
+        allow405NonJson: Boolean = false,
+        oneShotCheck: (() -> Unit)? = null
     ): GricApiResponse = withContext(Dispatchers.IO) {
         val base = targetBaseUrl.trimEnd('/')
         val url = if (query.isNotEmpty()) "$base$path?$query" else "$base$path"
@@ -1841,6 +1921,9 @@ class GricApiClient(
                 tenantId = vehicle?.tenantId?.ifEmpty { "LYNKCO" } ?: "LYNKCO",
                 tsMs = clock.instant().toEpochMilli()
             )
+            if (path == EP_GRIC_CAPABILITY_AVAILABLE && vehicle?.tspFramework == "5" && vehicle.modelCode.isNotBlank()) {
+                headers["x-vehicle-model"] = vehicle.modelCode
+            }
             val sig = GricCrypto.buildGricSignature(
                 secret = gricSecret,
                 method = upperMethod,
@@ -1859,9 +1942,17 @@ class GricApiClient(
                 reqBuilder.method(upperMethod, null)
             } else {
                 val bodyBytes = body.toByteArray(Charsets.UTF_8)
-                reqBuilder.method(upperMethod, bodyBytes.toRequestBody(JSON_MEDIA_TYPE))
+                val requestBody = if (oneShotCheck == null) bodyBytes.toRequestBody(JSON_MEDIA_TYPE)
+                else object : RequestBody() {
+                    override fun contentType() = JSON_MEDIA_TYPE
+                    override fun contentLength() = bodyBytes.size.toLong()
+                    override fun isOneShot() = true
+                    override fun writeTo(sink: BufferedSink) { sink.write(bodyBytes) }
+                }
+                reqBuilder.method(upperMethod, requestBody)
             }
 
+            oneShotCheck?.invoke()
             try {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     val statusCode = resp.code
@@ -1887,7 +1978,7 @@ class GricApiClient(
                     if (statusCode == 401 || isGricAuthError(parsed, statusCode)) {
                         throw GricAuthException("GRIC 鉴权失效（HTTP $statusCode）")
                     }
-                    return@withContext GricApiResponse(statusCode, parsed, text)
+                    return@withContext GricApiResponse(statusCode, parsed, text, resp.headers.getDate("Date")?.time)
                 }
             } catch (io: IOException) {
                 lastIo = io
